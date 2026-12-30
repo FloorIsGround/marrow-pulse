@@ -86,6 +86,8 @@ pub struct SimHostEngine {
     pub last_saved_world_tick: u64
     priv partitions: Vec<CallerPartition>
     priv slot_to_idx: Map<u32, u64>
+    priv shared_graph: SharedIslandGraph
+    priv factory_graph: SharedFactoryGraph
     priv standalone_client: GovernorClient
 }
 
@@ -126,6 +128,8 @@ pub fn SimHostEngine.new(instance_epoch: u32) -> SimHostEngine {
         last_saved_world_tick: 0u64,
         partitions: Vec.new<CallerPartition>(),
         slot_to_idx: Map.new<u32, u64>(),
+        shared_graph: SharedIslandGraph.new(),
+        factory_graph: SharedFactoryGraph.new(),
         standalone_client: GovernorClient.new(),
     }
 }
@@ -147,6 +151,8 @@ pub fn SimHostEngine.reset_world_ephemeral(mut e: SimHostEngine) {
     e.standalone_client.status.flags = 0u8
     e.partitions.clear()
     e.slot_to_idx.clear()
+    e.shared_graph.clear()
+    e.factory_graph.clear()
 }
 
 /// Restores persisted world clock on genuine `HOOK_WORLD_LOAD`, clearing ephemeral per-world
@@ -161,6 +167,10 @@ pub fn SimHostEngine.load_world_clock(mut e: SimHostEngine, clk: WorldSimClock) 
 /// Lazily initializes `world_clock` when a synthetic host ticks without firing `HOOK_WORLD_LOAD`,
 /// preserving any caller partitions already bound in the current session.
 pub fn SimHostEngine.attach_world_clock(mut e: SimHostEngine, clk: WorldSimClock) {
+    if e.world_clock.world_epoch != clk.world_epoch {
+        e.shared_graph.clear()
+        e.factory_graph.clear()
+    }
     e.world_clock = clk
     e.world_clock_loaded = true
     e.clock_dirty = false
@@ -350,6 +360,8 @@ priv fn handle_reset(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u
     e.partitions[idx].ledger.clear()
     e.partitions[idx].islands.clear()
     e.partitions[idx].island_idx.clear()
+    e.shared_graph.remove_caller(caller_slot)
+    e.factory_graph.remove_caller(caller_slot)
     ack_vec(STATUS_OK)
 }
 
@@ -836,6 +848,384 @@ priv fn handle_island_remove(mut e: SimHostEngine, caller_slot: u32, req: [u8]) 
     ack_vec(STATUS_OK)
 }
 
+priv fn subgraph_settle_hdr_vec(h: SubgraphSettleRespHdr) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(SUBGRAPH_SETTLE_RESP_HDR_BYTES)
+    for _ in 0u64..SUBGRAPH_SETTLE_RESP_HDR_BYTES {
+        out.push(0u8)
+    }
+    let _ = encode_subgraph_settle_resp_hdr(mut out.view_of_mut(), h)
+    out
+}
+
+priv fn handle_subgraph_upsert(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    if req.len() < SUBGRAPH_UPSERT_HDR_BYTES {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    if wire.get_u16_le(req, 0u64) != SIM_HOST_PROTO_VERSION {
+        return ack_vec(STATUS_BAD_VERSION)
+    }
+    let flags: u16 = wire.get_u16_le(req, 2u64)
+    if (flags & ISLAND_FLAG_OFFSCREEN_ELIGIBLE) != flags || wire.get_u16_le(req, 26u64) != 0u16 {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    let subgraph_id: u64 = wire.get_u64_le(req, 4u64)
+    let topology_rev: u64 = wire.get_u64_le(req, 12u64)
+    let node_count: u64 = wire.get_u16_le(req, 20u64).to_u64()
+    let edge_count: u64 = wire.get_u16_le(req, 22u64).to_u64()
+    let port_count: u64 = wire.get_u16_le(req, 24u64).to_u64()
+    if node_count > MAX_ISLAND_NODES_PER_RPC
+        || edge_count > MAX_ISLAND_EDGES_PER_RPC
+        || port_count > MAX_SUBGRAPH_PORTS_PER_RPC
+    {
+        return ack_vec(STATUS_OVER_LIMIT)
+    }
+    let expected_len: u64 = SUBGRAPH_UPSERT_HDR_BYTES
+        + node_count * ISLAND_NODE_WIRE_BYTES
+        + edge_count * ISLAND_EDGE_WIRE_BYTES
+        + port_count * SUBGRAPH_PORT_WIRE_BYTES
+    if expected_len > SERVICE_MAX_IO_BYTES {
+        return ack_vec(STATUS_OVER_LIMIT)
+    }
+    if req.len() != expected_len {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+
+    let nodes_off: u64 = SUBGRAPH_UPSERT_HDR_BYTES
+    let edges_off: u64 = nodes_off + node_count * ISLAND_NODE_WIRE_BYTES
+    let ports_off: u64 = edges_off + edge_count * ISLAND_EDGE_WIRE_BYTES
+
+    let nodes: Vec<IslandNode> = Vec.with_capacity<IslandNode>(node_count)
+    for i in 0u64..node_count {
+        let .Some(nd) = decode_island_node_wire(req, nodes_off + i * ISLAND_NODE_WIRE_BYTES) else {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+        nodes.push(move nd)
+    }
+    let edges: Vec<IslandEdge> = Vec.with_capacity<IslandEdge>(edge_count)
+    for i in 0u64..edge_count {
+        let .Some(ed) = decode_island_edge_wire(req, edges_off + i * ISLAND_EDGE_WIRE_BYTES) else {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+        edges.push(ed)
+    }
+    let ports: Vec<BoundaryPort> = Vec.with_capacity<BoundaryPort>(port_count)
+    for i in 0u64..port_count {
+        let .Some(pt) = decode_boundary_port_wire(req, ports_off + i * SUBGRAPH_PORT_WIRE_BYTES) else {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+        ports.push(pt)
+    }
+
+    let sg: PortSubgraph = PortSubgraph.new(
+        caller_slot,
+        subgraph_id,
+        topology_rev,
+        e.world_clock.world_epoch,
+        e.world_clock.world_sim_tick,
+        (flags & ISLAND_FLAG_OFFSCREEN_ELIGIBLE) != 0u16,
+        move nodes,
+        move edges,
+        move ports,
+    )
+    let (st, stitched_links, pre_advanced) = e.shared_graph.upsert_subgraph(e.world_clock, move sg)
+    if st != STITCH_OK {
+        return ack_vec(st)
+    }
+    let _ = ensure_caller_idx(mut e, caller_slot)
+    if pre_advanced {
+        e.clock_dirty = true
+        let _ = e.world_clock.next_settlement_seq()
+    }
+
+    let applied: u32 = (node_count + edge_count + port_count).to_u32()
+    let out: Vec<u8> = Vec.with_capacity<u8>(SUBGRAPH_UPSERT_RESP_BYTES)
+    for _ in 0u64..SUBGRAPH_UPSERT_RESP_BYTES { out.push(0u8) }
+    wire.put_u16_le(mut out.view_of_mut(), 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut out.view_of_mut(), 2u64, STATUS_OK)
+    wire.put_u64_le(mut out.view_of_mut(), 4u64, e.world_clock.world_sim_tick)
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, applied)
+    wire.put_u16_le(mut out.view_of_mut(), 16u64, stitched_links)
+    wire.put_u16_le(mut out.view_of_mut(), 18u64, 0u16)
+    out
+}
+
+priv fn handle_subgraph_settle(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    let (code, sreq): (u16, IslandSettleRequest) = decode_subgraph_settle_req(req)
+    if code != STATUS_OK {
+        return ack_vec(code)
+    }
+    let respect_freeze: bool = (sreq.flags & SETTLE_FLAG_RESPECT_FREEZE) != 0u16
+    let detach: bool = (sreq.flags & SETTLE_FLAG_DETACH) != 0u16
+    let claim_only: bool = (sreq.flags & SETTLE_FLAG_CLAIM_ONLY) != 0u16
+
+    if respect_freeze && !claim_only && ((e.tick_flags & GOV_FLAG_FROZEN) != 0u8 || !e.last_runs_normally) {
+        return subgraph_settle_hdr_vec(SubgraphSettleRespHdr {
+            status: STATUS_OK,
+            node_count: 0u16,
+            settle_flags: 0u8,
+            tick_flags: e.tick_flags,
+            settled_world_tick: e.world_clock.world_sim_tick,
+            simulated_ticks: 0u64,
+            settlement_seq: e.world_clock.settlement_seq,
+            events_executed: 0u32,
+            peer_links: 0u16,
+            net_port_delta: 0i64,
+        })
+    }
+
+    let outcome: SubgraphSettleOutcome = e.shared_graph.settle_subgraph(
+        caller_slot,
+        sreq.island_id,
+        e.world_clock,
+        SubgraphSettleOpts {
+            max_offscreen_ticks: sreq.max_offscreen_ticks,
+            max_events: sreq.max_events,
+            expected_topology_rev: sreq.expected_topology_rev,
+            detach,
+            claim_only,
+        },
+    )
+    if outcome.status != STITCH_OK {
+        return subgraph_settle_hdr_vec(SubgraphSettleRespHdr {
+            status: outcome.status,
+            node_count: 0u16,
+            settle_flags: 0u8,
+            tick_flags: e.tick_flags,
+            settled_world_tick: outcome.settled_world_tick,
+            simulated_ticks: 0u64,
+            settlement_seq: e.world_clock.settlement_seq,
+            events_executed: 0u32,
+            peer_links: 0u16,
+            net_port_delta: 0i64,
+        })
+    }
+
+    let seq: u64 = if outcome.new_ticks_advanced > 0u64 {
+        e.clock_dirty = true
+        e.world_clock.next_settlement_seq()
+    } else {
+        e.world_clock.settlement_seq
+    }
+
+    let nn: u64 = outcome.nodes.len()
+    let total_bytes: u64 = SUBGRAPH_SETTLE_RESP_HDR_BYTES + nn * ISLAND_SETTLED_NODE_BYTES
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
+    for _ in 0u64..total_bytes { out.push(0u8) }
+    let sflags: u8 = (if outcome.completed { SETTLE_RESP_FLAG_COMPLETED } else { 0u8 })
+        | (if outcome.stalled { SETTLE_RESP_FLAG_STALLED } else { 0u8 })
+        | (if outcome.cross_mod_active { SETTLE_RESP_FLAG_CROSS_MOD_ACTIVE } else { 0u8 })
+    let _ = encode_subgraph_settle_resp_hdr(
+        mut out.view_of_mut(),
+        SubgraphSettleRespHdr {
+            status: STATUS_OK,
+            node_count: nn.to_u16(),
+            settle_flags: sflags,
+            tick_flags: e.tick_flags,
+            settled_world_tick: outcome.settled_world_tick,
+            simulated_ticks: outcome.simulated_ticks,
+            settlement_seq: seq,
+            events_executed: outcome.events_executed,
+            peer_links: outcome.peer_links,
+            net_port_delta: outcome.net_port_delta,
+        },
+    )
+    for i in 0u64..nn {
+        let off: u64 = SUBGRAPH_SETTLE_RESP_HDR_BYTES + i * ISLAND_SETTLED_NODE_BYTES
+        let _ = encode_island_settled_node(
+            mut out.view_of_mut(),
+            off,
+            IslandSettledNode {
+                id: outcome.nodes[i].id,
+                stored: outcome.nodes[i].stored,
+                secondary_stored: outcome.nodes[i].secondary_stored,
+                energy_stored: outcome.nodes[i].energy_stored,
+                progress_ticks: outcome.nodes[i].progress_ticks.to_u64(),
+            },
+        )
+    }
+    out
+}
+
+priv fn handle_subgraph_remove(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    if req.len() != SUBGRAPH_REMOVE_REQ_BYTES {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    if wire.get_u16_le(req, 0u64) != SIM_HOST_PROTO_VERSION {
+        return ack_vec(STATUS_BAD_VERSION)
+    }
+    let flags: u16 = wire.get_u16_le(req, 2u64)
+    if (flags & REMOVE_FLAG_SETTLE_PEERS) != flags || wire.get_u32_le(req, 12u64) != 0u32 {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    let subgraph_id: u64 = wire.get_u64_le(req, 4u64)
+    let settle_peers: bool = (flags & REMOVE_FLAG_SETTLE_PEERS) != 0u16
+    if e.shared_graph.remove_subgraph(caller_slot, subgraph_id, e.world_clock, settle_peers) {
+        e.clock_dirty = true
+        let _ = e.world_clock.next_settlement_seq()
+    }
+    ack_vec(STATUS_OK)
+}
+
+priv fn handle_factory_upsert(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    let (code, dec_opt): (u16, Option<FactoryUpsertDecoded>) = decode_factory_upsert_req(req)
+    if code != STATUS_OK {
+        return ack_vec(code)
+    }
+    let .Some(dec) = dec_opt else {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    let applied: u32 = (dec.nodes.len() + dec.edges.len() + dec.ports.len()).to_u32()
+    let sg: FactorySubgraph = FactorySubgraph.new(
+        caller_slot,
+        dec.subgraph_id,
+        dec.topology_rev,
+        e.world_clock.world_epoch,
+        e.world_clock.world_sim_tick,
+        (dec.flags & ISLAND_FLAG_OFFSCREEN_ELIGIBLE) != 0u16,
+        move dec.nodes,
+        move dec.edges,
+        move dec.ports,
+    )
+    let (st, stitched_links, pre_ticks): (u16, u16, u64) = e.factory_graph.upsert_subgraph(
+        move sg,
+        e.world_clock.world_sim_tick,
+    )
+    if st != STITCH_OK {
+        return ack_vec(st)
+    }
+    let _ = ensure_caller_idx(mut e, caller_slot)
+    if pre_ticks > 0u64 {
+        e.clock_dirty = true
+        let _ = e.world_clock.next_settlement_seq()
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(SUBGRAPH_UPSERT_RESP_BYTES)
+    for _ in 0u64..SUBGRAPH_UPSERT_RESP_BYTES { out.push(0u8) }
+    wire.put_u16_le(mut out.view_of_mut(), 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut out.view_of_mut(), 2u64, STATUS_OK)
+    wire.put_u64_le(mut out.view_of_mut(), 4u64, e.world_clock.world_sim_tick)
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, applied)
+    wire.put_u16_le(mut out.view_of_mut(), 16u64, stitched_links)
+    wire.put_u16_le(mut out.view_of_mut(), 18u64, 0u16)
+    out
+}
+
+priv fn handle_factory_settle(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    let (code, sreq): (u16, IslandSettleRequest) = decode_subgraph_settle_req(req)
+    if code != STATUS_OK {
+        return ack_vec(code)
+    }
+    let respect_freeze: bool = (sreq.flags & SETTLE_FLAG_RESPECT_FREEZE) != 0u16
+    let detach: bool = (sreq.flags & SETTLE_FLAG_DETACH) != 0u16
+    let claim_only: bool = (sreq.flags & SETTLE_FLAG_CLAIM_ONLY) != 0u16
+
+    if respect_freeze && !claim_only && ((e.tick_flags & GOV_FLAG_FROZEN) != 0u8 || !e.last_runs_normally) {
+        return factory_settle_hdr_vec(
+            STATUS_OK,
+            0u8,
+            e.tick_flags,
+            e.world_clock.world_sim_tick,
+            0u64,
+            e.world_clock.settlement_seq,
+            0u32,
+            0u16,
+        )
+    }
+
+    let outcome: FactorySettleOutcome = e.factory_graph.settle_subgraph(
+        caller_slot,
+        sreq.island_id,
+        e.world_clock.world_epoch,
+        e.world_clock.world_sim_tick,
+        SubgraphSettleOpts {
+            max_offscreen_ticks: sreq.max_offscreen_ticks,
+            max_events: sreq.max_events,
+            expected_topology_rev: sreq.expected_topology_rev,
+            detach,
+            claim_only,
+        },
+    )
+    if outcome.status != STITCH_OK {
+        return factory_settle_hdr_vec(
+            outcome.status,
+            0u8,
+            e.tick_flags,
+            outcome.settled_world_tick,
+            0u64,
+            e.world_clock.settlement_seq,
+            0u32,
+            0u16,
+        )
+    }
+
+    let seq: u64 = if outcome.new_ticks_advanced > 0u64 {
+        e.clock_dirty = true
+        e.world_clock.next_settlement_seq()
+    } else {
+        e.world_clock.settlement_seq
+    }
+    encode_factory_settle_resp(outcome, e.tick_flags, seq)
+}
+
+priv fn handle_factory_remove(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    if req.len() != SUBGRAPH_REMOVE_REQ_BYTES {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    if wire.get_u16_le(req, 0u64) != SIM_HOST_PROTO_VERSION {
+        return ack_vec(STATUS_BAD_VERSION)
+    }
+    let flags: u16 = wire.get_u16_le(req, 2u64)
+    if (flags & REMOVE_FLAG_SETTLE_PEERS) != flags || wire.get_u32_le(req, 12u64) != 0u32 {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    let subgraph_id: u64 = wire.get_u64_le(req, 4u64)
+    let settle_peers: bool = (flags & REMOVE_FLAG_SETTLE_PEERS) != 0u16
+    if e.factory_graph.remove_subgraph(
+        caller_slot,
+        subgraph_id,
+        e.world_clock.world_epoch,
+        e.world_clock.world_sim_tick,
+        settle_peers,
+    ) {
+        e.clock_dirty = true
+        let _ = e.world_clock.next_settlement_seq()
+    }
+    ack_vec(STATUS_OK)
+}
+
+priv fn handle_factory_live_tap(mut e: SimHostEngine, req: [u8]) -> Vec<u8> {
+    let (code, flags, treq): (u16, u16, LiveTapReq) = decode_factory_live_tap_req(req)
+    if code != STATUS_OK {
+        return ack_vec(code)
+    }
+    let respect_freeze: bool = (flags & SETTLE_FLAG_RESPECT_FREEZE) != 0u16
+    if respect_freeze && ((e.tick_flags & GOV_FLAG_FROZEN) != 0u8 || !e.last_runs_normally) {
+        return encode_factory_live_tap_resp(
+            LiveTapOutcome {
+                status: STATUS_OK,
+                peer_found: false,
+                settled_world_tick: e.world_clock.world_sim_tick,
+                moved_domain: treq.domain,
+                moved_resource_key: 0u64,
+                moved_meta_id: 0u32,
+                moved_amount: 0u64,
+                peer_remaining: 0u64,
+                events_executed: 0u32,
+            },
+            e.tick_flags,
+        )
+    }
+    let outcome: LiveTapOutcome = e.factory_graph.live_tap(
+        e.world_clock.world_epoch,
+        e.world_clock.world_sim_tick,
+        treq,
+    )
+    if outcome.status == STITCH_OK && (outcome.moved_amount > 0u64 || outcome.events_executed > 0u32) {
+        e.clock_dirty = true
+        let _ = e.world_clock.next_settlement_seq()
+    }
+    encode_factory_live_tap_resp(outcome, e.tick_flags)
+}
+
 /// Dispatches one `blood_marrow.sim_sched_host.v1` / v2 RPC for `caller_slot`.
 pub fn SimHostEngine.handle_call(
     mut e: SimHostEngine,
@@ -869,6 +1259,27 @@ pub fn SimHostEngine.handle_call(
     }
     if op == OP_ISLAND_REMOVE {
         return handle_island_remove(mut e, caller_slot, req)
+    }
+    if op == OP_PORT_SUBGRAPH_UPSERT {
+        return handle_subgraph_upsert(mut e, caller_slot, req)
+    }
+    if op == OP_PORT_SUBGRAPH_SETTLE {
+        return handle_subgraph_settle(mut e, caller_slot, req)
+    }
+    if op == OP_PORT_SUBGRAPH_REMOVE {
+        return handle_subgraph_remove(mut e, caller_slot, req)
+    }
+    if op == OP_FACTORY_SUBGRAPH_UPSERT {
+        return handle_factory_upsert(mut e, caller_slot, req)
+    }
+    if op == OP_FACTORY_SUBGRAPH_SETTLE {
+        return handle_factory_settle(mut e, caller_slot, req)
+    }
+    if op == OP_FACTORY_SUBGRAPH_REMOVE {
+        return handle_factory_remove(mut e, caller_slot, req)
+    }
+    if op == OP_FACTORY_LIVE_TAP {
+        return handle_factory_live_tap(mut e, req)
     }
     ack_vec(STATUS_UNKNOWN_OP)
 }

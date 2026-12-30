@@ -38,6 +38,12 @@ pub const OP_ISLAND_UPSERT: u16 = 7u16
 pub const OP_ISLAND_SETTLE: u16 = 8u16
 /// v2 Opcode 9: idempotently remove an `AutomationIsland` for `caller_slot`.
 pub const OP_ISLAND_REMOVE: u16 = 9u16
+/// v2.1 / 0.2.0 Opcode 10: upsert a mod-owned `PortSubgraph` (nodes + edges + boundary ports) into the shared port graph.
+pub const OP_PORT_SUBGRAPH_UPSERT: u16 = 10u16
+/// v2.1 / 0.2.0 Opcode 11: settle (or claim-only) a `PortSubgraph`'s stitched component and return caller's settled nodes + `net_port_delta`.
+pub const OP_PORT_SUBGRAPH_SETTLE: u16 = 11u16
+/// v2.1 / 0.2.0 Opcode 12: idempotently remove a `PortSubgraph` (optional pre-settle of peers).
+pub const OP_PORT_SUBGRAPH_REMOVE: u16 = 12u16
 
 pub const STATUS_OK: u16 = 0u16
 pub const STATUS_BAD_VERSION: u16 = 1u16
@@ -76,12 +82,18 @@ pub const CLOCK_FLAG_RUNS_NORMALLY: u8 = 1u8 << 1u8
 /// `OP_ISLAND_UPSERT` header flags.
 pub const ISLAND_FLAG_OFFSCREEN_ELIGIBLE: u16 = 1u16 << 0u16
 
-/// `OP_ISLAND_SETTLE` request flags.
+/// `OP_ISLAND_SETTLE` / `OP_PORT_SUBGRAPH_SETTLE` request flags.
 pub const SETTLE_FLAG_RESPECT_FREEZE: u16 = 1u16 << 0u16
+pub const SETTLE_FLAG_DETACH: u16 = 1u16 << 1u16
+pub const SETTLE_FLAG_CLAIM_ONLY: u16 = 1u16 << 2u16
 
-/// `OP_ISLAND_SETTLE` response `settle_flags` bits.
+/// `OP_PORT_SUBGRAPH_REMOVE` request flags.
+pub const REMOVE_FLAG_SETTLE_PEERS: u16 = 1u16 << 0u16
+
+/// `OP_ISLAND_SETTLE` / `OP_PORT_SUBGRAPH_SETTLE` response `settle_flags` bits.
 pub const SETTLE_RESP_FLAG_COMPLETED: u8 = 1u8 << 0u8
 pub const SETTLE_RESP_FLAG_STALLED: u8 = 1u8 << 1u8
+pub const SETTLE_RESP_FLAG_CROSS_MOD_ACTIVE: u8 = 1u8 << 2u8
 
 /// `OP_PING_STATUS` feature_flags bits.
 pub const FEAT_ONESHOT_EXACT: u16 = 1u16 << 0u16
@@ -90,6 +102,9 @@ pub const FEAT_CALLER_RESYNC_DETECT: u16 = 1u16 << 2u16
 pub const FEAT_INSTANCE_EPOCH_IN_PING: u16 = 1u16 << 3u16
 pub const FEAT_PERSISTED_WORLD_CLOCK: u16 = 1u16 << 4u16
 pub const FEAT_DECLARATIVE_ISLANDS: u16 = 1u16 << 5u16
+pub const FEAT_SHARED_PORT_ISLANDS: u16 = 1u16 << 6u16
+pub const FEAT_TYPED_FACTORY_ISLANDS: u16 = 1u16 << 7u16
+pub const FEAT_LIVE_BOUNDARY_TAP: u16 = 1u16 << 8u16
 
 pub const SIM_HOST_FEATURES: u16 = FEAT_ONESHOT_EXACT
     | FEAT_ZERO_UNLOADED_CATCHUP
@@ -97,6 +112,9 @@ pub const SIM_HOST_FEATURES: u16 = FEAT_ONESHOT_EXACT
     | FEAT_INSTANCE_EPOCH_IN_PING
     | FEAT_PERSISTED_WORLD_CLOCK
     | FEAT_DECLARATIVE_ISLANDS
+    | FEAT_SHARED_PORT_ISLANDS
+    | FEAT_TYPED_FACTORY_ISLANDS
+    | FEAT_LIVE_BOUNDARY_TAP
 
 pub const HDR_BYTES: u64 = 4u64
 pub const PING_RESP_BYTES: u64 = 24u64
@@ -115,6 +133,12 @@ pub const ISLAND_SETTLE_REQ_BYTES: u64 = 32u64
 pub const ISLAND_SETTLE_RESP_HDR_BYTES: u64 = 40u64
 pub const ISLAND_SETTLED_NODE_BYTES: u64 = 40u64
 pub const ISLAND_REMOVE_REQ_BYTES: u64 = 12u64
+pub const SUBGRAPH_UPSERT_HDR_BYTES: u64 = 28u64
+pub const SUBGRAPH_PORT_WIRE_BYTES: u64 = 48u64
+pub const SUBGRAPH_UPSERT_RESP_BYTES: u64 = 20u64
+pub const SUBGRAPH_SETTLE_REQ_BYTES: u64 = 32u64
+pub const SUBGRAPH_SETTLE_RESP_HDR_BYTES: u64 = 48u64
+pub const SUBGRAPH_REMOVE_REQ_BYTES: u64 = 16u64
 
 /// Wire caps matching Marrow's `256 KiB` `SERVICE_MAX_IO_BYTES`.
 pub const SERVICE_MAX_IO_BYTES: u64 = 262_144u64
@@ -123,6 +147,7 @@ pub const MAX_BATCH_UPSERT_RECS: u64 = 8_191u64
 pub const MAX_BATCH_CHUNK_VIS_RECS: u64 = 16_383u64
 pub const MAX_ISLAND_NODES_PER_RPC: u64 = 2_048u64
 pub const MAX_ISLAND_EDGES_PER_RPC: u64 = 4_096u64
+pub const MAX_SUBGRAPH_PORTS_PER_RPC: u64 = 4_096u64
 
 pub const VIS_UNLOADED: u8 = 0u8
 pub const VIS_LOADED_UNOBSERVED: u8 = 1u8
@@ -733,5 +758,154 @@ pub fn encode_island_remove_req(mut dst: [u8], island_id: u64) -> bool {
     wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
     wire.put_u16_le(mut dst, 2u64, 0u16)
     wire.put_u64_le(mut dst, 4u64, island_id)
+    true
+}
+
+@derive(Copy, Eq)
+pub struct SubgraphSettleRespHdr {
+    pub status: u16
+    pub node_count: u16
+    pub settle_flags: u8
+    pub tick_flags: u8
+    pub settled_world_tick: u64
+    pub simulated_ticks: u64
+    pub settlement_seq: u64
+    pub events_executed: u32
+    pub peer_links: u16
+    pub net_port_delta: i64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_boundary_port_wire(mut dst: [u8], off: u64, p: BoundaryPort) -> bool {
+    if off > dst.len() || dst.len() - off < SUBGRAPH_PORT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, p.node_id)
+    wire.put_i32_le(mut dst, off + 8u64, p.dim)
+    wire.put_i32_le(mut dst, off + 12u64, p.x)
+    wire.put_i32_le(mut dst, off + 16u64, p.y)
+    wire.put_i32_le(mut dst, off + 20u64, p.z)
+    dst[off + 24u64] = p.face
+    dst[off + 25u64] = p.dir_mask
+    wire.put_u16_le(mut dst, off + 26u64, 0u16)
+    wire.put_u64_le(mut dst, off + 28u64, p.domain)
+    wire.put_u64_le(mut dst, off + 36u64, p.max_rate)
+    wire.put_u32_le(mut dst, off + 44u64, 0u32)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_boundary_port_wire(src: [u8], off: u64) -> Option<BoundaryPort> {
+    if off > src.len() || src.len() - off < SUBGRAPH_PORT_WIRE_BYTES {
+        return .None
+    }
+    let face: u8 = src[off + 24u64]
+    let dir_mask: u8 = src[off + 25u64]
+    if face > 5u8
+        || dir_mask == 0u8
+        || (dir_mask & PORT_DIR_BOTH) != dir_mask
+        || wire.get_u16_le(src, off + 26u64) != 0u16
+        || wire.get_u32_le(src, off + 44u64) != 0u32
+    {
+        return .None
+    }
+    .Some(BoundaryPort {
+        node_id: wire.get_u64_le(src, off + 0u64),
+        dim: wire.get_i32_le(src, off + 8u64),
+        x: wire.get_i32_le(src, off + 12u64),
+        y: wire.get_i32_le(src, off + 16u64),
+        z: wire.get_i32_le(src, off + 20u64),
+        face,
+        dir_mask,
+        domain: wire.get_u64_le(src, off + 28u64),
+        max_rate: wire.get_u64_le(src, off + 36u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_subgraph_settle_req(src: [u8]) -> (u16, IslandSettleRequest) {
+    let empty: IslandSettleRequest = IslandSettleRequest {
+        flags: 0u16,
+        island_id: 0u64,
+        max_offscreen_ticks: 0u64,
+        max_events: 0u32,
+        expected_topology_rev: 0u64,
+    }
+    if src.len() != SUBGRAPH_SETTLE_REQ_BYTES {
+        return (STATUS_BAD_LENGTH, empty)
+    }
+    if wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+        return (STATUS_BAD_VERSION, empty)
+    }
+    let flags: u16 = wire.get_u16_le(src, 2u64)
+    let valid: u16 = SETTLE_FLAG_RESPECT_FREEZE | SETTLE_FLAG_DETACH | SETTLE_FLAG_CLAIM_ONLY
+    if (flags & valid) != flags {
+        return (STATUS_BAD_LENGTH, empty)
+    }
+    (STATUS_OK, IslandSettleRequest {
+        flags,
+        island_id: wire.get_u64_le(src, 4u64),
+        max_offscreen_ticks: wire.get_u64_le(src, 12u64),
+        max_events: wire.get_u32_le(src, 20u64),
+        expected_topology_rev: wire.get_u64_le(src, 24u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_subgraph_settle_resp_hdr(mut dst: [u8], h: SubgraphSettleRespHdr) -> bool {
+    if dst.len() < SUBGRAPH_SETTLE_RESP_HDR_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, h.status)
+    wire.put_u16_le(mut dst, 4u64, h.node_count)
+    dst[6u64] = h.settle_flags
+    dst[7u64] = h.tick_flags
+    wire.put_u64_le(mut dst, 8u64, h.settled_world_tick)
+    wire.put_u64_le(mut dst, 16u64, h.simulated_ticks)
+    wire.put_u64_le(mut dst, 24u64, h.settlement_seq)
+    wire.put_u32_le(mut dst, 32u64, h.events_executed)
+    wire.put_u16_le(mut dst, 36u64, h.peer_links)
+    wire.put_u16_le(mut dst, 38u64, 0u16)
+    wire.put_i64_le(mut dst, 40u64, h.net_port_delta)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_subgraph_settle_resp_hdr(src: [u8]) -> Option<SubgraphSettleRespHdr> {
+    if src.len() < SUBGRAPH_SETTLE_RESP_HDR_BYTES
+        || wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION
+        || wire.get_u16_le(src, 38u64) != 0u16
+    {
+        return .None
+    }
+    let node_count: u16 = wire.get_u16_le(src, 4u64)
+    let expected: u64 = SUBGRAPH_SETTLE_RESP_HDR_BYTES + node_count.to_u64() * ISLAND_SETTLED_NODE_BYTES
+    if src.len() != expected {
+        return .None
+    }
+    .Some(SubgraphSettleRespHdr {
+        status: wire.get_u16_le(src, 2u64),
+        node_count,
+        settle_flags: src[6u64],
+        tick_flags: src[7u64],
+        settled_world_tick: wire.get_u64_le(src, 8u64),
+        simulated_ticks: wire.get_u64_le(src, 16u64),
+        settlement_seq: wire.get_u64_le(src, 24u64),
+        events_executed: wire.get_u32_le(src, 32u64),
+        peer_links: wire.get_u16_le(src, 36u64),
+        net_port_delta: wire.get_i64_le(src, 40u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_subgraph_remove_req(mut dst: [u8], flags: u16, subgraph_id: u64) -> bool {
+    if dst.len() < SUBGRAPH_REMOVE_REQ_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, flags)
+    wire.put_u64_le(mut dst, 4u64, subgraph_id)
+    wire.put_u32_le(mut dst, 12u64, 0u32)
     true
 }

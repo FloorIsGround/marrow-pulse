@@ -1,0 +1,61 @@
+namespace pulse_vanilla
+
+test "vanilla_planner_wires_chest_hopper_furnace_and_diffs_slots" {
+    let k_raw_iron: u64 = prim.id_hash_full("minecraft:raw_iron")
+    let k_iron_ingot: u64 = prim.id_hash_full("minecraft:iron_ingot")
+    let k_coal: u64 = prim.id_hash_full("minecraft:coal")
+    let cid: ChunkId = ChunkId { dim: 0i32, cx: 0i32, cz: 0i32 }
+
+    let chest: VanillaBlockSnap = VanillaBlockSnap {
+        node_id: 1u64,
+        pos: BlockPos { dim: 0i32, x: 0i32, y: 66i32, z: 0i32 },
+        kind: VKIND_CONTAINER,
+        facing: 0u8,
+        active: true,
+        slots: [
+            VanillaSlotSnap { slot_id: 0u16, item_hash: k_raw_iron, meta_id: 0u32, amount: 16u64, max_stack: 64u64 },
+        ],
+        furnace: empty_furnace_recipe(),
+    }
+    let hop: VanillaBlockSnap = VanillaBlockSnap {
+        node_id: 2u64,
+        pos: BlockPos { dim: 0i32, x: 0i32, y: 65i32, z: 0i32 },
+        kind: VKIND_HOPPER,
+        facing: 0u8, // pointing DOWN into furnace!
+        active: true,
+        slots: [
+            VanillaSlotSnap { slot_id: 0u16, item_hash: 0u64, meta_id: 0u32, amount: 0u64, max_stack: 64u64 },
+        ],
+        furnace: empty_furnace_recipe(),
+    }
+    let fr: VanillaFurnaceRecipe = empty_furnace_recipe()
+    fr.has_recipe = true
+    fr.in_hash = k_raw_iron
+    fr.out_hash = k_iron_ingot
+    fr.out_count = 1u64
+    fr.cook_ticks = 200u32
+    fr.has_fuel_rule = true
+    fr.fuel_hash = k_coal
+    fr.fuel_burn_ticks = 1600u64
+    let furn: VanillaBlockSnap = VanillaBlockSnap {
+        node_id: 3u64,
+        pos: BlockPos { dim: 0i32, x: 0i32, y: 64i32, z: 0i32 },
+        kind: VKIND_FURNACE,
+        facing: 0u8,
+        active: true,
+        slots: [
+            VanillaSlotSnap { slot_id: 0u16, item_hash: k_raw_iron, meta_id: 0u32, amount: 2u64, max_stack: 64u64 },
+            VanillaSlotSnap { slot_id: 1u16, item_hash: k_coal, meta_id: 0u32, amount: 4u64, max_stack: 64u64 },
+            VanillaSlotSnap { slot_id: 2u16, item_hash: 0u64, meta_id: 0u32, amount: 0u64, max_stack: 64u64 },
+        ],
+        furnace: fr,
+    }
+
+    let b: pulse_client.FactoryBuilder = build_chunk_factory(cid, 1u64, [move chest, move hop, move furn])
+    let enc: Option<Vec<u8>> = pulse_client.encode_factory_upsert(b)
+    assert enc is .Some(_)
+    if enc is .Some(bytes) {
+        assert wire.get_u16_le(bytes.view_of(), 20u64) == 3u16 // 3 nodes
+        assert wire.get_u16_le(bytes.view_of(), 22u64) == 2u16 // 2 internal hopper edges (chest->hop, hop->furn)
+    }
+}

@@ -184,6 +184,8 @@ pub struct AutomationIsland {
     pub edges: Vec<IslandEdge>
     priv node_index: Map<u64, u64>
     priv resolved_edges: Vec<ResolvedEdge>
+    pub edge_transferred: Vec<u64>
+    priv edge_snap_before: Vec<u64>
     priv margins: Vec<NodeMargins>
     priv consumer_taken: Vec<u64>
     priv snap_before: Vec<NodeSnapshot>
@@ -206,10 +208,21 @@ pub fn AutomationIsland.new(
         edges: Vec.new<IslandEdge>(),
         node_index: Map.new<u64, u64>(),
         resolved_edges: Vec.new<ResolvedEdge>(),
+        edge_transferred: Vec.new<u64>(),
+        edge_snap_before: Vec.new<u64>(),
         margins: Vec.new<NodeMargins>(),
         consumer_taken: Vec.new<u64>(),
         snap_before: Vec.new<NodeSnapshot>(),
     }
+}
+
+pub fn AutomationIsland.resolved_edge_count(isl: AutomationIsland) -> u64 {
+    isl.resolved_edges.len()
+}
+
+pub fn AutomationIsland.resolved_edge_endpoints(isl: AutomationIsland, idx: u64) -> (u64, u64, u64) {
+    let re: ResolvedEdge = isl.resolved_edges[idx]
+    (isl.nodes[re.from_idx].id, isl.nodes[re.to_idx].id, re.domain)
 }
 
 /// Stamps an explicit durable world-clock anchor `(world_epoch, tick)` onto this island,
@@ -399,6 +412,10 @@ pub fn AutomationIsland.finalize_topology(mut isl: AutomationIsland) {
 
     isl.resolved_edges.clear()
     isl.resolved_edges.reserve(en)
+    isl.edge_transferred.clear()
+    isl.edge_transferred.reserve(en)
+    isl.edge_snap_before.clear()
+    isl.edge_snap_before.reserve(en)
     for k in 0u64..en {
         let e: IslandEdge = isl.edges[k]
         let from_opt: Option<u64> = try { .Some(isl.node_index.get(e.from_id)?) } catch { std.NotFound { .. } => .None }
@@ -410,6 +427,8 @@ pub fn AutomationIsland.finalize_topology(mut isl: AutomationIsland) {
                 domain: e.domain,
                 max_rate: e.max_rate_per_tick,
             })
+            isl.edge_transferred.push(0u64)
+            isl.edge_snap_before.push(0u64)
         }
     }
 
@@ -613,6 +632,7 @@ pub fn AutomationIsland.step_one_tick(mut isl: AutomationIsland) -> bool {
         } else {
             isl.nodes[ti].stored += moved
         }
+        isl.edge_transferred[e_i] = sat_add_u64(isl.edge_transferred[e_i], moved)
     }
 
     // Phase C: Discrete recipe processing (strict input/output/energy guards, zero waste).
@@ -806,6 +826,7 @@ pub fn AutomationIsland.advance_exact(
     let simulated: u64 = 0u64
     let events: u32 = 0u32
     let nn: u64 = isl.nodes.len()
+    let ne: u64 = isl.resolved_edges.len()
 
     while simulated < delta_ticks {
         if max_events > 0u32 && events >= max_events {
@@ -825,6 +846,9 @@ pub fn AutomationIsland.advance_exact(
                 energy_stored: isl.nodes[i].energy_stored,
                 progress_ticks: isl.nodes[i].progress_ticks,
             }
+        }
+        for e_i in 0u64..ne {
+            isl.edge_snap_before[e_i] = isl.edge_transferred[e_i]
         }
 
         let any_completed: bool = isl.step_one_tick()
@@ -847,7 +871,21 @@ pub fn AutomationIsland.advance_exact(
             false
         }
         if !changed {
-            // Steady-state stall: remaining ticks are guaranteed no-ops in O(1).
+            // Steady-state stall: remaining ticks are guaranteed identical in O(1).
+            let rem_stall: u64 = delta_ticks - simulated
+            if rem_stall > 0u64 {
+                for e_i in 0u64..ne {
+                    let e_step: u64 = isl.edge_transferred[e_i] - isl.edge_snap_before[e_i]
+                    if e_step > 0u64 {
+                        let add: u64 = if e_step > 0xFFFF_FFFF_FFFF_FFFFu64 / rem_stall {
+                            0xFFFF_FFFF_FFFF_FFFFu64
+                        } else {
+                            e_step * rem_stall
+                        }
+                        isl.edge_transferred[e_i] = sat_add_u64(isl.edge_transferred[e_i], add)
+                    }
+                }
+            }
             return IslandSettleResult {
                 simulated_ticks: delta_ticks,
                 events_executed: events,
@@ -880,6 +918,17 @@ pub fn AutomationIsland.advance_exact(
                     }
                     if isl.nodes[i].progress_ticks > sb.progress_ticks {
                         isl.nodes[i].progress_ticks += ((isl.nodes[i].progress_ticks - sb.progress_ticks).to_u64() * jump).to_u32()
+                    }
+                }
+                for e_i in 0u64..ne {
+                    let e_step: u64 = isl.edge_transferred[e_i] - isl.edge_snap_before[e_i]
+                    if e_step > 0u64 {
+                        let add: u64 = if e_step > 0xFFFF_FFFF_FFFF_FFFFu64 / jump {
+                            0xFFFF_FFFF_FFFF_FFFFu64
+                        } else {
+                            e_step * jump
+                        }
+                        isl.edge_transferred[e_i] = sat_add_u64(isl.edge_transferred[e_i], add)
                     }
                 }
                 simulated += jump

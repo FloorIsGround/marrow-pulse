@@ -29,18 +29,18 @@ trap 'rm -rf "$TMP"' EXIT
 "$MARROW_BIN" tree "$ROOT/packages"
 "$MARROW_BIN" check "$ROOT/packages/pulse_core" --sandbox
 "$MARROW_BIN" pack "$ROOT/packages/pulse_core" -o "$TMP/pack_core" --json
+"$MARROW_BIN" pack "$ROOT/packages/pulse_client" -o "$TMP/pack_client" --json
+"$MARROW_BIN" pack "$ROOT/packages/pulse_vanilla" -o "$TMP/pack_vanilla" --json
 "$MARROW_BIN" pack "$ROOT/packages/pulse_kit" -o "$TMP/pack_kit" --json
 "$MARROW_BIN" pack "$ROOT/packages/pulse_governor" -o "$TMP/pack_gov" --json
 
 WS="$TMP/ws"
 mkdir -p "$WS/mods"
 cp -R "$MARROW_SDK"/* "$WS/"
-cp -R "$ROOT/packages/pulse_core" "$WS/mods/pulse_core"
-cp -R "$ROOT/packages/pulse_kit" "$WS/mods/pulse_kit"
-cp -R "$ROOT/packages/pulse_governor" "$WS/mods/pulse_governor"
-sed -i 's|unloaded: \["marrow.blood"\]|unloaded: ["mods/pulse_core/marrow.blood"]|' "$WS/mods/pulse_core/package.blood"
-sed -i 's|unloaded: \["marrow.blood"\]|unloaded: ["mods/pulse_kit/marrow.blood"]|' "$WS/mods/pulse_kit/package.blood"
-sed -i 's|unloaded: \["marrow.blood"\]|unloaded: ["mods/pulse_governor/marrow.blood"]|' "$WS/mods/pulse_governor/package.blood"
+for pkg in pulse_core pulse_client pulse_vanilla pulse_kit pulse_governor; do
+    cp -R "$ROOT/packages/$pkg" "$WS/mods/$pkg"
+    sed -i "s|unloaded: \[\"marrow.blood\"\]|unloaded: [\"mods/$pkg/marrow.blood\"]|" "$WS/mods/$pkg/package.blood"
+done
 python3 - "$WS/workspace.blood" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -48,10 +48,10 @@ t = p.read_text()
 idx = t.rfind("]")
 before = t[:idx].rstrip()
 if not before.endswith(","): before += ","
-p.write_text(before + '\n        "mods/pulse_core",\n        "mods/pulse_kit",\n        "mods/pulse_governor"\n    ]\n}\n')
+p.write_text(before + '\n        "mods/pulse_core",\n        "mods/pulse_client",\n        "mods/pulse_vanilla",\n        "mods/pulse_kit",\n        "mods/pulse_governor"\n    ]\n}\n')
 PY
 
-for pkg in pulse_core pulse_kit pulse_governor; do
+for pkg in pulse_core pulse_client pulse_vanilla pulse_kit pulse_governor; do
     (cd "$WS" && "$BLOOD_BIN" --no-color --db "$TMP/db" check "$pkg" && "$BLOOD_BIN" --no-color --db "$TMP/db" lint "$pkg" && "$BLOOD_BIN" --no-color --db "$TMP/db" test "$pkg")
 done
 

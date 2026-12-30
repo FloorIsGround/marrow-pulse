@@ -1,0 +1,62 @@
+Kit {
+    id: "pulse-client"
+    name: "Pulse Client Kit"
+    version: "0.2.0"
+    description: "Zero-dependency Marrow client helper for Pulse: ergonomic builders, binary codecs, world-clock checks, two-step settlement, and CLAIM_ONLY break guards for optional Pulse integration."
+    license: "MIT"
+    authors: ["FloorIsGround"]
+    repo: "https://github.com/FloorIsGround/marrow-pulse"
+    sdk: "^0.3.25"
+    side: .Server
+    mc: ["26.4.1"]
+    caps: []
+    hooks: []
+    provides: ["pulse.client.v1"]
+    exports: [
+        "pulse_client.PULSE_SERVICE_V1",
+        "pulse_client.FEAT_TYPED_FACTORY_ISLANDS",
+        "pulse_client.FEAT_LIVE_BOUNDARY_TAP",
+        "pulse_client.PORT_FACE_CHANNEL",
+        "pulse_client.TAP_MODE_EXTRACT",
+        "pulse_client.TAP_MODE_INSERT",
+        "pulse_client.PulseLiveTapReceipt",
+        "pulse_client.DOMAIN_ITEM",
+        "pulse_client.DOMAIN_FLUID",
+        "pulse_client.DOMAIN_ENERGY",
+        "pulse_client.DOMAIN_CHEMICAL",
+        "pulse_client.DOMAIN_HEAT",
+        "pulse_client.DOMAIN_INTERNAL",
+        "pulse_client.RES_ENERGY",
+        "pulse_client.RES_HEAT",
+        "pulse_client.SLOT_STORAGE",
+        "pulse_client.SLOT_INPUT",
+        "pulse_client.SLOT_OUTPUT",
+        "pulse_client.SLOT_FUEL",
+        "pulse_client.SLOT_ENERGY",
+        "pulse_client.SLOT_INTERNAL",
+        "pulse_client.NODE_ENABLED",
+        "pulse_client.NODE_EXTERNAL_BOUNDARY",
+        "pulse_client.NODE_ROUND_ROBIN_OUT",
+        "pulse_client.RULE_ENABLED",
+        "pulse_client.RULE_WHEN_OUTPUT_EMPTY",
+        "pulse_client.RULE_REQUIRE_NEXT_READY",
+        "pulse_client.RULE_DECAY_TICK_INPUT",
+        "pulse_client.FILTER_NONE",
+        "pulse_client.FILTER_WHITELIST",
+        "pulse_client.FILTER_BLACKLIST",
+        "pulse_client.PORT_SEND",
+        "pulse_client.PORT_RECEIVE",
+        "pulse_client.PORT_BOTH",
+        "pulse_client.PulseClock",
+        "pulse_client.PulseParkReceipt",
+        "pulse_client.PulsePortDelta",
+        "pulse_client.PulseSettledSlot",
+        "pulse_client.PulseSettledNode",
+        "pulse_client.PulseFactoryReceipt",
+        "pulse_client.FactoryBuilder",
+        "pulse_client.PulseClient",
+        "pulse_client.encode_factory_upsert",
+        "pulse_client.decode_factory_settle_resp",
+    ]
+    deps: []
+}

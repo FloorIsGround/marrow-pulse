@@ -1,0 +1,35 @@
+Mod {
+    id: "pulse-vanilla"
+    name: "Pulse Vanilla Bridge"
+    version: "0.2.0"
+    description: "Optional server-only bridge connecting vanilla Chests, Barrels, Hoppers, Furnaces, Blast Furnaces, and Smokers into Pulse's cross-mod unloaded automation islands."
+    license: "MIT"
+    authors: ["FloorIsGround"]
+    repo: "https://github.com/FloorIsGround/marrow-pulse"
+    namespaces: ["pulse_vanilla"]
+    side: .Server
+    sdk: "^0.3.25"
+    mc: ["26.4.1"]
+    caps: [.WorldRead, .WorldWrite, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .WorldLoad,
+        .WorldSave,
+        .ChunkUnload,
+        .ChunkLoad,
+        .BlockPlace,
+        .BlockInteract,
+        .BlockBreak,
+        .BlockBreakCommitted,
+        .ServerTick,
+    ]
+    provides: ["pulse.vanilla.v1"]
+    exports: []
+    deps: [
+        Dep { id: "pulse-client", req: "^0.2.0" },
+    ]
+    optional_deps: [
+        Dep { id: "pulse", req: "^0.2.0" },
+    ]
+}

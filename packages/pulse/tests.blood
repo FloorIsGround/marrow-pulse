@@ -1106,3 +1106,344 @@ test "coalesced_world_clock_save_flushes_on_interval_op6_op8_and_shutdown" {
         assert c32.world_sim_tick == 32u64 && c32.settlement_seq == 1u64
     }
 }
+
+priv fn make_subgraph_upsert_req(
+    subgraph_id: u64,
+    topo_rev: u64,
+    offscreen: bool,
+    nodes: [pulse_core.IslandNode],
+    edges: [pulse_core.IslandEdge],
+    ports: [pulse_core.BoundaryPort],
+) -> Vec<u8> {
+    let total: u64 = SUBGRAPH_UPSERT_HDR_BYTES
+        + nodes.len() * ISLAND_NODE_WIRE_BYTES
+        + edges.len() * ISLAND_EDGE_WIRE_BYTES
+        + ports.len() * SUBGRAPH_PORT_WIRE_BYTES
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0u64..total { out.push(0u8) }
+    wire.put_u16_le(mut out.view_of_mut(), 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut out.view_of_mut(), 2u64, if offscreen { ISLAND_FLAG_OFFSCREEN_ELIGIBLE } else { 0u16 })
+    wire.put_u64_le(mut out.view_of_mut(), 4u64, subgraph_id)
+    wire.put_u64_le(mut out.view_of_mut(), 12u64, topo_rev)
+    wire.put_u16_le(mut out.view_of_mut(), 20u64, nodes.len().to_u16())
+    wire.put_u16_le(mut out.view_of_mut(), 22u64, edges.len().to_u16())
+    wire.put_u16_le(mut out.view_of_mut(), 24u64, ports.len().to_u16())
+    let off: u64 = SUBGRAPH_UPSERT_HDR_BYTES
+    for i in 0u64..nodes.len() {
+        let _ = encode_island_node_wire(mut out.view_of_mut(), off + i * ISLAND_NODE_WIRE_BYTES, nodes[i])
+    }
+    let eoff: u64 = off + nodes.len() * ISLAND_NODE_WIRE_BYTES
+    for i in 0u64..edges.len() {
+        let _ = encode_island_edge_wire(mut out.view_of_mut(), eoff + i * ISLAND_EDGE_WIRE_BYTES, edges[i])
+    }
+    let poff: u64 = eoff + edges.len() * ISLAND_EDGE_WIRE_BYTES
+    for i in 0u64..ports.len() {
+        let _ = encode_boundary_port_wire(mut out.view_of_mut(), poff + i * SUBGRAPH_PORT_WIRE_BYTES, ports[i])
+    }
+    out
+}
+
+test "op10_op11_op12_cross_mod_shared_port_island_rpc_roundtrip_and_conservation" {
+    let eng: SimHostEngine = SimHostEngine.new(77u32)
+    eng.load_world_clock(pulse_core.WorldSimClock { world_epoch: 901u64, world_sim_tick: 100u64, settlement_seq: 1u64 })
+
+    // Verify FEAT_SHARED_PORT_ISLANDS (0x0040) advertised in OP_PING_STATUS.
+    let ping_raw: Vec<u8> = eng.handle_call(1u32, OP_PING_STATUS, make_empty_req().view_of())
+    let .Some(ping) = decode_ping_resp(ping_raw.view_of()) else { assert false; return }
+    assert (ping.feature_flags & FEAT_SHARED_PORT_ISLANDS) != 0u16
+
+    // Caller 10 (Powah): Furnator (48,000 FE, output=20, cap=20,000) -> East port at (5,64,4).
+    let n_p: pulse_core.IslandNode = pulse_core.island_producer(1u64, pulse_core.DOMAIN_ENERGY, 48_000u64, false, 0u64, 20_000u64, 20u64)
+    let pt_p: pulse_core.BoundaryPort = pulse_core.BoundaryPort {
+        node_id: 1u64, dim: 0i32, x: 5i32, y: 64i32, z: 4i32,
+        face: 5u8, dir_mask: pulse_core.PORT_DIR_SEND, domain: pulse_core.DOMAIN_ENERGY, max_rate: 80u64,
+    }
+    let up_p: Vec<u8> = make_subgraph_upsert_req(1u64, 1u64, true, [n_p], [], [pt_p])
+    let ack_p: Vec<u8> = eng.handle_call(10u32, OP_PORT_SUBGRAPH_UPSERT, up_p.view_of())
+    assert ack_p.len() == SUBGRAPH_UPSERT_RESP_BYTES
+    assert wire.get_u16_le(ack_p.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u64_le(ack_p.view_of(), 4u64) == 100u64
+    assert wire.get_u16_le(ack_p.view_of(), 16u64) == 0u16
+
+    // Caller 20 (Charging Gadgets): Station Tank (0/1,000,000) -> Gadget (0/1,000,000) with West port at (6,64,4).
+    let n_t: pulse_core.IslandNode = pulse_core.island_buffer(1u64, pulse_core.DOMAIN_ENERGY, 0u64, 1_000_000u64, 2_500u64)
+    let n_g: pulse_core.IslandNode = pulse_core.island_consumer(2u64, pulse_core.DOMAIN_ENERGY, 0u64, 1_000_000u64, 2_500u64)
+    let e_tg: pulse_core.IslandEdge = pulse_core.IslandEdge {
+        from_id: 1u64, to_id: 2u64, domain: pulse_core.DOMAIN_ENERGY,
+        max_rate_per_tick: 2_500u64, from_port_gen: 0u64, to_port_gen: 0u64,
+    }
+    let pt_c: pulse_core.BoundaryPort = pulse_core.BoundaryPort {
+        node_id: 1u64, dim: 0i32, x: 6i32, y: 64i32, z: 4i32,
+        face: 4u8, dir_mask: pulse_core.PORT_DIR_RECEIVE, domain: pulse_core.DOMAIN_ENERGY, max_rate: 1_000_000u64,
+    }
+    let up_c: Vec<u8> = make_subgraph_upsert_req(1u64, 1u64, true, [n_t, n_g], [e_tg], [pt_c])
+    let ack_c: Vec<u8> = eng.handle_call(20u32, OP_PORT_SUBGRAPH_UPSERT, up_c.view_of())
+    assert ack_c.len() == SUBGRAPH_UPSERT_RESP_BYTES
+    assert wire.get_u16_le(ack_c.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(ack_c.view_of(), 16u64) == 1u16
+
+    // Advance 1,000 running ticks (100 -> 1,100).
+    for t in 1u64..1_001u64 {
+        eng.sync_clock(running_sample(t), .ServerTickHook)
+    }
+    assert eng.world_clock.world_sim_tick == 1_100u64
+
+    // Caller 10 reloads & detaches first.
+    let sreq_p: Vec<u8> = make_island_settle_req(SETTLE_FLAG_DETACH, 1u64, 1_000u64, 65_536u32, 1u64)
+    let resp_p: Vec<u8> = eng.handle_call(10u32, OP_PORT_SUBGRAPH_SETTLE, sreq_p.view_of())
+    let .Some(hp) = decode_subgraph_settle_resp_hdr(resp_p.view_of()) else { assert false; return }
+    assert hp.status == STATUS_OK && hp.node_count == 1u16 && hp.simulated_ticks == 1_000u64
+    assert (hp.settle_flags & SETTLE_RESP_FLAG_CROSS_MOD_ACTIVE) != 0u8
+    assert hp.net_port_delta == -20_000i64
+    let .Some(sn_p) = decode_island_settled_node(resp_p.view_of(), SUBGRAPH_SETTLE_RESP_HDR_BYTES) else { assert false; return }
+    assert sn_p.stored == 28_000u64 && sn_p.secondary_stored == 0u64
+
+    // Caller 20 reloads & detaches immediately after on the same tick.
+    let sreq_c: Vec<u8> = make_island_settle_req(SETTLE_FLAG_DETACH, 1u64, 1_000u64, 65_536u32, 1u64)
+    let resp_c: Vec<u8> = eng.handle_call(20u32, OP_PORT_SUBGRAPH_SETTLE, sreq_c.view_of())
+    let .Some(hc) = decode_subgraph_settle_resp_hdr(resp_c.view_of()) else { assert false; return }
+    assert hc.status == STATUS_OK && hc.node_count == 2u16 && hc.simulated_ticks == 1_000u64
+    assert hc.net_port_delta == 20_000i64
+    let .Some(sn_t) = decode_island_settled_node(resp_c.view_of(), SUBGRAPH_SETTLE_RESP_HDR_BYTES) else { assert false; return }
+    let .Some(sn_g) = decode_island_settled_node(resp_c.view_of(), SUBGRAPH_SETTLE_RESP_HDR_BYTES + ISLAND_SETTLED_NODE_BYTES) else { assert false; return }
+    assert sn_t.stored == 0u64 && sn_g.stored == 20_000u64
+    assert hp.net_port_delta + hc.net_port_delta == 0i64
+
+    // Idempotent op12 remove on already-detached subgraph returns STATUS_OK.
+    let rreq: [u8; 16] = [0u8; 16]
+    assert encode_subgraph_remove_req(mut rreq, 0u16, 1u64)
+    let rack: Vec<u8> = eng.handle_call(10u32, OP_PORT_SUBGRAPH_REMOVE, rreq)
+    assert wire.get_u16_le(rack.view_of(), 2u64) == STATUS_OK
+}
+
+test "factory_op13_op14_op15_three_mod_wire_roundtrip_and_freeze" {
+    let eng: SimHostEngine = SimHostEngine.new(42u32)
+    eng.load_world_clock(pulse_core.WorldSimClock.new(0xCAFE_BEEFu64))
+    eng.sync_clock(HostClockSample {
+        host_tick: 1u64, runs_normally: true, frozen_flag: false, sprinting_flag: false,
+    }, .ServerTickHook)
+
+    // Verify OP_PING_STATUS advertises FEAT_TYPED_FACTORY_ISLANDS (1 << 7).
+    let preq: [u8; 4] = [0u8; 4]
+    wire.put_u16_le(mut preq, 0u64, SIM_HOST_PROTO_VERSION)
+    let presp: Vec<u8> = eng.handle_call(1u32, OP_PING_STATUS, preq)
+    assert wire.get_u16_le(presp.view_of(), 2u64) == STATUS_OK
+    assert (wire.get_u16_le(presp.view_of(), 10u64) & FEAT_TYPED_FACTORY_ISLANDS) != 0u16
+
+    // Mod 10 (`pulse-vanilla`): Chest (1 Coal) pushing EAST at (0, 64, 0) every 8 ticks.
+    let k_coal: u64 = 5001u64
+    let k_burn: u64 = 9005u64
+    let n_van: pulse_core.FactoryNode = pulse_core.FactoryNode.new(1u64, pulse_core.FNODE_FLAG_ENABLED)
+    n_van.slots.push(pulse_core.factory_slot(
+        0u16, pulse_core.SLOT_ROLE_STORAGE, pulse_core.TYPED_DOMAIN_ITEM, k_coal, 0u32, 1u64, 64u64,
+    ))
+    let p_van: pulse_core.FactoryBoundaryPort = pulse_core.factory_boundary_port(
+        1u64, 0i32, 0i32, 64i32, 0i32, 5u8, pulse_core.PORT_DIR_SEND, pulse_core.TYPED_DOMAIN_ITEM, 1u64,
+    )
+    p_van.interval_ticks = 8u32
+    let req_van: Vec<u8> = encode_factory_upsert_req(
+        100u64, 1u64, ISLAND_FLAG_OFFSCREEN_ELIGIBLE, [move n_van], [], [move p_van],
+    )
+    let resp_van: Vec<u8> = eng.handle_call(10u32, OP_FACTORY_SUBGRAPH_UPSERT, req_van.view_of())
+    assert wire.get_u16_le(resp_van.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(resp_van.view_of(), 16u64) == 0u16
+
+    // Mod 20 (`powah`): Furnator at (1, 64, 0) receiving Coal from WEST and sending FE EAST.
+    let n_pow: pulse_core.FactoryNode = pulse_core.FactoryNode.new(1u64, pulse_core.FNODE_FLAG_ENABLED)
+    n_pow.slots.push(pulse_core.factory_locked_slot(
+        0u16, pulse_core.SLOT_ROLE_FUEL, pulse_core.TYPED_DOMAIN_ITEM, k_coal, 0u32, 0u64, 64u64,
+    ))
+    n_pow.slots.push(pulse_core.factory_locked_slot(
+        1u16, pulse_core.SLOT_ROLE_INTERNAL, pulse_core.TYPED_DOMAIN_INTERNAL, k_burn, 0u32, 0u64, 1600u64,
+    ))
+    n_pow.slots.push(pulse_core.factory_slot(
+        2u16, pulse_core.SLOT_ROLE_OUTPUT, pulse_core.TYPED_DOMAIN_ENERGY, pulse_core.RES_KEY_ENERGY, 0u32, 0u64, 20_000u64,
+    ))
+    let r0: pulse_core.RecipeRule = pulse_core.RecipeRule.new(
+        1u32, 0u32, pulse_core.RULE_FLAG_ENABLED | pulse_core.RULE_FLAG_WHEN_OUTPUT_EMPTY,
+    )
+    r0.inputs.push(pulse_core.RecipeTerm { slot_idx: 0u16, resource_key: k_coal, meta_id: 0u32, amount: 1u64 })
+    r0.outputs.push(pulse_core.RecipeTerm { slot_idx: 1u16, resource_key: k_burn, meta_id: 0u32, amount: 1600u64 })
+    n_pow.rules.push(move r0)
+    let r1: pulse_core.RecipeRule = pulse_core.RecipeRule.new(1u32, 0u32, pulse_core.RULE_FLAG_ENABLED)
+    r1.tick_inputs.push(pulse_core.RecipeTerm { slot_idx: 1u16, resource_key: k_burn, meta_id: 0u32, amount: 1u64 })
+    r1.tick_outputs.push(pulse_core.RecipeTerm { slot_idx: 2u16, resource_key: pulse_core.RES_KEY_ENERGY, meta_id: 0u32, amount: 20u64 })
+    n_pow.rules.push(move r1)
+    let p_pow_in: pulse_core.FactoryBoundaryPort = pulse_core.factory_boundary_port(
+        1u64, 0i32, 1i32, 64i32, 0i32, 4u8, pulse_core.PORT_DIR_RECEIVE, pulse_core.TYPED_DOMAIN_ITEM, 64u64,
+    )
+    p_pow_in.slot_mask = 1u64 << 0u64
+    let p_pow_out: pulse_core.FactoryBoundaryPort = pulse_core.factory_boundary_port(
+        1u64, 0i32, 1i32, 64i32, 0i32, 5u8, pulse_core.PORT_DIR_SEND, pulse_core.TYPED_DOMAIN_ENERGY, 80u64,
+    )
+    p_pow_out.slot_mask = 1u64 << 2u64
+    let req_pow: Vec<u8> = encode_factory_upsert_req(
+        200u64, 1u64, ISLAND_FLAG_OFFSCREEN_ELIGIBLE, [move n_pow], [], [move p_pow_in, move p_pow_out],
+    )
+    let resp_pow: Vec<u8> = eng.handle_call(20u32, OP_FACTORY_SUBGRAPH_UPSERT, req_pow.view_of())
+    assert wire.get_u16_le(resp_pow.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(resp_pow.view_of(), 16u64) == 1u16
+
+    // Mod 30 (`charginggadgets`): Station at (2, 64, 0) receiving FE from WEST.
+    let n_cg: pulse_core.FactoryNode = pulse_core.FactoryNode.new(1u64, pulse_core.FNODE_FLAG_ENABLED)
+    n_cg.slots.push(pulse_core.factory_slot(
+        0u16, pulse_core.SLOT_ROLE_INPUT, pulse_core.TYPED_DOMAIN_ENERGY, pulse_core.RES_KEY_ENERGY, 0u32, 0u64, 100_000u64,
+    ))
+    let p_cg: pulse_core.FactoryBoundaryPort = pulse_core.factory_boundary_port(
+        1u64, 0i32, 2i32, 64i32, 0i32, 4u8, pulse_core.PORT_DIR_RECEIVE, pulse_core.TYPED_DOMAIN_ENERGY, 100_000u64,
+    )
+    let req_cg: Vec<u8> = encode_factory_upsert_req(
+        300u64, 1u64, ISLAND_FLAG_OFFSCREEN_ELIGIBLE, [move n_cg], [], [move p_cg],
+    )
+    let resp_cg: Vec<u8> = eng.handle_call(30u32, OP_FACTORY_SUBGRAPH_UPSERT, req_cg.view_of())
+    assert wire.get_u16_le(resp_cg.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(resp_cg.view_of(), 16u64) == 1u16
+
+    // Advance 2,000 running ticks -> 1 Coal (1600 ticks * 20 FE/t) = 32,000 FE transferred!
+    for t in 2u64..2_002u64 {
+        eng.sync_clock(HostClockSample {
+            host_tick: t, runs_normally: true, frozen_flag: false, sprinting_flag: false,
+        }, .ServerTickHook)
+    }
+
+    // Frozen settle with RESPECT_FREEZE must return 0 simulated ticks.
+    eng.sync_clock(HostClockSample {
+        host_tick: 2_002u64, runs_normally: false, frozen_flag: true, sprinting_flag: false,
+    }, .ServerTickHook)
+    let sreq_frz: [u8; 32] = [0u8; 32]
+    let _ = encode_island_settle_req(
+        mut sreq_frz,
+        IslandSettleRequest {
+            flags: SETTLE_FLAG_RESPECT_FREEZE,
+            island_id: 300u64,
+            max_offscreen_ticks: 0u64,
+            max_events: 65_536u32,
+            expected_topology_rev: 1u64,
+        },
+    )
+    let sresp_frz: Vec<u8> = eng.handle_call(30u32, OP_FACTORY_SUBGRAPH_SETTLE, sreq_frz)
+    assert wire.get_u16_le(sresp_frz.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u64_le(sresp_frz.view_of(), 20u64) == 0u64
+
+    // Unfreeze and settle + detach Mod 30 (Charging Gadgets).
+    eng.sync_clock(HostClockSample {
+        host_tick: 2_003u64, runs_normally: true, frozen_flag: false, sprinting_flag: false,
+    }, .ServerTickHook)
+    let sreq_cg: [u8; 32] = [0u8; 32]
+    let _ = encode_island_settle_req(
+        mut sreq_cg,
+        IslandSettleRequest {
+            flags: SETTLE_FLAG_RESPECT_FREEZE | SETTLE_FLAG_DETACH,
+            island_id: 300u64,
+            max_offscreen_ticks: 0u64,
+            max_events: 65_536u32,
+            expected_topology_rev: 1u64,
+        },
+    )
+    let sresp_cg: Vec<u8> = eng.handle_call(30u32, OP_FACTORY_SUBGRAPH_SETTLE, sreq_cg)
+    assert wire.get_u16_le(sresp_cg.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(sresp_cg.view_of(), 4u64) == 1u16 // 1 node
+    assert wire.get_u16_le(sresp_cg.view_of(), 6u64) == 1u16 // 1 PortDelta (+32,000 FE)
+    assert wire.get_u64_le(sresp_cg.view_of(), FACTORY_SETTLE_RESP_HDR_BYTES + 16u64).to_i64() == 32_000i64
+    // Settled slot 0 amount at offset 48 + 24 + 16 + 16 = 104:
+    let cg_slot_amt: u64 = wire.get_u64_le(
+        sresp_cg.view_of(),
+        FACTORY_SETTLE_RESP_HDR_BYTES + FACTORY_DELTA_WIRE_BYTES + FACTORY_SETTLED_NODE_HDR_BYTES + 16u64,
+    )
+    assert cg_slot_amt == 32_000u64
+
+    // Mod 10 (`pulse-vanilla`) issues CLAIM_ONLY | DETACH -> receives exact -1 Coal debit!
+    let sreq_van: [u8; 32] = [0u8; 32]
+    let _ = encode_island_settle_req(
+        mut sreq_van,
+        IslandSettleRequest {
+            flags: SETTLE_FLAG_CLAIM_ONLY | SETTLE_FLAG_DETACH,
+            island_id: 100u64,
+            max_offscreen_ticks: 0u64,
+            max_events: 65_536u32,
+            expected_topology_rev: 1u64,
+        },
+    )
+    let sresp_van: Vec<u8> = eng.handle_call(10u32, OP_FACTORY_SUBGRAPH_SETTLE, sreq_van)
+    assert wire.get_u16_le(sresp_van.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(sresp_van.view_of(), 6u64) == 1u16
+    assert wire.get_u64_le(sresp_van.view_of(), FACTORY_SETTLE_RESP_HDR_BYTES + 16u64).to_i64() == -1i64
+
+    // Mod 20 removes via OP_FACTORY_SUBGRAPH_REMOVE.
+    let rreq: [u8; 16] = [0u8; 16]
+    let _ = encode_subgraph_remove_req(mut rreq, 0u16, 200u64)
+    let rack: Vec<u8> = eng.handle_call(20u32, OP_FACTORY_SUBGRAPH_REMOVE, rreq)
+    assert wire.get_u16_le(rack.view_of(), 2u64) == STATUS_OK
+}
+
+test "factory_op16_live_tap_wire_and_freeze" {
+    let eng: SimHostEngine = SimHostEngine.new(99u32)
+    eng.load_world_clock(pulse_core.WorldSimClock.new(0x1122_3344u64))
+    eng.sync_clock(HostClockSample {
+        host_tick: 1u64, runs_normally: true, frozen_flag: false, sprinting_flag: false,
+    }, .ServerTickHook)
+
+    // Verify OP_PING_STATUS advertises FEAT_LIVE_BOUNDARY_TAP (1 << 8).
+    let preq: [u8; 4] = [0u8; 4]
+    wire.put_u16_le(mut preq, 0u64, SIM_HOST_PROTO_VERSION)
+    let presp: Vec<u8> = eng.handle_call(1u32, OP_PING_STATUS, preq)
+    assert (wire.get_u16_le(presp.view_of(), 10u64) & FEAT_LIVE_BOUNDARY_TAP) != 0u16
+
+    // Unloaded solar battery parked at tick 1 with 10,000 FE exposed on wireless channel (ns=77, id=3).
+    let n_bat: pulse_core.FactoryNode = pulse_core.FactoryNode.new(1u64, pulse_core.FNODE_FLAG_ENABLED)
+    n_bat.slots.push(pulse_core.factory_slot(
+        0u16, pulse_core.SLOT_ROLE_STORAGE, pulse_core.TYPED_DOMAIN_ENERGY, pulse_core.RES_KEY_ENERGY, 0u32, 10_000u64, 10_000u64,
+    ))
+    let p_ch: pulse_core.FactoryBoundaryPort = pulse_core.factory_channel_port(
+        1u64, 77u64, 3u64, pulse_core.PORT_DIR_SEND, pulse_core.TYPED_DOMAIN_ENERGY, 100u64,
+    )
+    let ureq: Vec<u8> = encode_factory_upsert_req(
+        700u64, 1u64, ISLAND_FLAG_OFFSCREEN_ELIGIBLE, [move n_bat], [], [move p_ch],
+    )
+    let uresp: Vec<u8> = eng.handle_call(10u32, OP_FACTORY_SUBGRAPH_UPSERT, ureq.view_of())
+    assert wire.get_u16_le(uresp.view_of(), 2u64) == STATUS_OK
+
+    // Advance 20 ticks (1 Hz batch -> budget = 20 * 100 = 2,000 FE).
+    for t in 2u64..22u64 {
+        eng.sync_clock(HostClockSample {
+            host_tick: t, runs_normally: true, frozen_flag: false, sprinting_flag: false,
+        }, .ServerTickHook)
+    }
+
+    // Frozen live tap must return 0 moved.
+    eng.sync_clock(HostClockSample {
+        host_tick: 22u64, runs_normally: false, frozen_flag: true, sprinting_flag: false,
+    }, .ServerTickHook)
+    let treq: [u8; 56] = [0u8; 56]
+    let _ = encode_factory_live_tap_req(
+        mut treq,
+        SETTLE_FLAG_RESPECT_FREEZE,
+        pulse_core.LiveTapReq {
+            tap_mode: pulse_core.TAP_MODE_EXTRACT,
+            face: pulse_core.PORT_FACE_CHANNEL,
+            domain: pulse_core.TYPED_DOMAIN_ENERGY,
+            dim: 3i32,
+            x: 77i32,
+            y: 0i32,
+            z: 0i32,
+            resource_key: pulse_core.RES_KEY_ENERGY,
+            meta_id: 0u32,
+            want_amount: 5_000u64,
+            max_offscreen_ticks: 0u64,
+            max_events: 65_536u32,
+        },
+    )
+    let tresp_frz: Vec<u8> = eng.handle_call(20u32, OP_FACTORY_LIVE_TAP, treq)
+    assert wire.get_u16_le(tresp_frz.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u64_le(tresp_frz.view_of(), 32u64) == 0u64
+
+    // Unfreeze -> live tap pulls 2,100 FE (21 ticks * 100 FE/t), leaving 7,900 FE in unloaded battery!
+    eng.sync_clock(HostClockSample {
+        host_tick: 23u64, runs_normally: true, frozen_flag: false, sprinting_flag: false,
+    }, .ServerTickHook)
+    let tresp: Vec<u8> = eng.handle_call(20u32, OP_FACTORY_LIVE_TAP, treq)
+    assert wire.get_u16_le(tresp.view_of(), 2u64) == STATUS_OK
+    assert (tresp[4u64] & LIVE_TAP_RESP_FLAG_PEER_FOUND) != 0u8
+    assert wire.get_u64_le(tresp.view_of(), 32u64) == 2_100u64
+    assert wire.get_u64_le(tresp.view_of(), 40u64) == 7_900u64
+}

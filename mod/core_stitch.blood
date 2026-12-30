@@ -1,0 +1,919 @@
+namespace pulse
+// Reproducibly exported from canonical `packages/pulse_core/stitch.blood` (MIT License).
+// Copyright (c) 2026 FloorIsGround. Do not edit by hand; re-run `tools/export-standalone.sh`.
+
+// Cross-mod shared port-stitched automation island graph.
+//
+// Pure-Blood (zero Marrow SDK imports). Each mod registers only its own `PortSubgraph`
+// (local nodes, local edges, and exposed `PortBus`-aligned `BoundaryPort` faces).
+// `SharedIslandGraph` automatically stitches matching opposite-face ports across
+// subgraphs, pre-settles existing components before topology changes (zero retroactive
+// cross-mod credit on staggered unloads), runs `AutomationIsland.advance_exact` on the
+// stitched component, and returns per-owner settled node states plus exact signed
+// `net_port_delta` (`sum == 0` across every settled component).
+
+pub const PORT_DIR_SEND: u8 = 1u8 << 0u8
+pub const PORT_DIR_RECEIVE: u8 = 1u8 << 1u8
+pub const PORT_DIR_BOTH: u8 = PORT_DIR_SEND | PORT_DIR_RECEIVE
+
+pub const STITCH_OK: u16 = 0u16
+pub const STITCH_BAD_DATA: u16 = 2u16
+pub const STITCH_CONFLICT: u16 = 6u16
+pub const STITCH_NOT_FOUND: u16 = 7u16
+
+/// Upper bound on node resource capacities/rates in shared port subgraphs (`~1.15e18`),
+/// providing `8x` headroom below `i64::MAX` so signed `net_port_delta` sums stay exact
+/// and strictly zero-sum across all stitched peers without saturating.
+pub const MAX_SHARED_RESOURCE: u64 = 0x0FFF_FFFF_FFFF_FFFFu64
+priv const PRE_SETTLE_MAX_EVENTS: u32 = 65_536u32
+
+/// Exposed `PortBus`-aligned boundary port owned by a node inside a `PortSubgraph`.
+@derive(Copy, Eq)
+pub struct BoundaryPort {
+    pub node_id: u64
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub face: u8
+    pub dir_mask: u8
+    pub domain: u64
+    pub max_rate: u64
+}
+
+@derive(Copy, Eq)
+priv struct PortOwner {
+    priv caller_slot: u32
+    priv subgraph_id: u64
+    priv node_id: u64
+    priv dir_mask: u8
+    priv max_rate: u64
+}
+
+/// One mod-owned subgraph participating in the shared world port graph.
+pub struct PortSubgraph {
+    pub caller_slot: u32
+    pub subgraph_id: u64
+    pub topology_rev: u64
+    pub world_epoch: u64
+    pub last_settled_world_tick: u64
+    pub anchored: bool
+    pub offscreen_eligible: bool
+    pub pending_simulated_ticks: u64
+    pub pending_net_port_delta: i64
+    pub pending_peer_links: u16
+    pub nodes: Vec<IslandNode>
+    pub edges: Vec<IslandEdge>
+    pub ports: Vec<BoundaryPort>
+    priv node_idx_map: Map<u64, u64>
+}
+
+pub fn PortSubgraph.new(
+    caller_slot: u32,
+    subgraph_id: u64,
+    topology_rev: u64,
+    world_epoch: u64,
+    last_settled_world_tick: u64,
+    offscreen_eligible: bool,
+    move nodes: Vec<IslandNode>,
+    move edges: Vec<IslandEdge>,
+    move ports: Vec<BoundaryPort>,
+) -> PortSubgraph {
+    PortSubgraph {
+        caller_slot,
+        subgraph_id,
+        topology_rev,
+        world_epoch,
+        last_settled_world_tick,
+        anchored: true,
+        offscreen_eligible,
+        pending_simulated_ticks: 0u64,
+        pending_net_port_delta: 0i64,
+        pending_peer_links: 0u16,
+        nodes: move nodes,
+        edges: move edges,
+        ports: move ports,
+        node_idx_map: Map.new<u64, u64>(),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SubgraphSettleOpts {
+    pub max_offscreen_ticks: u64
+    pub max_events: u32
+    pub expected_topology_rev: u64
+    pub detach: bool
+    pub claim_only: bool
+}
+
+pub struct SubgraphSettleOutcome {
+    pub status: u16
+    pub completed: bool
+    pub stalled: bool
+    pub cross_mod_active: bool
+    pub settled_world_tick: u64
+    pub simulated_ticks: u64
+    pub new_ticks_advanced: u64
+    pub events_executed: u32
+    pub peer_links: u16
+    pub net_port_delta: i64
+    pub nodes: Vec<IslandNode>
+}
+
+/// Shared world graph of mod-owned subgraphs stitched across opposite-face `SimPortKey`s.
+pub struct SharedIslandGraph {
+    pub subgraphs: Vec<PortSubgraph>
+    priv subgraph_idx: Map<(u32, u64), u64>
+    priv port_index: Map<SimPortKey, PortOwner>
+}
+
+pub fn SharedIslandGraph.new() -> SharedIslandGraph {
+    SharedIslandGraph {
+        subgraphs: Vec.new<PortSubgraph>(),
+        subgraph_idx: Map.new<(u32, u64), u64>(),
+        port_index: Map.new<SimPortKey, PortOwner>(),
+    }
+}
+
+pub fn SharedIslandGraph.clear(mut g: SharedIslandGraph) {
+    g.subgraphs.clear()
+    g.subgraph_idx.clear()
+    g.port_index.clear()
+}
+
+pub fn SharedIslandGraph.subgraph_count(g: SharedIslandGraph) -> u64 {
+    g.subgraphs.len()
+}
+
+pub fn port_key_of(p: BoundaryPort) -> SimPortKey {
+    SimPortKey {
+        dim: p.dim,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        face: p.face,
+        domain: p.domain,
+    }
+}
+
+pub fn opposite_port_key(p: BoundaryPort) -> Option<SimPortKey> {
+    if p.face > 5u8 {
+        return .None
+    }
+    let nx: i32 = p.x
+    let ny: i32 = p.y
+    let nz: i32 = p.z
+    let opp: u8 = p.face ^ 1u8
+    if p.face == 0u8 {
+        if ny == -2_147_483_648i32 { return .None }
+        ny -= 1i32
+    } else if p.face == 1u8 {
+        if ny == 2_147_483_647i32 { return .None }
+        ny += 1i32
+    } else if p.face == 2u8 {
+        if nz == -2_147_483_648i32 { return .None }
+        nz -= 1i32
+    } else if p.face == 3u8 {
+        if nz == 2_147_483_647i32 { return .None }
+        nz += 1i32
+    } else if p.face == 4u8 {
+        if nx == -2_147_483_648i32 { return .None }
+        nx -= 1i32
+    } else {
+        if nx == 2_147_483_647i32 { return .None }
+        nx += 1i32
+    }
+    .Some(SimPortKey {
+        dim: p.dim,
+        x: nx,
+        y: ny,
+        z: nz,
+        face: opp,
+        domain: p.domain,
+    })
+}
+
+priv fn sat_add_i64_u64(base: i64, add: u64) -> i64 {
+    if add == 0u64 {
+        return base
+    }
+    let max_i64: i64 = 9_223_372_036_854_775_807i64
+    let room: u64 = if base >= 0i64 {
+        (max_i64 - base).to_u64()
+    } else {
+        max_i64.to_u64() + (-(base + 1i64)).to_u64() + 1u64
+    }
+    if add >= room {
+        max_i64
+    } else if base >= 0i64 {
+        base + add.to_i64()
+    } else {
+        let mag: u64 = (-(base + 1i64)).to_u64() + 1u64
+        if add >= mag {
+            (add - mag).to_i64()
+        } else {
+            -((mag - add).to_i64())
+        }
+    }
+}
+
+priv fn sat_sub_i64_u64(base: i64, sub: u64) -> i64 {
+    let min_i64: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    let max_i64: u64 = 9_223_372_036_854_775_807u64
+    let room: u64 = if base >= 0i64 {
+        base.to_u64() + max_i64 + 1u64
+    } else {
+        let mag: u64 = (-(base + 1i64)).to_u64() + 1u64
+        (max_i64 + 1u64) - mag
+    }
+    if sub >= room {
+        min_i64
+    } else if base >= 0i64 {
+        let bu: u64 = base.to_u64()
+        if bu >= sub {
+            (bu - sub).to_i64()
+        } else {
+            let neg: u64 = sub - bu
+            if neg == max_i64 + 1u64 {
+                min_i64
+            } else {
+                -(neg.to_i64())
+            }
+        }
+    } else {
+        let mag: u64 = (-(base + 1i64)).to_u64() + 1u64
+        let next_mag: u64 = mag + sub
+        if next_mag == max_i64 + 1u64 {
+            min_i64
+        } else {
+            -(next_mag.to_i64())
+        }
+    }
+}
+
+priv fn find_subgraph_idx(g: SharedIslandGraph, key: (u32, u64)) -> Option<u64> {
+    try {
+        .Some(g.subgraph_idx.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn find_port_owner(g: SharedIslandGraph, key: SimPortKey) -> Option<PortOwner> {
+    try {
+        .Some(g.port_index.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn find_local_node_idx(sg: PortSubgraph, node_id: u64) -> Option<u64> {
+    try {
+        .Some(sg.node_idx_map.get(node_id)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn ports_can_link(
+    a_dir: u8,
+    a_kind: NodeKind,
+    b_dir: u8,
+    b_kind: NodeKind,
+) -> (bool, bool) {
+    let ab: bool = (a_dir & PORT_DIR_SEND) != 0u8 && (b_dir & PORT_DIR_RECEIVE) != 0u8
+    let ba: bool = (b_dir & PORT_DIR_SEND) != 0u8 && (a_dir & PORT_DIR_RECEIVE) != 0u8
+    // Prevent passive bidirectional Buffer <-> Buffer oscillation.
+    if ab && ba && a_kind == .Buffer && b_kind == .Buffer {
+        return (false, false)
+    }
+    (ab, ba)
+}
+
+priv fn detach_ports_of(mut g: SharedIslandGraph, idx: u64) {
+    let n: u64 = g.subgraphs[idx].ports.len()
+    for i in 0u64..n {
+        let k: SimPortKey = port_key_of(g.subgraphs[idx].ports[i])
+        let _ = g.port_index.remove(k)
+    }
+}
+
+priv fn attach_ports_of(mut g: SharedIslandGraph, idx: u64) {
+    let cs: u32 = g.subgraphs[idx].caller_slot
+    let sid: u64 = g.subgraphs[idx].subgraph_id
+    let n: u64 = g.subgraphs[idx].ports.len()
+    for i in 0u64..n {
+        let p: BoundaryPort = g.subgraphs[idx].ports[i]
+        let k: SimPortKey = port_key_of(p)
+        let _ = g.port_index.insert(k, PortOwner {
+            caller_slot: cs,
+            subgraph_id: sid,
+            node_id: p.node_id,
+            dir_mask: p.dir_mask,
+            max_rate: p.max_rate,
+        })
+    }
+}
+
+priv fn remove_subgraph_at(mut g: SharedIslandGraph, idx: u64) {
+    detach_ports_of(mut g, idx)
+    let key: (u32, u64) = (g.subgraphs[idx].caller_slot, g.subgraphs[idx].subgraph_id)
+    let _ = g.subgraph_idx.remove(key)
+    let last: u64 = g.subgraphs.len() - 1u64
+    if idx != last {
+        g.subgraphs.swap(idx, last)
+        let moved_key: (u32, u64) = (g.subgraphs[idx].caller_slot, g.subgraphs[idx].subgraph_id)
+        let _ = g.subgraph_idx.insert(moved_key, idx)
+    }
+    g.subgraphs.truncate(last)
+}
+
+priv fn sort_comp_indices(g: SharedIslandGraph, mut comp: Vec<u64>) {
+    let n: u64 = comp.len()
+    for i in 1u64..n {
+        let cur: u64 = comp[i]
+        let cur_s: u32 = g.subgraphs[cur].caller_slot
+        let cur_id: u64 = g.subgraphs[cur].subgraph_id
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: u64 = comp[j - 1u64]
+            let ps: u32 = g.subgraphs[prev].caller_slot
+            let pid: u64 = g.subgraphs[prev].subgraph_id
+            if ps < cur_s || (ps == cur_s && pid <= cur_id) {
+                break
+            }
+            comp[j] = prev
+            j -= 1u64
+        }
+        comp[j] = cur
+    }
+}
+
+priv fn collect_component(g: SharedIslandGraph, root_idx: u64, world_epoch: u64) -> Vec<u64> {
+    let comp: Vec<u64> = Vec.new<u64>()
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    comp.push(root_idx)
+    let _ = seen.insert(root_idx, true)
+
+    let root_ok: bool = g.subgraphs[root_idx].offscreen_eligible
+        && g.subgraphs[root_idx].anchored
+        && g.subgraphs[root_idx].world_epoch == world_epoch
+    if !root_ok {
+        return comp
+    }
+
+    let head: u64 = 0u64
+    while head < comp.len() {
+        let cur_idx: u64 = comp[head]
+        head += 1u64
+        let pn: u64 = g.subgraphs[cur_idx].ports.len()
+        for pi in 0u64..pn {
+            let p: BoundaryPort = g.subgraphs[cur_idx].ports[pi]
+            let .Some(opp_key) = opposite_port_key(p) else { continue }
+            let .Some(peer_owner) = find_port_owner(g, opp_key) else { continue }
+            let peer_key: (u32, u64) = (peer_owner.caller_slot, peer_owner.subgraph_id)
+            let .Some(peer_idx) = find_subgraph_idx(g, peer_key) else { continue }
+            if peer_idx == cur_idx {
+                continue
+            }
+            if !g.subgraphs[peer_idx].offscreen_eligible
+                || !g.subgraphs[peer_idx].anchored
+                || g.subgraphs[peer_idx].world_epoch != world_epoch
+            {
+                continue
+            }
+            let .Some(ni_a) = find_local_node_idx(g.subgraphs[cur_idx], p.node_id) else { continue }
+            let .Some(ni_b) = find_local_node_idx(g.subgraphs[peer_idx], peer_owner.node_id) else { continue }
+            let (ab, ba) = ports_can_link(
+                p.dir_mask,
+                g.subgraphs[cur_idx].nodes[ni_a].kind,
+                peer_owner.dir_mask,
+                g.subgraphs[peer_idx].nodes[ni_b].kind,
+            )
+            if !ab && !ba {
+                continue
+            }
+            if !seen.contains(peer_idx) {
+                let _ = seen.insert(peer_idx, true)
+                comp.push(peer_idx)
+            }
+        }
+    }
+    sort_comp_indices(g, mut comp)
+    comp
+}
+
+priv fn count_active_links_for(g: SharedIslandGraph, idx: u64, world_epoch: u64) -> u16 {
+    let links: u64 = 0u64
+    let pn: u64 = g.subgraphs[idx].ports.len()
+    for pi in 0u64..pn {
+        let p: BoundaryPort = g.subgraphs[idx].ports[pi]
+        let .Some(opp_key) = opposite_port_key(p) else { continue }
+        let .Some(peer_owner) = find_port_owner(g, opp_key) else { continue }
+        let peer_key: (u32, u64) = (peer_owner.caller_slot, peer_owner.subgraph_id)
+        let .Some(peer_idx) = find_subgraph_idx(g, peer_key) else { continue }
+        if peer_idx == idx {
+            continue
+        }
+        if !g.subgraphs[peer_idx].offscreen_eligible
+            || !g.subgraphs[peer_idx].anchored
+            || g.subgraphs[peer_idx].world_epoch != world_epoch
+        {
+            continue
+        }
+        let .Some(ni_a) = find_local_node_idx(g.subgraphs[idx], p.node_id) else { continue }
+        let .Some(ni_b) = find_local_node_idx(g.subgraphs[peer_idx], peer_owner.node_id) else { continue }
+        let (ab, ba) = ports_can_link(
+            p.dir_mask,
+            g.subgraphs[idx].nodes[ni_a].kind,
+            peer_owner.dir_mask,
+            g.subgraphs[peer_idx].nodes[ni_b].kind,
+        )
+        if ab || ba {
+            links += 1u64
+        }
+    }
+    if links > 65_535u64 { 65_535u16 } else { links.to_u16() }
+}
+
+/// Settles the entire stitched connected component containing `root_idx` against `clock`.
+/// Writes updated node states and exact signed `net_port_delta` back into every member subgraph.
+priv fn settle_component(
+    mut g: SharedIslandGraph,
+    root_idx: u64,
+    clock: WorldSimClock,
+    max_offscreen_ticks: u64,
+    max_events: u32,
+) -> (IslandSettleResult, bool) {
+    let comp: Vec<u64> = collect_component(g, root_idx, clock.world_epoch)
+    let cn: u64 = comp.len()
+    let cross_mod: bool = false
+    if cn > 1u64 {
+        let first_slot: u32 = g.subgraphs[comp[0u64]].caller_slot
+        for c in 1u64..cn {
+            if g.subgraphs[comp[c]].caller_slot != first_slot {
+                cross_mod = true
+                break
+            }
+        }
+    }
+
+    // Handle ineligible, unanchored, or epoch-mismatched singletons cleanly with 0 retroactive credit.
+    let root_sg_ok: bool = g.subgraphs[root_idx].offscreen_eligible
+        && g.subgraphs[root_idx].anchored
+        && g.subgraphs[root_idx].world_epoch == clock.world_epoch
+    if !root_sg_ok {
+        if g.subgraphs[root_idx].world_epoch != clock.world_epoch {
+            g.subgraphs[root_idx].world_epoch = clock.world_epoch
+            g.subgraphs[root_idx].last_settled_world_tick = clock.world_sim_tick
+            g.subgraphs[root_idx].anchored = true
+            g.subgraphs[root_idx].pending_simulated_ticks = 0u64
+            g.subgraphs[root_idx].pending_net_port_delta = 0i64
+            g.subgraphs[root_idx].pending_peer_links = 0u16
+        } else if clock.world_sim_tick > g.subgraphs[root_idx].last_settled_world_tick {
+            g.subgraphs[root_idx].last_settled_world_tick = clock.world_sim_tick
+        }
+        return (IslandSettleResult {
+            simulated_ticks: 0u64,
+            events_executed: 0u32,
+            completed: true,
+            stalled: false,
+        }, false)
+    }
+
+    // Use max anchor across the component (never grant retroactive ticks before any member joined).
+    let base_tick: u64 = g.subgraphs[comp[0u64]].last_settled_world_tick
+    for c in 1u64..cn {
+        if g.subgraphs[comp[c]].last_settled_world_tick > base_tick {
+            base_tick = g.subgraphs[comp[c]].last_settled_world_tick
+        }
+    }
+    if clock.world_sim_tick <= base_tick {
+        return (IslandSettleResult {
+            simulated_ticks: 0u64,
+            events_executed: 0u32,
+            completed: true,
+            stalled: false,
+        }, cross_mod)
+    }
+
+    let raw: u64 = clock.world_sim_tick - base_tick
+    let eff_base: u64 = base_tick
+    let delta: u64 = if max_offscreen_ticks > 0u64 && raw > max_offscreen_ticks {
+        // Discard excess ticks beyond `max_offscreen_ticks` upfront so repeated calls cannot bypass the cap.
+        eff_base = clock.world_sim_tick - max_offscreen_ticks
+        max_offscreen_ticks
+    } else {
+        raw
+    }
+
+    // Build deterministic stitched AutomationIsland over `comp`.
+    let tmp: AutomationIsland = AutomationIsland.new(0u64, 1u64, base_tick, true)
+    tmp.set_anchor(clock.world_epoch, base_tick)
+
+    let comp_pos_of: Map<u64, u64> = Map.new<u64, u64>()
+    let global_of: Map<(u64, u64), u64> = Map.new<(u64, u64), u64>()
+    let global_owner: Vec<u64> = Vec.new<u64>()
+    let global_local_idx: Vec<u64> = Vec.new<u64>()
+    let next_gid: u64 = 1u64
+
+    for c in 0u64..cn {
+        let sg_idx: u64 = comp[c]
+        let _ = comp_pos_of.insert(sg_idx, c)
+        let nn: u64 = g.subgraphs[sg_idx].nodes.len()
+        for ni in 0u64..nn {
+            let nd: IslandNode = g.subgraphs[sg_idx].nodes[ni]
+            let gid: u64 = next_gid
+            next_gid += 1u64
+            let _ = global_of.insert((c, nd.id), gid)
+            global_owner.push(c)
+            global_local_idx.push(ni)
+            let remapped: IslandNode = nd
+            remapped.id = gid
+            tmp.upsert_node(move remapped)
+        }
+    }
+
+    // Add internal edges of each subgraph.
+    for c in 0u64..cn {
+        let sg_idx: u64 = comp[c]
+        let en: u64 = g.subgraphs[sg_idx].edges.len()
+        for ei in 0u64..en {
+            let ed: IslandEdge = g.subgraphs[sg_idx].edges[ei]
+            let fg: Option<u64> = try { .Some(global_of.get((c, ed.from_id))?) } catch { std.NotFound { .. } => .None }
+            let tg: Option<u64> = try { .Some(global_of.get((c, ed.to_id))?) } catch { std.NotFound { .. } => .None }
+            if fg is .Some(f_id) && tg is .Some(t_id) && f_id != t_id {
+                tmp.add_edge(IslandEdge {
+                    from_id: f_id,
+                    to_id: t_id,
+                    domain: ed.domain,
+                    max_rate_per_tick: ed.max_rate_per_tick,
+                    from_port_gen: ed.from_port_gen,
+                    to_port_gen: ed.to_port_gen,
+                })
+            }
+        }
+    }
+
+    // Add stitched cross-subgraph edges (each directed pair emitted once from the SEND port).
+    for c in 0u64..cn {
+        let sg_idx: u64 = comp[c]
+        let pn: u64 = g.subgraphs[sg_idx].ports.len()
+        for pi in 0u64..pn {
+            let p: BoundaryPort = g.subgraphs[sg_idx].ports[pi]
+            if (p.dir_mask & PORT_DIR_SEND) == 0u8 {
+                continue
+            }
+            let .Some(opp_key) = opposite_port_key(p) else { continue }
+            let .Some(peer_owner) = find_port_owner(g, opp_key) else { continue }
+            let peer_key: (u32, u64) = (peer_owner.caller_slot, peer_owner.subgraph_id)
+            let .Some(peer_idx) = find_subgraph_idx(g, peer_key) else { continue }
+            if peer_idx == sg_idx {
+                continue
+            }
+            let peer_c_opt: Option<u64> = try { .Some(comp_pos_of.get(peer_idx)?) } catch { std.NotFound { .. } => .None }
+            let .Some(peer_c) = peer_c_opt else { continue }
+
+            let .Some(ni_a) = find_local_node_idx(g.subgraphs[sg_idx], p.node_id) else { continue }
+            let .Some(ni_b) = find_local_node_idx(g.subgraphs[peer_idx], peer_owner.node_id) else { continue }
+            let (ab, _) = ports_can_link(
+                p.dir_mask,
+                g.subgraphs[sg_idx].nodes[ni_a].kind,
+                peer_owner.dir_mask,
+                g.subgraphs[peer_idx].nodes[ni_b].kind,
+            )
+            if !ab {
+                continue
+            }
+            let fg: Option<u64> = try { .Some(global_of.get((c, p.node_id))?) } catch { std.NotFound { .. } => .None }
+            let tg: Option<u64> = try { .Some(global_of.get((peer_c, peer_owner.node_id))?) } catch { std.NotFound { .. } => .None }
+            if fg is .Some(f_id) && tg is .Some(t_id) && f_id != t_id {
+                let erate: u64 = if p.max_rate == 0u64 {
+                    peer_owner.max_rate
+                } else if peer_owner.max_rate == 0u64 {
+                    p.max_rate
+                } else {
+                    std.num.min(p.max_rate, peer_owner.max_rate)
+                }
+                tmp.add_edge(IslandEdge {
+                    from_id: f_id,
+                    to_id: t_id,
+                    domain: p.domain,
+                    max_rate_per_tick: erate,
+                    from_port_gen: 0u64,
+                    to_port_gen: 0u64,
+                })
+            }
+        }
+    }
+
+    tmp.finalize_topology()
+    let res: IslandSettleResult = tmp.advance_exact(delta, max_events)
+
+    // Write settled mutable fields back into every member subgraph.
+    let total_nodes: u64 = tmp.nodes.len()
+    for gi in 0u64..total_nodes {
+        let nd: IslandNode = tmp.nodes[gi]
+        let owner_c: u64 = global_owner[nd.id - 1u64]
+        let loc_idx: u64 = global_local_idx[nd.id - 1u64]
+        let sg_idx: u64 = comp[owner_c]
+        g.subgraphs[sg_idx].nodes[loc_idx].stored = nd.stored
+        g.subgraphs[sg_idx].nodes[loc_idx].secondary_stored = nd.secondary_stored
+        g.subgraphs[sg_idx].nodes[loc_idx].energy_stored = nd.energy_stored
+        g.subgraphs[sg_idx].nodes[loc_idx].progress_ticks = nd.progress_ticks
+    }
+
+    // Accumulate exact signed per-subgraph boundary transfer deltas (`sum == 0`).
+    let comp_delta: Vec<i64> = Vec.with_capacity<i64>(cn)
+    for _ in 0u64..cn { comp_delta.push(0i64) }
+    let ne: u64 = tmp.resolved_edge_count()
+    for ei in 0u64..ne {
+        let moved: u64 = tmp.edge_transferred[ei]
+        if moved == 0u64 {
+            continue
+        }
+        let (f_gid, t_gid, _) = tmp.resolved_edge_endpoints(ei)
+        let fc: u64 = global_owner[f_gid - 1u64]
+        let tc: u64 = global_owner[t_gid - 1u64]
+        if fc != tc {
+            comp_delta[fc] = sat_sub_i64_u64(comp_delta[fc], moved)
+            comp_delta[tc] = sat_add_i64_u64(comp_delta[tc], moved)
+        }
+    }
+
+    // Advance every member subgraph in lockstep. When `res.completed`, align to `clock.world_sim_tick`;
+    // otherwise advance from `eff_base` by `res.simulated_ticks` so `max_offscreen_ticks` cannot be bypassed.
+    let next_world_tick: u64 = if res.completed { clock.world_sim_tick } else { eff_base + res.simulated_ticks }
+    for c in 0u64..cn {
+        let sg_idx: u64 = comp[c]
+        g.subgraphs[sg_idx].last_settled_world_tick = next_world_tick
+        g.subgraphs[sg_idx].pending_simulated_ticks = sat_add_u64(
+            g.subgraphs[sg_idx].pending_simulated_ticks,
+            res.simulated_ticks,
+        )
+        let cd: i64 = comp_delta[c]
+        if cd > 0i64 {
+            g.subgraphs[sg_idx].pending_net_port_delta = sat_add_i64_u64(
+                g.subgraphs[sg_idx].pending_net_port_delta,
+                cd.to_u64(),
+            )
+        } else if cd < 0i64 {
+            let neg_u: u64 = (-(cd + 1i64)).to_u64() + 1u64
+            g.subgraphs[sg_idx].pending_net_port_delta = sat_sub_i64_u64(
+                g.subgraphs[sg_idx].pending_net_port_delta,
+                neg_u,
+            )
+        }
+        let active_ports: u16 = count_active_links_for(g, sg_idx, clock.world_epoch)
+        if active_ports > g.subgraphs[sg_idx].pending_peer_links {
+            g.subgraphs[sg_idx].pending_peer_links = active_ports
+        }
+    }
+    (res, cross_mod)
+}
+
+/// Atomically validates and upserts a NEW `sg` into the shared world graph.
+/// Rejects overwriting an already-active `(caller_slot, subgraph_id)` with `STITCH_CONFLICT`
+/// so callers must explicitly claim/detach before re-upserting (prevents destroying pending deltas).
+/// Pre-settles any newly-stitched existing peers up to `clock.world_sim_tick` using their old
+/// topology so staggered unloads never grant retroactive cross-mod credit.
+/// Returns `(status, stitched_links, any_ticks_advanced)`.
+pub fn SharedIslandGraph.upsert_subgraph(
+    mut g: SharedIslandGraph,
+    clock: WorldSimClock,
+    move sg: PortSubgraph,
+) -> (u16, u16, bool) {
+    let key: (u32, u64) = (sg.caller_slot, sg.subgraph_id)
+    if find_subgraph_idx(g, key) is .Some(_) {
+        return (STITCH_CONFLICT, 0u16, false)
+    }
+
+    // 1. Validate uniqueness of local node IDs and safe resource bounds (`<= MAX_SHARED_RESOURCE`).
+    let node_idx_map: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0u64..sg.nodes.len() {
+        let nd: IslandNode = sg.nodes[i]
+        if node_idx_map.contains(nd.id)
+            || nd.stored > MAX_SHARED_RESOURCE
+            || nd.capacity > MAX_SHARED_RESOURCE
+            || nd.secondary_stored > MAX_SHARED_RESOURCE
+            || nd.secondary_capacity > MAX_SHARED_RESOURCE
+            || nd.energy_stored > MAX_SHARED_RESOURCE
+            || nd.energy_capacity > MAX_SHARED_RESOURCE
+            || nd.rate_per_tick > MAX_SHARED_RESOURCE
+        {
+            return (STITCH_BAD_DATA, 0u16, false)
+        }
+        let _ = node_idx_map.insert(nd.id, i)
+    }
+
+    // 2. Validate internal edges (no self-loops, endpoints exist, no duplicates, safe rate).
+    let edge_seen: Map<(u64, u64, u64), bool> = Map.new<(u64, u64, u64), bool>()
+    for i in 0u64..sg.edges.len() {
+        let e: IslandEdge = sg.edges[i]
+        if e.from_id == e.to_id
+            || !node_idx_map.contains(e.from_id)
+            || !node_idx_map.contains(e.to_id)
+            || e.max_rate_per_tick > MAX_SHARED_RESOURCE
+        {
+            return (STITCH_BAD_DATA, 0u16, false)
+        }
+        let ek: (u64, u64, u64) = (e.from_id, e.to_id, e.domain)
+        if edge_seen.contains(ek) {
+            return (STITCH_BAD_DATA, 0u16, false)
+        }
+        let _ = edge_seen.insert(ek, true)
+    }
+
+    // 3. Validate boundary ports (valid face/dir_mask, node exists, no duplicates, no port collision).
+    let port_seen: Map<SimPortKey, bool> = Map.new<SimPortKey, bool>()
+    for i in 0u64..sg.ports.len() {
+        let p: BoundaryPort = sg.ports[i]
+        if p.face > 5u8
+            || p.dir_mask == 0u8
+            || (p.dir_mask & PORT_DIR_BOTH) != p.dir_mask
+            || p.max_rate > MAX_SHARED_RESOURCE
+            || !node_idx_map.contains(p.node_id)
+            || opposite_port_key(p) is .None
+        {
+            return (STITCH_BAD_DATA, 0u16, false)
+        }
+        let pk: SimPortKey = port_key_of(p)
+        if port_seen.contains(pk) {
+            return (STITCH_BAD_DATA, 0u16, false)
+        }
+        let _ = port_seen.insert(pk, true)
+        if find_port_owner(g, pk) is .Some(_) {
+            return (STITCH_CONFLICT, 0u16, false)
+        }
+    }
+
+    // 4. Pre-settle any existing peer components that will be stitched up to `clock.world_sim_tick`
+    //    using their old topology before altering the graph (bounded by PRE_SETTLE_MAX_EVENTS).
+    let pre_keys: Vec<(u32, u64)> = Vec.new<(u32, u64)>()
+    let pre_seen: Map<(u32, u64), bool> = Map.new<(u32, u64), bool>()
+    for i in 0u64..sg.ports.len() {
+        let .Some(opp) = opposite_port_key(sg.ports[i]) else { continue }
+        let .Some(po) = find_port_owner(g, opp) else { continue }
+        let pk: (u32, u64) = (po.caller_slot, po.subgraph_id)
+        if !pre_seen.contains(pk) {
+            let _ = pre_seen.insert(pk, true)
+            pre_keys.push(pk)
+        }
+    }
+    let any_advanced: bool = false
+    for i in 0u64..pre_keys.len() {
+        if find_subgraph_idx(g, pre_keys[i]) is .Some(pidx) {
+            let (pres, _) = settle_component(mut g, pidx, clock, 0u64, PRE_SETTLE_MAX_EVENTS)
+            if pres.simulated_ticks > 0u64 {
+                any_advanced = true
+            }
+        }
+    }
+
+    // 5. Insert `sg` anchored cleanly at `(clock.world_epoch, clock.world_sim_tick)`.
+    sg.world_epoch = clock.world_epoch
+    sg.last_settled_world_tick = clock.world_sim_tick
+    sg.anchored = true
+    sg.pending_simulated_ticks = 0u64
+    sg.pending_net_port_delta = 0i64
+    sg.pending_peer_links = 0u16
+    sg.node_idx_map = move node_idx_map
+
+    let idx: u64 = g.subgraphs.len()
+    g.subgraphs.push(move sg)
+    let _ = g.subgraph_idx.insert(key, idx)
+    attach_ports_of(mut g, idx)
+
+    let links: u16 = count_active_links_for(g, idx, clock.world_epoch)
+    (STITCH_OK, links, any_advanced)
+}
+
+/// Settles (or claims already-settled state of) one caller's subgraph.
+pub fn SharedIslandGraph.settle_subgraph(
+    mut g: SharedIslandGraph,
+    caller_slot: u32,
+    subgraph_id: u64,
+    clock: WorldSimClock,
+    opts: SubgraphSettleOpts,
+) -> SubgraphSettleOutcome {
+    let key: (u32, u64) = (caller_slot, subgraph_id)
+    let .Some(idx) = find_subgraph_idx(g, key) else {
+        return SubgraphSettleOutcome {
+            status: STITCH_NOT_FOUND,
+            completed: false,
+            stalled: false,
+            cross_mod_active: false,
+            settled_world_tick: clock.world_sim_tick,
+            simulated_ticks: 0u64,
+            new_ticks_advanced: 0u64,
+            events_executed: 0u32,
+            peer_links: 0u16,
+            net_port_delta: 0i64,
+            nodes: Vec.new<IslandNode>(),
+        }
+    }
+    if opts.expected_topology_rev != 0u64 && g.subgraphs[idx].topology_rev != opts.expected_topology_rev {
+        return SubgraphSettleOutcome {
+            status: STITCH_CONFLICT,
+            completed: false,
+            stalled: false,
+            cross_mod_active: false,
+            settled_world_tick: g.subgraphs[idx].last_settled_world_tick,
+            simulated_ticks: 0u64,
+            new_ticks_advanced: 0u64,
+            events_executed: 0u32,
+            peer_links: 0u16,
+            net_port_delta: 0i64,
+            nodes: Vec.new<IslandNode>(),
+        }
+    }
+
+    let completed: bool = true
+    let stalled: bool = false
+    let cross_mod_active: bool = g.subgraphs[idx].pending_peer_links > 0u16
+    let new_ticks: u64 = 0u64
+    let events_executed: u32 = 0u32
+
+    if !opts.claim_only {
+        let (res, cm) = settle_component(mut g, idx, clock, opts.max_offscreen_ticks, opts.max_events)
+        completed = res.completed
+        stalled = res.stalled
+        cross_mod_active = cross_mod_active || cm
+        new_ticks = res.simulated_ticks
+        events_executed = res.events_executed
+    }
+
+    let settled_world_tick: u64 = g.subgraphs[idx].last_settled_world_tick
+    let total_sim: u64 = g.subgraphs[idx].pending_simulated_ticks
+    let total_delta: i64 = g.subgraphs[idx].pending_net_port_delta
+    let cur_links: u16 = count_active_links_for(g, idx, clock.world_epoch)
+    let peer_links: u16 = if cur_links > g.subgraphs[idx].pending_peer_links {
+        cur_links
+    } else {
+        g.subgraphs[idx].pending_peer_links
+    }
+
+    let nn: u64 = g.subgraphs[idx].nodes.len()
+    let out_nodes: Vec<IslandNode> = Vec.with_capacity<IslandNode>(nn)
+    for i in 0u64..nn {
+        let nd: IslandNode = g.subgraphs[idx].nodes[i]
+        out_nodes.push(move nd)
+    }
+
+    g.subgraphs[idx].pending_simulated_ticks = 0u64
+    g.subgraphs[idx].pending_net_port_delta = 0i64
+    g.subgraphs[idx].pending_peer_links = 0u16
+
+    if opts.detach {
+        remove_subgraph_at(mut g, idx)
+    }
+
+    SubgraphSettleOutcome {
+        status: STITCH_OK,
+        completed,
+        stalled,
+        cross_mod_active,
+        settled_world_tick,
+        simulated_ticks: total_sim,
+        new_ticks_advanced: new_ticks,
+        events_executed,
+        peer_links,
+        net_port_delta: total_delta,
+        nodes: move out_nodes,
+    }
+}
+
+/// Idempotently removes one caller's subgraph. If `settle_peers` is true, settles the
+/// connected component up to `clock.world_sim_tick` before detaching.
+/// Returns `true` if any ticks were advanced during pre-removal settlement.
+pub fn SharedIslandGraph.remove_subgraph(
+    mut g: SharedIslandGraph,
+    caller_slot: u32,
+    subgraph_id: u64,
+    clock: WorldSimClock,
+    settle_peers: bool,
+) -> bool {
+    let key: (u32, u64) = (caller_slot, subgraph_id)
+    let .Some(idx) = find_subgraph_idx(g, key) else {
+        return false
+    }
+    let advanced: bool = false
+    if settle_peers {
+        let (res, _) = settle_component(mut g, idx, clock, 0u64, PRE_SETTLE_MAX_EVENTS)
+        advanced = res.simulated_ticks > 0u64
+    }
+    remove_subgraph_at(mut g, idx)
+    advanced
+}
+
+/// Drops every subgraph owned by `caller_slot` (used on `OP_RESET_CALLER`).
+pub fn SharedIslandGraph.remove_caller(mut g: SharedIslandGraph, caller_slot: u32) {
+    let i: u64 = 0u64
+    while i < g.subgraphs.len() {
+        if g.subgraphs[i].caller_slot == caller_slot {
+            remove_subgraph_at(mut g, i)
+        } else {
+            i += 1u64
+        }
+    }
+}

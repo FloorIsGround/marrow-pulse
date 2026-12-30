@@ -1,0 +1,1863 @@
+namespace pulse_core
+
+// Unified multi-resource, multi-ingredient recipe, mixed-inventory, and periodic/filtered
+// pipe automation engine with exact O(event-horizon) jumping (`FactoryGraph`).
+//
+// Pure-Blood (zero Marrow SDK imports), aligned 1:1 with Marrow `PortBus` domains:
+//   0 = Item, 1 = Fluid, 2 = Energy, 3 = Chemical (Mekanism gas/slurry/pigment/infuse),
+//   4 = Heat, 255 = Internal (burn-time / private machine buffers).
+//
+// Correctness theorem:
+//   `FactoryGraph.advance_exact(delta_ticks, max_events)` guarantees 100% bit-for-bit
+//   equivalence with executing `step_one_tick()` `result.simulated_ticks` times across
+//   mixed multi-slot inventories, unsorted/filtered/priority/periodic pipes, multi-input
+//   multi-output multi-domain recipes, and vanilla furnace burn-time decay, while
+//   collapsing idle/fixed-point intervals in O(1) and constant-rate regimes in O(events).
+
+/// Canonical Marrow `PortBus`-aligned resource domains.
+pub const TYPED_DOMAIN_ITEM: u8 = 0u8
+pub const TYPED_DOMAIN_FLUID: u8 = 1u8
+pub const TYPED_DOMAIN_ENERGY: u8 = 2u8
+pub const TYPED_DOMAIN_CHEMICAL: u8 = 3u8
+pub const TYPED_DOMAIN_HEAT: u8 = 4u8
+pub const TYPED_DOMAIN_INTERNAL: u8 = 255u8
+
+/// Wildcard / empty dynamic slot resource key.
+pub const RES_KEY_ANY: u64 = 0u64
+/// Canonical normalized resource key for fungible `TYPED_DOMAIN_ENERGY` (FE/RF).
+pub const RES_KEY_ENERGY: u64 = 1u64
+/// Canonical normalized resource key for fungible `TYPED_DOMAIN_HEAT`.
+pub const RES_KEY_HEAT: u64 = 2u64
+
+/// Slot roles controlling default extract/insert eligibility when edge slot masks are `0`.
+pub const SLOT_ROLE_STORAGE: u8 = 0u8
+pub const SLOT_ROLE_INPUT: u8 = 1u8
+pub const SLOT_ROLE_OUTPUT: u8 = 2u8
+pub const SLOT_ROLE_FUEL: u8 = 3u8
+pub const SLOT_ROLE_ENERGY: u8 = 4u8
+pub const SLOT_ROLE_INTERNAL: u8 = 5u8
+
+/// Node flags.
+pub const FNODE_FLAG_ENABLED: u8 = 1u8 << 0u8
+pub const FNODE_FLAG_EXTERNAL_BOUNDARY: u8 = 1u8 << 1u8
+pub const FNODE_FLAG_ROUND_ROBIN_OUT: u8 = 1u8 << 2u8
+
+/// Recipe rule flags.
+pub const RULE_FLAG_ENABLED: u8 = 1u8 << 0u8
+/// Fire only when all output slots of this rule are currently `0` (fuel ignition).
+pub const RULE_FLAG_WHEN_OUTPUT_EMPTY: u8 = 1u8 << 1u8
+/// Fire only when the immediately following rule on the same node has cycle I/O ready.
+pub const RULE_FLAG_REQUIRE_NEXT_READY: u8 = 1u8 << 2u8
+/// Consume `tick_inputs` every tick when non-empty even if cycle I/O is not ready,
+/// and reset `progress_ticks = 0` when cycle I/O or tick inputs fail (vanilla furnace).
+pub const RULE_FLAG_DECAY_TICK_INPUT: u8 = 1u8 << 3u8
+
+/// Edge filter modes.
+pub const FILTER_NONE: u8 = 0u8
+pub const FILTER_WHITELIST: u8 = 1u8
+pub const FILTER_BLACKLIST: u8 = 2u8
+
+/// Edge flags.
+pub const FEDGE_FLAG_ENABLED: u8 = 1u8 << 0u8
+
+/// Upper bound on typed resource capacities/rates (`~1.15e18`, `8x` below `i64::MAX`).
+pub const MAX_FACTORY_RESOURCE: u64 = 0x0FFF_FFFF_FFFF_FFFFu64
+
+@budget(max_heap_allocs: 0)
+pub fn normalize_resource_key(domain: u8, resource_key: u64, meta_id: u32) -> (u64, u32) {
+    if domain == TYPED_DOMAIN_ENERGY {
+        (RES_KEY_ENERGY, 0u32)
+    } else if domain == TYPED_DOMAIN_HEAT {
+        (RES_KEY_HEAT, 0u32)
+    } else {
+        (resource_key, meta_id)
+    }
+}
+
+/// One typed inventory/tank/buffer slot inside a `FactoryNode`.
+@derive(Copy, Eq)
+pub struct FactorySlot {
+    pub slot_id: u16
+    pub role: u8
+    pub domain: u8
+    pub resource_key: u64
+    pub meta_id: u32
+    pub amount: u64
+    pub capacity: u64
+    pub locked_key: u64
+    pub locked_meta: u32
+}
+
+pub fn factory_slot(
+    slot_id: u16,
+    role: u8,
+    domain: u8,
+    resource_key: u64,
+    meta_id: u32,
+    amount: u64,
+    capacity: u64,
+) -> FactorySlot {
+    let cap: u64 = std.num.min(capacity, MAX_FACTORY_RESOURCE)
+    let amt: u64 = std.num.min(amount, cap)
+    let (nk, nm): (u64, u32) = normalize_resource_key(domain, resource_key, meta_id)
+    let eff_k: u64 = if amt == 0u64 && domain != TYPED_DOMAIN_ENERGY && domain != TYPED_DOMAIN_HEAT {
+        0u64
+    } else {
+        nk
+    }
+    let eff_m: u32 = if eff_k == 0u64 { 0u32 } else { nm }
+    FactorySlot {
+        slot_id,
+        role,
+        domain,
+        resource_key: eff_k,
+        meta_id: eff_m,
+        amount: amt,
+        capacity: cap,
+        locked_key: 0u64,
+        locked_meta: 0u32,
+    }
+}
+
+pub fn factory_locked_slot(
+    slot_id: u16,
+    role: u8,
+    domain: u8,
+    locked_key: u64,
+    locked_meta: u32,
+    amount: u64,
+    capacity: u64,
+) -> FactorySlot {
+    let cap: u64 = std.num.min(capacity, MAX_FACTORY_RESOURCE)
+    let amt: u64 = std.num.min(amount, cap)
+    let (nk, nm): (u64, u32) = normalize_resource_key(domain, locked_key, locked_meta)
+    FactorySlot {
+        slot_id,
+        role,
+        domain,
+        resource_key: nk,
+        meta_id: nm,
+        amount: amt,
+        capacity: cap,
+        locked_key: nk,
+        locked_meta: nm,
+    }
+}
+
+/// One typed input or output ingredient term of a `RecipeRule`.
+@derive(Copy, Eq)
+pub struct RecipeTerm {
+    pub slot_idx: u16
+    /// Required resource key (`0` = accept whatever non-empty resource is in `slot_idx`).
+    pub resource_key: u64
+    pub meta_id: u32
+    pub amount: u64
+}
+
+/// Multi-ingredient, multi-output, multi-domain recipe or fuel-burn rule on a `FactoryNode`.
+pub struct RecipeRule {
+    pub inputs: Vec<RecipeTerm>
+    pub outputs: Vec<RecipeTerm>
+    pub tick_inputs: Vec<RecipeTerm>
+    pub tick_outputs: Vec<RecipeTerm>
+    pub cycle_ticks: u32
+    pub progress_ticks: u32
+    pub flags: u8
+}
+
+pub fn RecipeRule.new(cycle_ticks: u32, progress_ticks: u32, flags: u8) -> RecipeRule {
+    let ct: u32 = if cycle_ticks == 0u32 { 1u32 } else { cycle_ticks }
+    let pt: u32 = if progress_ticks >= ct { 0u32 } else { progress_ticks }
+    RecipeRule {
+        inputs: Vec.new<RecipeTerm>(),
+        outputs: Vec.new<RecipeTerm>(),
+        tick_inputs: Vec.new<RecipeTerm>(),
+        tick_outputs: Vec.new<RecipeTerm>(),
+        cycle_ticks: ct,
+        progress_ticks: pt,
+        flags,
+    }
+}
+
+/// One container, buffer, cable/pipe hub, generator, or multi-recipe machine in a `FactoryGraph`.
+pub struct FactoryNode {
+    pub id: u64
+    pub flags: u8
+    pub rr_offset: u32
+    pub slots: Vec<FactorySlot>
+    pub rules: Vec<RecipeRule>
+}
+
+pub fn FactoryNode.new(id: u64, flags: u8) -> FactoryNode {
+    FactoryNode {
+        id,
+        flags,
+        rr_offset: 0u32,
+        slots: Vec.new<FactorySlot>(),
+        rules: Vec.new<RecipeRule>(),
+    }
+}
+
+/// Directed resource transfer edge (cables, unsorted/filtered pipes, hoppers, XNet channels).
+pub struct FactoryEdge {
+    pub from_id: u64
+    pub to_id: u64
+    pub domain: u8
+    /// Max units transferred per active transfer pulse (`0` = unlimited).
+    pub max_rate: u64
+    /// Ticks between active transfer pulses (`1` = every tick, `8` = hopper, `20` = item conduit).
+    pub interval_ticks: u32
+    /// Countdown in `[0, interval_ticks)` until next pulse (`0` = fires this tick).
+    pub phase_ticks: u32
+    /// Higher priority executes first.
+    pub priority: i32
+    pub filter_mode: u8
+    pub filter_keys: Vec<u64>
+    /// Bitmask of allowed source slot indices (`0` = all `STORAGE` and `OUTPUT` slots).
+    pub src_slot_mask: u64
+    /// Bitmask of allowed dest slot indices (`0` = all `STORAGE`, `INPUT`, `FUEL`, `ENERGY` slots).
+    pub dst_slot_mask: u64
+    pub flags: u8
+}
+
+pub fn factory_edge(from_id: u64, to_id: u64, domain: u8, max_rate: u64) -> FactoryEdge {
+    FactoryEdge {
+        from_id,
+        to_id,
+        domain,
+        max_rate: std.num.min(max_rate, MAX_FACTORY_RESOURCE),
+        interval_ticks: 1u32,
+        phase_ticks: 0u32,
+        priority: 0i32,
+        filter_mode: FILTER_NONE,
+        filter_keys: Vec.new<u64>(),
+        src_slot_mask: 0u64,
+        dst_slot_mask: 0u64,
+        flags: FEDGE_FLAG_ENABLED,
+    }
+}
+
+/// Exact transfer record for one `(edge, domain, resource_key, meta_id)` tuple.
+@derive(Copy, Eq, Hash)
+pub struct ResourceTuple {
+    pub domain: u8
+    pub resource_key: u64
+    pub meta_id: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EdgeResKey {
+    priv edge_idx: u64
+    priv res: ResourceTuple
+}
+
+@derive(Copy, Eq)
+pub struct EdgeTransferRecord {
+    pub from_id: u64
+    pub to_id: u64
+    pub res: ResourceTuple
+    pub amount: u64
+}
+
+@derive(Copy, Eq)
+priv struct ResolvedFactoryEdge {
+    priv from_idx: u64
+    priv to_idx: u64
+    priv orig_idx: u64
+    priv domain: u8
+    priv max_rate: u64
+    priv interval_ticks: u32
+    priv phase_ticks: u32
+    priv priority: i32
+    priv filter_mode: u8
+    priv src_slot_mask: u64
+    priv dst_slot_mask: u64
+    priv flags: u8
+}
+
+@derive(Copy, Eq)
+priv struct SlotMargin {
+    priv max_in: u64
+    priv max_out: u64
+}
+
+@derive(Copy, Eq)
+priv struct SlotSnap {
+    priv resource_key: u64
+    priv meta_id: u32
+    priv amount: u64
+}
+
+/// Unified multi-resource automation graph with exact event-horizon jumping.
+pub struct FactoryGraph {
+    pub nodes: Vec<FactoryNode>
+    pub edges: Vec<FactoryEdge>
+    priv node_index: Map<u64, u64>
+    priv resolved_edges: Vec<ResolvedFactoryEdge>
+    priv resolved_filters: Vec<Vec<u64>>
+    priv slot_margins: Vec<Vec<SlotMargin>>
+    priv slot_snaps: Vec<Vec<SlotSnap>>
+    priv rule_prog_snaps: Vec<Vec<u32>>
+    priv rule_stepped: Vec<Vec<bool>>
+    priv rr_snaps: Vec<u32>
+    priv edge_phase_snaps: Vec<u32>
+    priv edge_fired_since_change: Vec<bool>
+    /// Exact accumulated transfers per `(resolved_edge_idx, ResourceTuple)`.
+    priv transfer_totals: Map<EdgeResKey, u64>
+    /// Exact transfers occurring during the single probe tick `S0 -> S1`.
+    priv tick_transfers: Vec<(EdgeResKey, u64)>
+    priv finalized: bool
+}
+
+pub fn FactoryGraph.new() -> FactoryGraph {
+    FactoryGraph {
+        nodes: Vec.new<FactoryNode>(),
+        edges: Vec.new<FactoryEdge>(),
+        node_index: Map.new<u64, u64>(),
+        resolved_edges: Vec.new<ResolvedFactoryEdge>(),
+        resolved_filters: Vec.new<Vec<u64>>(),
+        slot_margins: Vec.new<Vec<SlotMargin>>(),
+        slot_snaps: Vec.new<Vec<SlotSnap>>(),
+        rule_prog_snaps: Vec.new<Vec<u32>>(),
+        rule_stepped: Vec.new<Vec<bool>>(),
+        rr_snaps: Vec.new<u32>(),
+        edge_phase_snaps: Vec.new<u32>(),
+        edge_fired_since_change: Vec.new<bool>(),
+        transfer_totals: Map.new<EdgeResKey, u64>(),
+        tick_transfers: Vec.new<(EdgeResKey, u64)>(),
+        finalized: false,
+    }
+}
+
+priv fn sat_add_f(a: u64, b: u64) -> u64 {
+    if a >= MAX_FACTORY_RESOURCE || b >= MAX_FACTORY_RESOURCE - a {
+        MAX_FACTORY_RESOURCE
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_add_u64_full(a: u64, b: u64) -> u64 {
+    let mx: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    if b > mx - a { mx } else { a + b }
+}
+
+priv fn normalize_slot(src: FactorySlot) -> FactorySlot {
+    let s: FactorySlot = src
+    if s.capacity > MAX_FACTORY_RESOURCE {
+        s.capacity = MAX_FACTORY_RESOURCE
+    }
+    if s.amount > s.capacity {
+        s.amount = s.capacity
+    }
+    if s.locked_key != 0u64 {
+        let (lk, lm): (u64, u32) = normalize_resource_key(s.domain, s.locked_key, s.locked_meta)
+        s.locked_key = lk
+        s.locked_meta = lm
+        s.resource_key = lk
+        s.meta_id = lm
+    } else if s.domain == TYPED_DOMAIN_ENERGY {
+        s.resource_key = RES_KEY_ENERGY
+        s.meta_id = 0u32
+    } else if s.domain == TYPED_DOMAIN_HEAT {
+        s.resource_key = RES_KEY_HEAT
+        s.meta_id = 0u32
+    } else if s.amount == 0u64 {
+        s.resource_key = 0u64
+        s.meta_id = 0u32
+    }
+    s
+}
+
+pub fn FactoryGraph.upsert_node(mut g: FactoryGraph, move node: FactoryNode) {
+    let n: FactoryNode = move node
+    for si in 0u64..n.slots.len() {
+        n.slots[si] = normalize_slot(n.slots[si])
+    }
+    for ri in 0u64..n.rules.len() {
+        if n.rules[ri].cycle_ticks == 0u32 {
+            n.rules[ri].cycle_ticks = 1u32
+        }
+        if n.rules[ri].progress_ticks >= n.rules[ri].cycle_ticks {
+            n.rules[ri].progress_ticks = 0u32
+        }
+    }
+    let id: u64 = n.id
+    if g.node_index.get_view(id) is .Some(idx_v) {
+        g.nodes[idx_v] = move n
+    } else {
+        let idx: u64 = g.nodes.len()
+        g.nodes.push(move n)
+        g.node_index.insert(id, idx)
+    }
+    g.finalized = false
+}
+
+pub fn FactoryGraph.add_edge(mut g: FactoryGraph, move edge: FactoryEdge) {
+    let e: FactoryEdge = move edge
+    if e.interval_ticks == 0u32 {
+        e.interval_ticks = 1u32
+    }
+    if e.phase_ticks >= e.interval_ticks {
+        e.phase_ticks = e.phase_ticks % e.interval_ticks
+    }
+    if e.max_rate > MAX_FACTORY_RESOURCE {
+        e.max_rate = MAX_FACTORY_RESOURCE
+    }
+    g.edges.push(move e)
+    g.finalized = false
+}
+
+pub fn FactoryGraph.node_index_of(g: FactoryGraph, node_id: u64) -> Option<u64> {
+    if g.node_index.get_view(node_id) is .Some(idx_v) {
+        .Some(idx_v)
+    } else {
+        .None
+    }
+}
+
+priv fn resolved_fedge_gt(a: ResolvedFactoryEdge, b: ResolvedFactoryEdge, nodes: Vec<FactoryNode>) -> bool {
+    // Ascending sort order: priority DESC, from_id ASC, to_id ASC, domain ASC, orig_idx ASC.
+    if a.priority != b.priority { return a.priority < b.priority }
+    let af: u64 = nodes[a.from_idx].id
+    let bf: u64 = nodes[b.from_idx].id
+    if af != bf { return af > bf }
+    let at: u64 = nodes[a.to_idx].id
+    let bt: u64 = nodes[b.to_idx].id
+    if at != bt { return at > bt }
+    if a.domain != b.domain { return a.domain > b.domain }
+    a.orig_idx > b.orig_idx
+}
+
+priv fn sift_down_fedge(
+    mut arr: Vec<ResolvedFactoryEdge>,
+    mut flt: Vec<Vec<u64>>,
+    nodes: Vec<FactoryNode>,
+    start: u64,
+    end: u64,
+) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if resolved_fedge_gt(arr[child], arr[swap_idx], nodes) {
+            swap_idx = child
+        }
+        if child + 1u64 < end && resolved_fedge_gt(arr[child + 1u64], arr[swap_idx], nodes) {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp_e: ResolvedFactoryEdge = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp_e
+        let tmp_f: Vec<u64> = std.mem.replace(mut flt[root], Vec.new<u64>())
+        let tmp_f2: Vec<u64> = std.mem.replace(mut flt[swap_idx], move tmp_f)
+        flt[root] = move tmp_f2
+        root = swap_idx
+    }
+}
+
+priv fn edge_allows_src_slot(src_mask: u64, slot_idx: u64, role: u8) -> bool {
+    if role == SLOT_ROLE_INTERNAL {
+        return false
+    }
+    if src_mask != 0u64 {
+        slot_idx < 64u64 && ((src_mask >> slot_idx) & 1u64) != 0u64
+    } else {
+        role == SLOT_ROLE_STORAGE || role == SLOT_ROLE_OUTPUT
+    }
+}
+
+priv fn edge_allows_dst_slot(dst_mask: u64, slot_idx: u64, role: u8) -> bool {
+    if role == SLOT_ROLE_INTERNAL {
+        return false
+    }
+    if dst_mask != 0u64 {
+        slot_idx < 64u64 && ((dst_mask >> slot_idx) & 1u64) != 0u64
+    } else {
+        role == SLOT_ROLE_STORAGE || role == SLOT_ROLE_INPUT || role == SLOT_ROLE_FUEL || role == SLOT_ROLE_ENERGY
+    }
+}
+
+priv fn filter_allows_key(filter_mode: u8, keys: Vec<u64>, resource_key: u64) -> bool {
+    if filter_mode == FILTER_NONE {
+        return true
+    }
+    let found: bool = for i in 0u64..keys.len() {
+        if keys[i] == resource_key {
+            break true
+        }
+    } else {
+        false
+    }
+    if filter_mode == FILTER_WHITELIST {
+        found
+    } else if filter_mode == FILTER_BLACKLIST {
+        !found
+    } else {
+        true
+    }
+}
+
+priv fn slot_can_accept(s: FactorySlot, domain: u8, key: u64, meta: u32) -> bool {
+    if s.domain != domain || s.amount >= s.capacity {
+        return false
+    }
+    if s.locked_key != 0u64 {
+        s.locked_key == key && s.locked_meta == meta
+    } else if domain == TYPED_DOMAIN_ENERGY || domain == TYPED_DOMAIN_HEAT {
+        true
+    } else if s.amount == 0u64 {
+        true
+    } else {
+        s.resource_key == key && s.meta_id == meta
+    }
+}
+
+/// Resolves edge endpoints, deterministically sorts edges, and precomputes per-slot
+/// worst-case 1-tick margins for exact event-horizon jumping.
+pub fn FactoryGraph.finalize_topology(mut g: FactoryGraph) {
+    g.resolved_edges.clear()
+    g.resolved_filters.clear()
+    g.slot_margins.clear()
+    g.slot_snaps.clear()
+    g.rule_prog_snaps.clear()
+    g.rule_stepped.clear()
+    g.rr_snaps.clear()
+    g.edge_phase_snaps.clear()
+    g.edge_fired_since_change.clear()
+    g.transfer_totals.clear()
+    g.tick_transfers.clear()
+
+    let nn: u64 = g.nodes.len()
+    for i in 0u64..nn {
+        let ns: u64 = g.nodes[i].slots.len()
+        let ms: Vec<SlotMargin> = Vec.with_capacity<SlotMargin>(ns)
+        let ss: Vec<SlotSnap> = Vec.with_capacity<SlotSnap>(ns)
+        for si in 0u64..ns {
+            ms.push(SlotMargin { max_in: 0u64, max_out: 0u64 })
+            ss.push(SlotSnap {
+                resource_key: g.nodes[i].slots[si].resource_key,
+                meta_id: g.nodes[i].slots[si].meta_id,
+                amount: g.nodes[i].slots[si].amount,
+            })
+        }
+        g.slot_margins.push(move ms)
+        g.slot_snaps.push(move ss)
+
+        let nr: u64 = g.nodes[i].rules.len()
+        let rp: Vec<u32> = Vec.with_capacity<u32>(nr)
+        let rs: Vec<bool> = Vec.with_capacity<bool>(nr)
+        for ri in 0u64..nr {
+            rp.push(g.nodes[i].rules[ri].progress_ticks)
+            rs.push(false)
+        }
+        g.rule_prog_snaps.push(move rp)
+        g.rule_stepped.push(move rs)
+        g.rr_snaps.push(g.nodes[i].rr_offset)
+    }
+
+    for ei in 0u64..g.edges.len() {
+        let e_enabled: bool = (g.edges[ei].flags & FEDGE_FLAG_ENABLED) != 0u8
+        if !e_enabled {
+            continue
+        }
+        let .Some(fi) = g.node_index.get_view(g.edges[ei].from_id) else { continue }
+        let .Some(ti) = g.node_index.get_view(g.edges[ei].to_id) else { continue }
+        if fi == ti {
+            continue
+        }
+        if (g.nodes[fi].flags & FNODE_FLAG_EXTERNAL_BOUNDARY) != 0u8
+            || (g.nodes[ti].flags & FNODE_FLAG_EXTERNAL_BOUNDARY) != 0u8
+        {
+            continue
+        }
+        let fk: Vec<u64> = Vec.with_capacity<u64>(g.edges[ei].filter_keys.len())
+        for ki in 0u64..g.edges[ei].filter_keys.len() {
+            fk.push(g.edges[ei].filter_keys[ki])
+        }
+        let iv: u32 = if g.edges[ei].interval_ticks == 0u32 { 1u32 } else { g.edges[ei].interval_ticks }
+        let ph: u32 = g.edges[ei].phase_ticks % iv
+        g.resolved_edges.push(ResolvedFactoryEdge {
+            from_idx: fi,
+            to_idx: ti,
+            orig_idx: ei,
+            domain: g.edges[ei].domain,
+            max_rate: g.edges[ei].max_rate,
+            interval_ticks: iv,
+            phase_ticks: ph,
+            priority: g.edges[ei].priority,
+            filter_mode: g.edges[ei].filter_mode,
+            src_slot_mask: g.edges[ei].src_slot_mask,
+            dst_slot_mask: g.edges[ei].dst_slot_mask,
+            flags: g.edges[ei].flags,
+        })
+        g.resolved_filters.push(move fk)
+    }
+
+    // Deterministic O(E log E) heapsort by (priority DESC, from_id ASC, to_id ASC, domain ASC, orig_idx ASC).
+    let ne: u64 = g.resolved_edges.len()
+    if ne > 1u64 {
+        let start: u64 = ne / 2u64
+        while start > 0u64 {
+            start -= 1u64
+            sift_down_fedge(mut g.resolved_edges, mut g.resolved_filters, g.nodes, start, ne)
+        }
+        let end: u64 = ne
+        while end > 1u64 {
+            end -= 1u64
+            let tmp_e: ResolvedFactoryEdge = g.resolved_edges[0u64]
+            g.resolved_edges[0u64] = g.resolved_edges[end]
+            g.resolved_edges[end] = tmp_e
+            let tmp_f: Vec<u64> = std.mem.replace(mut g.resolved_filters[0u64], Vec.new<u64>())
+            let tmp_f2: Vec<u64> = std.mem.replace(mut g.resolved_filters[end], move tmp_f)
+            g.resolved_filters[0u64] = move tmp_f2
+            sift_down_fedge(mut g.resolved_edges, mut g.resolved_filters, g.nodes, 0u64, end)
+        }
+    }
+
+    for ei in 0u64..ne {
+        g.edge_phase_snaps.push(g.resolved_edges[ei].phase_ticks)
+        g.edge_fired_since_change.push(false)
+        let re: ResolvedFactoryEdge = g.resolved_edges[ei]
+        let er: u64 = if re.max_rate == 0u64 { MAX_FACTORY_RESOURCE } else { re.max_rate }
+        for si in 0u64..g.nodes[re.from_idx].slots.len() {
+            let sl: FactorySlot = g.nodes[re.from_idx].slots[si]
+            if sl.domain == re.domain && edge_allows_src_slot(re.src_slot_mask, si, sl.role) {
+                g.slot_margins[re.from_idx][si].max_out = sat_add_f(g.slot_margins[re.from_idx][si].max_out, er)
+            }
+        }
+        for di in 0u64..g.nodes[re.to_idx].slots.len() {
+            let sl: FactorySlot = g.nodes[re.to_idx].slots[di]
+            if sl.domain == re.domain && edge_allows_dst_slot(re.dst_slot_mask, di, sl.role) {
+                g.slot_margins[re.to_idx][di].max_in = sat_add_f(g.slot_margins[re.to_idx][di].max_in, er)
+            }
+        }
+    }
+
+    // Fold recipe rule worst-case 1-tick margins into slots.
+    for ni in 0u64..nn {
+        if (g.nodes[ni].flags & FNODE_FLAG_ENABLED) == 0u8
+            || (g.nodes[ni].flags & FNODE_FLAG_EXTERNAL_BOUNDARY) != 0u8
+        {
+            continue
+        }
+        let ns: u64 = g.nodes[ni].slots.len()
+        for ri in 0u64..g.nodes[ni].rules.len() {
+            let rflags: u8 = g.nodes[ni].rules[ri].flags
+            if (rflags & RULE_FLAG_ENABLED) == 0u8 {
+                continue
+            }
+            for k in 0u64..g.nodes[ni].rules[ri].tick_inputs.len() {
+                let t: RecipeTerm = g.nodes[ni].rules[ri].tick_inputs[k]
+                let si: u64 = t.slot_idx.to_u64()
+                if si < ns {
+                    g.slot_margins[ni][si].max_out = sat_add_f(g.slot_margins[ni][si].max_out, t.amount)
+                }
+            }
+            for k in 0u64..g.nodes[ni].rules[ri].tick_outputs.len() {
+                let t: RecipeTerm = g.nodes[ni].rules[ri].tick_outputs[k]
+                let si: u64 = t.slot_idx.to_u64()
+                if si < ns {
+                    g.slot_margins[ni][si].max_in = sat_add_f(g.slot_margins[ni][si].max_in, t.amount)
+                }
+            }
+            // Only continuous 1-tick non-ignition rules consume/produce `inputs`/`outputs`
+            // during a linear interior jump; multi-tick completions and `WHEN_OUTPUT_EMPTY`
+            // rules are stopped explicitly before firing in `compute_factory_safe_horizon`.
+            if g.nodes[ni].rules[ri].cycle_ticks <= 1u32
+                && (rflags & RULE_FLAG_WHEN_OUTPUT_EMPTY) == 0u8
+            {
+                for k in 0u64..g.nodes[ni].rules[ri].inputs.len() {
+                    let t: RecipeTerm = g.nodes[ni].rules[ri].inputs[k]
+                    let si: u64 = t.slot_idx.to_u64()
+                    if si < ns {
+                        g.slot_margins[ni][si].max_out = sat_add_f(g.slot_margins[ni][si].max_out, t.amount)
+                    }
+                }
+                for k in 0u64..g.nodes[ni].rules[ri].outputs.len() {
+                    let t: RecipeTerm = g.nodes[ni].rules[ri].outputs[k]
+                    let si: u64 = t.slot_idx.to_u64()
+                    if si < ns {
+                        g.slot_margins[ni][si].max_in = sat_add_f(g.slot_margins[ni][si].max_in, t.amount)
+                    }
+                }
+            }
+        }
+    }
+
+    g.finalized = true
+}
+
+/// Syncs updated `phase_ticks` back from resolved edges onto `g.edges`.
+pub fn FactoryGraph.sync_edge_phases(mut g: FactoryGraph) {
+    for ei in 0u64..g.resolved_edges.len() {
+        let orig: u64 = g.resolved_edges[ei].orig_idx
+        if orig < g.edges.len() {
+            g.edges[orig].phase_ticks = g.resolved_edges[ei].phase_ticks
+        }
+    }
+}
+
+/// Exports all accumulated edge transfers with non-zero amounts.
+pub fn FactoryGraph.export_transfers(g: FactoryGraph) -> Vec<EdgeTransferRecord> {
+    let out: Vec<EdgeTransferRecord> = Vec.new<EdgeTransferRecord>()
+    g.transfer_totals.for_each { k, amt =>
+        if amt > 0u64 && k.edge_idx < g.resolved_edges.len() {
+            let re: ResolvedFactoryEdge = g.resolved_edges[k.edge_idx]
+            out.push(EdgeTransferRecord {
+                from_id: g.nodes[re.from_idx].id,
+                to_id: g.nodes[re.to_idx].id,
+                res: k.res,
+                amount: amt,
+            })
+        }
+    }
+    out
+}
+
+priv fn record_edge_transfer(mut g: FactoryGraph, edge_idx: u64, res: ResourceTuple, amount: u64) {
+    if amount == 0u64 {
+        return
+    }
+    let key: EdgeResKey = EdgeResKey { edge_idx, res }
+    let prev: u64 = match g.transfer_totals.get_view(key) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    g.transfer_totals.insert(key, sat_add_u64_full(prev, amount))
+
+    // Coalesce into `tick_transfers` (small per-tick list).
+    for i in 0u64..g.tick_transfers.len() {
+        let (ek, old_amt): (EdgeResKey, u64) = g.tick_transfers[i]
+        if ek == key {
+            g.tick_transfers[i] = (ek, sat_add_u64_full(old_amt, amount))
+            return
+        }
+    }
+    g.tick_transfers.push((key, amount))
+}
+
+priv fn term_matches_slot_input(s: FactorySlot, t: RecipeTerm) -> bool {
+    if s.amount < t.amount {
+        return false
+    }
+    if t.resource_key == 0u64 {
+        s.amount > 0u64 || t.amount == 0u64
+    } else {
+        let (nk, nm): (u64, u32) = normalize_resource_key(s.domain, t.resource_key, t.meta_id)
+        s.resource_key == nk && s.meta_id == nm
+    }
+}
+
+priv fn term_matches_slot_output(s: FactorySlot, t: RecipeTerm) -> bool {
+    if s.capacity < s.amount || s.capacity - s.amount < t.amount {
+        return false
+    }
+    let (nk, nm): (u64, u32) = normalize_resource_key(s.domain, t.resource_key, t.meta_id)
+    if nk == 0u64 && s.domain != TYPED_DOMAIN_ENERGY && s.domain != TYPED_DOMAIN_HEAT {
+        return false
+    }
+    slot_can_accept(s, s.domain, nk, nm)
+}
+
+priv fn terms_inputs_ready(slots: Vec<FactorySlot>, terms: Vec<RecipeTerm>) -> bool {
+    let n: u64 = terms.len()
+    for i in 0u64..n {
+        let t: RecipeTerm = terms[i]
+        let si: u64 = t.slot_idx.to_u64()
+        if si >= slots.len() {
+            return false
+        }
+        if !term_matches_slot_input(slots[si], t) {
+            return false
+        }
+        // Sum duplicate references to the same slot.
+        let need: u64 = t.amount
+        let j: u64 = i + 1u64
+        while j < n {
+            if terms[j].slot_idx == t.slot_idx {
+                need = sat_add_u64_full(need, terms[j].amount)
+            }
+            j += 1u64
+        }
+        if slots[si].amount < need {
+            return false
+        }
+    }
+    true
+}
+
+priv fn terms_outputs_ready(slots: Vec<FactorySlot>, terms: Vec<RecipeTerm>) -> bool {
+    let n: u64 = terms.len()
+    for i in 0u64..n {
+        let t: RecipeTerm = terms[i]
+        let si: u64 = t.slot_idx.to_u64()
+        if si >= slots.len() {
+            return false
+        }
+        if !term_matches_slot_output(slots[si], t) {
+            return false
+        }
+        let (nk, nm): (u64, u32) = normalize_resource_key(slots[si].domain, t.resource_key, t.meta_id)
+        let need: u64 = t.amount
+        let j: u64 = i + 1u64
+        while j < n {
+            if terms[j].slot_idx == t.slot_idx {
+                let (nk2, nm2): (u64, u32) = normalize_resource_key(slots[si].domain, terms[j].resource_key, terms[j].meta_id)
+                if nk2 != nk || nm2 != nm {
+                    return false
+                }
+                need = sat_add_u64_full(need, terms[j].amount)
+            }
+            j += 1u64
+        }
+        if slots[si].capacity < slots[si].amount || slots[si].capacity - slots[si].amount < need {
+            return false
+        }
+    }
+    true
+}
+
+priv fn terms_combined_inputs_ready(
+    slots: Vec<FactorySlot>,
+    a: Vec<RecipeTerm>,
+    b: Vec<RecipeTerm>,
+) -> bool {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    for i in 0u64..na {
+        let t: RecipeTerm = a[i]
+        let si: u64 = t.slot_idx.to_u64()
+        if si >= slots.len() || !term_matches_slot_input(slots[si], t) {
+            return false
+        }
+        let need: u64 = t.amount
+        let j: u64 = i + 1u64
+        while j < na {
+            if a[j].slot_idx == t.slot_idx {
+                need = sat_add_u64_full(need, a[j].amount)
+            }
+            j += 1u64
+        }
+        for k in 0u64..nb {
+            if b[k].slot_idx == t.slot_idx {
+                need = sat_add_u64_full(need, b[k].amount)
+            }
+        }
+        if slots[si].amount < need {
+            return false
+        }
+    }
+    terms_inputs_ready(slots, b)
+}
+
+priv fn terms_combined_outputs_ready(
+    slots: Vec<FactorySlot>,
+    a: Vec<RecipeTerm>,
+    b: Vec<RecipeTerm>,
+) -> bool {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    for i in 0u64..na {
+        let t: RecipeTerm = a[i]
+        let si: u64 = t.slot_idx.to_u64()
+        if si >= slots.len() || !term_matches_slot_output(slots[si], t) {
+            return false
+        }
+        let (nk, nm): (u64, u32) = normalize_resource_key(slots[si].domain, t.resource_key, t.meta_id)
+        let need: u64 = t.amount
+        let j: u64 = i + 1u64
+        while j < na {
+            if a[j].slot_idx == t.slot_idx {
+                let (nk2, nm2): (u64, u32) = normalize_resource_key(slots[si].domain, a[j].resource_key, a[j].meta_id)
+                if nk2 != nk || nm2 != nm { return false }
+                need = sat_add_u64_full(need, a[j].amount)
+            }
+            j += 1u64
+        }
+        for k in 0u64..nb {
+            if b[k].slot_idx == t.slot_idx {
+                let (nk2, nm2): (u64, u32) = normalize_resource_key(slots[si].domain, b[k].resource_key, b[k].meta_id)
+                if nk2 != nk || nm2 != nm { return false }
+                need = sat_add_u64_full(need, b[k].amount)
+            }
+        }
+        if slots[si].capacity < slots[si].amount || slots[si].capacity - slots[si].amount < need {
+            return false
+        }
+    }
+    terms_outputs_ready(slots, b)
+}
+
+priv fn terms_outputs_empty(slots: Vec<FactorySlot>, terms: Vec<RecipeTerm>) -> bool {
+    for i in 0u64..terms.len() {
+        let si: u64 = terms[i].slot_idx.to_u64()
+        if si >= slots.len() || slots[si].amount != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn apply_consume_terms(mut slots: Vec<FactorySlot>, terms: Vec<RecipeTerm>) {
+    for i in 0u64..terms.len() {
+        let t: RecipeTerm = terms[i]
+        let si: u64 = t.slot_idx.to_u64()
+        if si < slots.len() && slots[si].amount >= t.amount {
+            slots[si].amount -= t.amount
+            slots[si] = normalize_slot(slots[si])
+        }
+    }
+}
+
+priv fn apply_produce_terms(mut slots: Vec<FactorySlot>, terms: Vec<RecipeTerm>) {
+    for i in 0u64..terms.len() {
+        let t: RecipeTerm = terms[i]
+        let si: u64 = t.slot_idx.to_u64()
+        if si < slots.len() {
+            let (nk, nm): (u64, u32) = normalize_resource_key(slots[si].domain, t.resource_key, t.meta_id)
+            if slots[si].amount == 0u64 {
+                slots[si].resource_key = nk
+                slots[si].meta_id = nm
+            }
+            slots[si].amount = std.num.min(slots[si].capacity, sat_add_u64_full(slots[si].amount, t.amount))
+            slots[si] = normalize_slot(slots[si])
+        }
+    }
+}
+
+priv fn execute_one_edge(mut g: FactoryGraph, ei: u64) -> bool {
+    let re: ResolvedFactoryEdge = g.resolved_edges[ei]
+    let fi: u64 = re.from_idx
+    let ti: u64 = re.to_idx
+    if (g.nodes[fi].flags & FNODE_FLAG_ENABLED) == 0u8
+        || (g.nodes[ti].flags & FNODE_FLAG_ENABLED) == 0u8
+    {
+        return false
+    }
+
+    let rem: u64 = if re.max_rate == 0u64 { MAX_FACTORY_RESOURCE } else { re.max_rate }
+    let moved_any: bool = false
+    let ns: u64 = g.nodes[fi].slots.len()
+    let nd: u64 = g.nodes[ti].slots.len()
+
+    for si in 0u64..ns {
+        if rem == 0u64 {
+            break
+        }
+        let src_s: FactorySlot = g.nodes[fi].slots[si]
+        if src_s.domain != re.domain || src_s.amount == 0u64 {
+            continue
+        }
+        if !edge_allows_src_slot(re.src_slot_mask, si, src_s.role) {
+            continue
+        }
+        if !filter_allows_key(re.filter_mode, g.resolved_filters[ei], src_s.resource_key) {
+            continue
+        }
+
+        let k: u64 = src_s.resource_key
+        let m: u32 = src_s.meta_id
+        let avail: u64 = std.num.min(src_s.amount, rem)
+
+        // Pass 1: Merge into existing non-empty matching stacks first (exact vanilla/pipe stacking).
+        for di in 0u64..nd {
+            if avail == 0u64 {
+                break
+            }
+            let dst_s: FactorySlot = g.nodes[ti].slots[di]
+            if dst_s.domain != re.domain || dst_s.amount == 0u64 || dst_s.amount >= dst_s.capacity {
+                continue
+            }
+            if !edge_allows_dst_slot(re.dst_slot_mask, di, dst_s.role) {
+                continue
+            }
+            if dst_s.resource_key != k || dst_s.meta_id != m {
+                continue
+            }
+            let mv: u64 = std.num.min(avail, dst_s.capacity - dst_s.amount)
+            if mv == 0u64 {
+                continue
+            }
+            g.nodes[fi].slots[si].amount -= mv
+            g.nodes[fi].slots[si] = normalize_slot(g.nodes[fi].slots[si])
+            g.nodes[ti].slots[di].amount += mv
+            g.nodes[ti].slots[di] = normalize_slot(g.nodes[ti].slots[di])
+            record_edge_transfer(mut g, ei, ResourceTuple { domain: re.domain, resource_key: k, meta_id: m }, mv)
+            avail -= mv
+            rem -= mv
+            moved_any = true
+        }
+
+        // Pass 2: Fill empty (or locked-matching empty) destination slots.
+        if avail > 0u64 {
+            for di in 0u64..nd {
+                if avail == 0u64 {
+                    break
+                }
+                let dst_s: FactorySlot = g.nodes[ti].slots[di]
+                if dst_s.amount != 0u64 || !edge_allows_dst_slot(re.dst_slot_mask, di, dst_s.role) {
+                    continue
+                }
+                if !slot_can_accept(dst_s, re.domain, k, m) {
+                    continue
+                }
+                let mv: u64 = std.num.min(avail, dst_s.capacity)
+                if mv == 0u64 {
+                    continue
+                }
+                g.nodes[fi].slots[si].amount -= mv
+                g.nodes[fi].slots[si] = normalize_slot(g.nodes[fi].slots[si])
+                g.nodes[ti].slots[di].resource_key = k
+                g.nodes[ti].slots[di].meta_id = m
+                g.nodes[ti].slots[di].amount = mv
+                g.nodes[ti].slots[di] = normalize_slot(g.nodes[ti].slots[di])
+                record_edge_transfer(mut g, ei, ResourceTuple { domain: re.domain, resource_key: k, meta_id: m }, mv)
+                avail -= mv
+                rem -= mv
+                moved_any = true
+            }
+        }
+    }
+    moved_any
+}
+
+@derive(Copy, Eq)
+priv struct TickStepFlags {
+    priv any_discrete_event: bool
+    priv any_periodic_fired: bool
+    priv any_rr_changed: bool
+}
+
+/// Executes ONE exact simulation tick (`Phase A: Edge Transfers`, `Phase B: Recipe Rules`).
+/// Returns discrete/periodic/round-robin flags used by `advance_exact`.
+pub fn FactoryGraph.step_one_tick(mut g: FactoryGraph) -> bool {
+    if !g.finalized {
+        g.finalize_topology()
+    }
+    let f: TickStepFlags = step_one_tick_internal(mut g)
+    f.any_discrete_event
+}
+
+priv fn step_one_tick_internal(mut g: FactoryGraph) -> TickStepFlags {
+    g.tick_transfers.clear()
+    let any_discrete: bool = false
+    let any_periodic_fired: bool = false
+    let any_rr_changed: bool = false
+
+    // Phase A: Deterministic priority-ordered edge transfers (with optional round-robin per source).
+    let ne: u64 = g.resolved_edges.len()
+    let ei: u64 = 0u64
+    while ei < ne {
+        let fi: u64 = g.resolved_edges[ei].from_idx
+        let prio: i32 = g.resolved_edges[ei].priority
+        let dom: u8 = g.resolved_edges[ei].domain
+        let rr_mode: bool = (g.nodes[fi].flags & FNODE_FLAG_ROUND_ROBIN_OUT) != 0u8
+
+        // Find contiguous group sharing (priority, from_idx, domain) when round-robin is enabled.
+        let group_end: u64 = ei + 1u64
+        if rr_mode {
+            while group_end < ne
+                && g.resolved_edges[group_end].priority == prio
+                && g.resolved_edges[group_end].from_idx == fi
+                && g.resolved_edges[group_end].domain == dom
+            {
+                group_end += 1u64
+            }
+        }
+
+        let group_len: u64 = group_end - ei
+        let start_off: u64 = if rr_mode && group_len > 1u64 {
+            g.nodes[fi].rr_offset.to_u64() % group_len
+        } else {
+            0u64
+        }
+        let group_moved: bool = false
+
+        for step_k in 0u64..group_len {
+            let cur_e: u64 = ei + ((start_off + step_k) % group_len)
+            let due: bool = g.resolved_edges[cur_e].phase_ticks == 0u32
+            if g.resolved_edges[cur_e].interval_ticks > 1u32 {
+                if due {
+                    g.resolved_edges[cur_e].phase_ticks = g.resolved_edges[cur_e].interval_ticks - 1u32
+                } else {
+                    g.resolved_edges[cur_e].phase_ticks -= 1u32
+                }
+            }
+            if due {
+                g.edge_fired_since_change[cur_e] = true
+                if execute_one_edge(mut g, cur_e) {
+                    group_moved = true
+                    if g.resolved_edges[cur_e].interval_ticks > 1u32 {
+                        any_periodic_fired = true
+                    }
+                }
+            }
+        }
+
+        if rr_mode && group_len > 1u64 && group_moved {
+            let next_off: u64 = (start_off + 1u64) % group_len
+            g.nodes[fi].rr_offset = next_off.to_u32()
+            any_rr_changed = true
+        }
+
+        ei = group_end
+    }
+
+    // Phase B: Multi-ingredient, multi-output, multi-domain recipe & fuel rules.
+    let nn: u64 = g.nodes.len()
+    for ni in 0u64..nn {
+        if (g.nodes[ni].flags & FNODE_FLAG_ENABLED) == 0u8
+            || (g.nodes[ni].flags & FNODE_FLAG_EXTERNAL_BOUNDARY) != 0u8
+        {
+            continue
+        }
+        let nr: u64 = g.nodes[ni].rules.len()
+        for ri in 0u64..nr {
+            g.rule_stepped[ni][ri] = false
+            let rflags: u8 = g.nodes[ni].rules[ri].flags
+            if (rflags & RULE_FLAG_ENABLED) == 0u8 {
+                continue
+            }
+
+            let out_empty_ok: bool = if (rflags & RULE_FLAG_WHEN_OUTPUT_EMPTY) != 0u8 {
+                terms_outputs_empty(g.nodes[ni].slots, g.nodes[ni].rules[ri].outputs)
+            } else {
+                true
+            }
+            let next_ready_ok: bool = if (rflags & RULE_FLAG_REQUIRE_NEXT_READY) != 0u8 {
+                if ri + 1u64 < nr {
+                    terms_inputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri + 1u64].inputs)
+                        && terms_outputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri + 1u64].outputs)
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+            let ct: u32 = g.nodes[ni].rules[ri].cycle_ticks
+            let will_complete: bool = g.nodes[ni].rules[ri].progress_ticks + 1u32 >= ct
+            let tick_in_ok: bool = terms_inputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri].tick_inputs)
+            let tick_out_ok: bool = terms_outputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri].tick_outputs)
+            let io_ok: bool = if will_complete {
+                terms_combined_inputs_ready(
+                    g.nodes[ni].slots,
+                    g.nodes[ni].rules[ri].tick_inputs,
+                    g.nodes[ni].rules[ri].inputs,
+                ) && terms_combined_outputs_ready(
+                    g.nodes[ni].slots,
+                    g.nodes[ni].rules[ri].tick_outputs,
+                    g.nodes[ni].rules[ri].outputs,
+                )
+            } else {
+                terms_inputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri].inputs)
+                    && terms_outputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri].outputs)
+                    && tick_in_ok
+                    && tick_out_ok
+            }
+
+            if out_empty_ok && next_ready_ok && io_ok {
+                apply_consume_terms(mut g.nodes[ni].slots, g.nodes[ni].rules[ri].tick_inputs)
+                apply_produce_terms(mut g.nodes[ni].slots, g.nodes[ni].rules[ri].tick_outputs)
+                g.nodes[ni].rules[ri].progress_ticks += 1u32
+                g.rule_stepped[ni][ri] = true
+                if (rflags & (RULE_FLAG_WHEN_OUTPUT_EMPTY | RULE_FLAG_REQUIRE_NEXT_READY)) != 0u8 {
+                    any_discrete = true
+                }
+                if g.nodes[ni].rules[ri].progress_ticks >= ct {
+                    g.nodes[ni].rules[ri].progress_ticks = 0u32
+                    apply_consume_terms(mut g.nodes[ni].slots, g.nodes[ni].rules[ri].inputs)
+                    apply_produce_terms(mut g.nodes[ni].slots, g.nodes[ni].rules[ri].outputs)
+                    if ct > 1u32 {
+                        any_discrete = true
+                    }
+                }
+            } else if (rflags & RULE_FLAG_DECAY_TICK_INPUT) != 0u8 {
+                if tick_in_ok && !g.nodes[ni].rules[ri].tick_inputs.is_empty() {
+                    apply_consume_terms(mut g.nodes[ni].slots, g.nodes[ni].rules[ri].tick_inputs)
+                }
+                if g.nodes[ni].rules[ri].progress_ticks != 0u32 {
+                    g.nodes[ni].rules[ri].progress_ticks = 0u32
+                    any_discrete = true
+                }
+            }
+        }
+    }
+
+    TickStepFlags {
+        any_discrete_event: any_discrete,
+        any_periodic_fired,
+        any_rr_changed,
+    }
+}
+
+priv fn clamp_unstall_inputs(
+    slots: Vec<FactorySlot>,
+    snaps: Vec<SlotSnap>,
+    margins: Vec<SlotMargin>,
+    terms: Vec<RecipeTerm>,
+    h_in: u64,
+) -> u64 {
+    let h: u64 = h_in
+    let n: u64 = terms.len()
+    for i in 0u64..n {
+        let t: RecipeTerm = terms[i]
+        let si: u64 = t.slot_idx.to_u64()
+        if si >= slots.len() {
+            continue
+        }
+        let need: u64 = t.amount
+        for j in 0u64..n {
+            if j != i && terms[j].slot_idx == t.slot_idx {
+                need = sat_add_u64_full(need, terms[j].amount)
+            }
+        }
+        if slots[si].amount > snaps[si].amount {
+            let max_in: u64 = if si < margins.len() { margins[si].max_in } else { 0u64 }
+            let max_out: u64 = if si < margins.len() { margins[si].max_out } else { 0u64 }
+            if snaps[si].amount < sat_add_u64_full(need, max_out) {
+                let peak_next: u64 = sat_add_u64_full(slots[si].amount, max_in)
+                if peak_next >= need {
+                    return 0u64
+                }
+                let inc: u64 = slots[si].amount - snaps[si].amount
+                let until: u64 = (need - 1u64 - peak_next) / inc + 1u64
+                if until < h { h = until }
+            }
+        }
+    }
+    h
+}
+
+priv fn clamp_unstall_combined_inputs(
+    slots: Vec<FactorySlot>,
+    snaps: Vec<SlotSnap>,
+    margins: Vec<SlotMargin>,
+    a: Vec<RecipeTerm>,
+    b: Vec<RecipeTerm>,
+    h_in: u64,
+) -> u64 {
+    let h: u64 = h_in
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let total: u64 = na + nb
+    for i in 0u64..total {
+        let sidx: u16 = if i < na { a[i].slot_idx } else { b[i - na].slot_idx }
+        let si: u64 = sidx.to_u64()
+        if si >= slots.len() {
+            continue
+        }
+        let need: u64 = 0u64
+        for ja in 0u64..na {
+            if a[ja].slot_idx == sidx {
+                need = sat_add_u64_full(need, a[ja].amount)
+            }
+        }
+        for jb in 0u64..nb {
+            if b[jb].slot_idx == sidx {
+                need = sat_add_u64_full(need, b[jb].amount)
+            }
+        }
+        if slots[si].amount > snaps[si].amount {
+            let max_in: u64 = if si < margins.len() { margins[si].max_in } else { 0u64 }
+            let max_out: u64 = if si < margins.len() { margins[si].max_out } else { 0u64 }
+            if snaps[si].amount < sat_add_u64_full(need, max_out) {
+                let peak_next: u64 = sat_add_u64_full(slots[si].amount, max_in)
+                if peak_next >= need {
+                    return 0u64
+                }
+                let inc: u64 = slots[si].amount - snaps[si].amount
+                let until: u64 = (need - 1u64 - peak_next) / inc + 1u64
+                if until < h { h = until }
+            }
+        }
+    }
+    h
+}
+
+priv fn clamp_unstall_combined_outputs(
+    slots: Vec<FactorySlot>,
+    snaps: Vec<SlotSnap>,
+    margins: Vec<SlotMargin>,
+    a: Vec<RecipeTerm>,
+    b: Vec<RecipeTerm>,
+    h_in: u64,
+) -> u64 {
+    let h: u64 = h_in
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let total: u64 = na + nb
+    for i in 0u64..total {
+        let sidx: u16 = if i < na { a[i].slot_idx } else { b[i - na].slot_idx }
+        let si: u64 = sidx.to_u64()
+        if si >= slots.len() {
+            continue
+        }
+        let need: u64 = 0u64
+        for ja in 0u64..na {
+            if a[ja].slot_idx == sidx {
+                need = sat_add_u64_full(need, a[ja].amount)
+            }
+        }
+        for jb in 0u64..nb {
+            if b[jb].slot_idx == sidx {
+                need = sat_add_u64_full(need, b[jb].amount)
+            }
+        }
+        if slots[si].amount < snaps[si].amount {
+            let max_in: u64 = if si < margins.len() { margins[si].max_in } else { 0u64 }
+            let max_out: u64 = if si < margins.len() { margins[si].max_out } else { 0u64 }
+            let prev_space: u64 = if slots[si].capacity > snaps[si].amount {
+                slots[si].capacity - snaps[si].amount
+            } else {
+                0u64
+            }
+            if prev_space < sat_add_u64_full(need, max_in) {
+                let space: u64 = if slots[si].capacity > slots[si].amount {
+                    slots[si].capacity - slots[si].amount
+                } else {
+                    0u64
+                }
+                let peak_space_next: u64 = sat_add_u64_full(space, max_out)
+                if peak_space_next >= need {
+                    return 0u64
+                }
+                let dec: u64 = snaps[si].amount - slots[si].amount
+                let until: u64 = (need - 1u64 - peak_space_next) / dec + 1u64
+                if until < h { h = until }
+            }
+        }
+    }
+    h
+}
+
+priv fn clamp_unstall_outputs(
+    slots: Vec<FactorySlot>,
+    snaps: Vec<SlotSnap>,
+    margins: Vec<SlotMargin>,
+    terms: Vec<RecipeTerm>,
+    h_in: u64,
+) -> u64 {
+    let h: u64 = h_in
+    let n: u64 = terms.len()
+    for i in 0u64..n {
+        let t: RecipeTerm = terms[i]
+        let si: u64 = t.slot_idx.to_u64()
+        if si >= slots.len() {
+            continue
+        }
+        let need: u64 = t.amount
+        for j in 0u64..n {
+            if j != i && terms[j].slot_idx == t.slot_idx {
+                need = sat_add_u64_full(need, terms[j].amount)
+            }
+        }
+        if slots[si].amount < snaps[si].amount {
+            let max_in: u64 = if si < margins.len() { margins[si].max_in } else { 0u64 }
+            let max_out: u64 = if si < margins.len() { margins[si].max_out } else { 0u64 }
+            let prev_space: u64 = if slots[si].capacity > snaps[si].amount {
+                slots[si].capacity - snaps[si].amount
+            } else {
+                0u64
+            }
+            if prev_space < sat_add_u64_full(need, max_in) {
+                let space: u64 = if slots[si].capacity > slots[si].amount {
+                    slots[si].capacity - slots[si].amount
+                } else {
+                    0u64
+                }
+                let peak_space_next: u64 = sat_add_u64_full(space, max_out)
+                if peak_space_next >= need {
+                    return 0u64
+                }
+                let dec: u64 = snaps[si].amount - slots[si].amount
+                let until: u64 = (need - 1u64 - peak_space_next) / dec + 1u64
+                if until < h { h = until }
+            }
+        }
+    }
+    h
+}
+
+priv fn periodic_edge_could_transfer_during_jump(g: FactoryGraph, ei: u64) -> bool {
+    let re: ResolvedFactoryEdge = g.resolved_edges[ei]
+    let fi: u64 = re.from_idx
+    let ti: u64 = re.to_idx
+    if (g.nodes[fi].flags & FNODE_FLAG_ENABLED) == 0u8
+        || (g.nodes[ti].flags & FNODE_FLAG_ENABLED) == 0u8
+    {
+        return false
+    }
+    let ns: u64 = g.nodes[fi].slots.len()
+    let nd: u64 = g.nodes[ti].slots.len()
+    // If any edge transferred into source node `fi` or out of dest node `ti` in this domain during tick 1,
+    // a transient mid-tick pass-through could allow this periodic edge to transfer even when net delta == 0.
+    for k in 0u64..g.tick_transfers.len() {
+        let (ek, mv): (EdgeResKey, u64) = g.tick_transfers[k]
+        if mv > 0u64 && ek.res.domain == re.domain && ek.edge_idx < g.resolved_edges.len() {
+            let te: ResolvedFactoryEdge = g.resolved_edges[ek.edge_idx]
+            if te.to_idx == fi || te.from_idx == ti {
+                return true
+            }
+        }
+    }
+    let any_rule_fi: bool = for ri in 0u64..g.rule_stepped[fi].len() {
+        if g.rule_stepped[fi][ri] { break true }
+    } else {
+        false
+    }
+    let any_rule_ti: bool = for ri in 0u64..g.rule_stepped[ti].len() {
+        if g.rule_stepped[ti][ri] { break true }
+    } else {
+        false
+    }
+    // If any eligible source slot is increasing (or could be transiently filled by a stepped rule)
+    // or any eligible dest slot is decreasing (or could be transiently drained by a stepped rule),
+    // the edge's transferability could change before a recipe completes.
+    for si in 0u64..ns {
+        let sl: FactorySlot = g.nodes[fi].slots[si]
+        if sl.domain == re.domain && edge_allows_src_slot(re.src_slot_mask, si, sl.role) {
+            if sl.amount > g.slot_snaps[fi][si].amount {
+                return true
+            }
+            if any_rule_fi && si < g.slot_margins[fi].len() && g.slot_margins[fi][si].max_in > 0u64 {
+                return true
+            }
+        }
+    }
+    for di in 0u64..nd {
+        let dl: FactorySlot = g.nodes[ti].slots[di]
+        if dl.domain == re.domain && edge_allows_dst_slot(re.dst_slot_mask, di, dl.role) {
+            if dl.amount < g.slot_snaps[ti][di].amount {
+                return true
+            }
+            if any_rule_ti && di < g.slot_margins[ti].len() && g.slot_margins[ti][di].max_out > 0u64 {
+                return true
+            }
+        }
+    }
+    // Otherwise check whether the edge can currently transfer >= 1 unit at S1.
+    for si in 0u64..ns {
+        let sl: FactorySlot = g.nodes[fi].slots[si]
+        if sl.domain != re.domain || sl.amount == 0u64 || !edge_allows_src_slot(re.src_slot_mask, si, sl.role) {
+            continue
+        }
+        if !filter_allows_key(re.filter_mode, g.resolved_filters[ei], sl.resource_key) {
+            continue
+        }
+        for di in 0u64..nd {
+            let dl: FactorySlot = g.nodes[ti].slots[di]
+            if edge_allows_dst_slot(re.dst_slot_mask, di, dl.role)
+                && slot_can_accept(dl, re.domain, sl.resource_key, sl.meta_id)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_factory_safe_horizon(g: FactoryGraph, max_jump: u64) -> u64 {
+    let h: u64 = max_jump
+    if h == 0u64 {
+        return 0u64
+    }
+
+    // 1. Periodic edge countdown bound: only stop for periodic edges that could
+    //    actually transfer > 0 units during this linear interior regime.
+    for ei in 0u64..g.resolved_edges.len() {
+        if g.resolved_edges[ei].interval_ticks > 1u32
+            && periodic_edge_could_transfer_during_jump(g, ei)
+        {
+            let ph: u64 = g.resolved_edges[ei].phase_ticks.to_u64()
+            if ph < h { h = ph }
+            if h == 0u64 { return 0u64 }
+        }
+    }
+
+    // 2. Per-slot strict interior margins and identity invariance.
+    let nn: u64 = g.nodes.len()
+    for ni in 0u64..nn {
+        let ns: u64 = g.nodes[ni].slots.len()
+        for si in 0u64..ns {
+            let sl: FactorySlot = g.nodes[ni].slots[si]
+            let sb: SlotSnap = g.slot_snaps[ni][si]
+            if sl.resource_key != sb.resource_key || sl.meta_id != sb.meta_id {
+                return 0u64
+            }
+            if (sb.amount == 0u64) != (sl.amount == 0u64) {
+                return 0u64
+            }
+            let mg: SlotMargin = g.slot_margins[ni][si]
+            let hs: u64 = safe_linear_steps(sl.amount, sb.amount, sl.capacity, mg.max_in, mg.max_out, true)
+            if hs < h { h = hs }
+            if h == 0u64 { return 0u64 }
+        }
+
+        // 3. Recipe rule cycle & stall-threshold invariance.
+        if (g.nodes[ni].flags & FNODE_FLAG_ENABLED) == 0u8
+            || (g.nodes[ni].flags & FNODE_FLAG_EXTERNAL_BOUNDARY) != 0u8
+        {
+            continue
+        }
+        let nr: u64 = g.nodes[ni].rules.len()
+        for ri in 0u64..nr {
+            let rflags: u8 = g.nodes[ni].rules[ri].flags
+            if (rflags & RULE_FLAG_ENABLED) == 0u8 {
+                continue
+            }
+            let ct: u32 = g.nodes[ni].rules[ri].cycle_ticks
+            if g.rule_stepped[ni][ri] {
+                if ct > 1u32 {
+                    let pt: u32 = g.nodes[ni].rules[ri].progress_ticks
+                    let rem_p: u64 = if pt < ct && ct - pt > 1u32 {
+                        (ct - pt - 1u32).to_u64()
+                    } else {
+                        0u64
+                    }
+                    if rem_p < h { h = rem_p }
+                }
+                // Ensure inputs/outputs/tick_io remain strictly satisfied on tick 2+ and throughout jump `h`.
+                let still_ready: bool = if ct <= 1u32 {
+                    terms_combined_inputs_ready(
+                        g.nodes[ni].slots,
+                        g.nodes[ni].rules[ri].tick_inputs,
+                        g.nodes[ni].rules[ri].inputs,
+                    ) && terms_combined_outputs_ready(
+                        g.nodes[ni].slots,
+                        g.nodes[ni].rules[ri].tick_outputs,
+                        g.nodes[ni].rules[ri].outputs,
+                    )
+                } else {
+                    terms_inputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri].inputs)
+                        && terms_outputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri].outputs)
+                        && terms_inputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri].tick_inputs)
+                        && terms_outputs_ready(g.nodes[ni].slots, g.nodes[ni].rules[ri].tick_outputs)
+                }
+                if !still_ready {
+                    return 0u64
+                }
+                for k in 0u64..g.nodes[ni].rules[ri].inputs.len() {
+                    let t: RecipeTerm = g.nodes[ni].rules[ri].inputs[k]
+                    let si: u64 = t.slot_idx.to_u64()
+                    if si < ns {
+                        let need: u64 = t.amount
+                        for k2 in 0u64..g.nodes[ni].rules[ri].inputs.len() {
+                            if k2 != k && g.nodes[ni].rules[ri].inputs[k2].slot_idx == t.slot_idx {
+                                need = sat_add_u64_full(need, g.nodes[ni].rules[ri].inputs[k2].amount)
+                            }
+                        }
+                        let max_out: u64 = if si < g.slot_margins[ni].len() {
+                            g.slot_margins[ni][si].max_out
+                        } else {
+                            0u64
+                        }
+                        let need_eff: u64 = if ct > 1u32 { sat_add_u64_full(need, max_out) } else { need }
+                        if g.nodes[ni].slots[si].amount < need_eff {
+                            return 0u64
+                        }
+                        if g.nodes[ni].slots[si].amount < g.slot_snaps[ni][si].amount {
+                            let dec: u64 = g.slot_snaps[ni][si].amount - g.nodes[ni].slots[si].amount
+                            let keep: u64 = (g.nodes[ni].slots[si].amount - need_eff) / dec
+                            if keep < h { h = keep }
+                        }
+                    }
+                }
+                for k in 0u64..g.nodes[ni].rules[ri].outputs.len() {
+                    let t: RecipeTerm = g.nodes[ni].rules[ri].outputs[k]
+                    let si: u64 = t.slot_idx.to_u64()
+                    if si < ns {
+                        let need: u64 = t.amount
+                        for k2 in 0u64..g.nodes[ni].rules[ri].outputs.len() {
+                            if k2 != k && g.nodes[ni].rules[ri].outputs[k2].slot_idx == t.slot_idx {
+                                need = sat_add_u64_full(need, g.nodes[ni].rules[ri].outputs[k2].amount)
+                            }
+                        }
+                        let max_in: u64 = if si < g.slot_margins[ni].len() {
+                            g.slot_margins[ni][si].max_in
+                        } else {
+                            0u64
+                        }
+                        let need_eff: u64 = if ct > 1u32 { sat_add_u64_full(need, max_in) } else { need }
+                        let space: u64 = if g.nodes[ni].slots[si].capacity > g.nodes[ni].slots[si].amount {
+                            g.nodes[ni].slots[si].capacity - g.nodes[ni].slots[si].amount
+                        } else {
+                            0u64
+                        }
+                        if space < need_eff {
+                            return 0u64
+                        }
+                        if g.nodes[ni].slots[si].amount > g.slot_snaps[ni][si].amount {
+                            let inc: u64 = g.nodes[ni].slots[si].amount - g.slot_snaps[ni][si].amount
+                            let keep: u64 = (space - need_eff) / inc
+                            if keep < h { h = keep }
+                        }
+                    }
+                }
+            } else {
+                // Rule stalled on tick 1: prevent un-stalling during jump.
+                let will_complete: bool = ct <= 1u32 || g.nodes[ni].rules[ri].progress_ticks + 1u32 >= ct
+                if will_complete {
+                    h = clamp_unstall_combined_inputs(
+                        g.nodes[ni].slots, g.slot_snaps[ni], g.slot_margins[ni],
+                        g.nodes[ni].rules[ri].inputs, g.nodes[ni].rules[ri].tick_inputs, h,
+                    )
+                    h = clamp_unstall_combined_outputs(
+                        g.nodes[ni].slots, g.slot_snaps[ni], g.slot_margins[ni],
+                        g.nodes[ni].rules[ri].outputs, g.nodes[ni].rules[ri].tick_outputs, h,
+                    )
+                } else {
+                    h = clamp_unstall_inputs(g.nodes[ni].slots, g.slot_snaps[ni], g.slot_margins[ni], g.nodes[ni].rules[ri].inputs, h)
+                    h = clamp_unstall_inputs(g.nodes[ni].slots, g.slot_snaps[ni], g.slot_margins[ni], g.nodes[ni].rules[ri].tick_inputs, h)
+                    h = clamp_unstall_outputs(g.nodes[ni].slots, g.slot_snaps[ni], g.slot_margins[ni], g.nodes[ni].rules[ri].outputs, h)
+                    h = clamp_unstall_outputs(g.nodes[ni].slots, g.slot_snaps[ni], g.slot_margins[ni], g.nodes[ni].rules[ri].tick_outputs, h)
+                }
+                if (rflags & RULE_FLAG_WHEN_OUTPUT_EMPTY) != 0u8 {
+                    for oi in 0u64..g.nodes[ni].rules[ri].outputs.len() {
+                        let osi: u64 = g.nodes[ni].rules[ri].outputs[oi].slot_idx.to_u64()
+                        if osi < ns && g.nodes[ni].slots[osi].amount < g.slot_snaps[ni][osi].amount {
+                            let dec: u64 = g.slot_snaps[ni][osi].amount - g.nodes[ni].slots[osi].amount
+                            let until_zero: u64 = if g.nodes[ni].slots[osi].amount > 0u64 {
+                                (g.nodes[ni].slots[osi].amount - 1u64) / dec
+                            } else {
+                                0u64
+                            }
+                            if until_zero < h { h = until_zero }
+                        }
+                    }
+                }
+                if (rflags & RULE_FLAG_REQUIRE_NEXT_READY) != 0u8 && ri + 1u64 < nr {
+                    h = clamp_unstall_inputs(g.nodes[ni].slots, g.slot_snaps[ni], g.slot_margins[ni], g.nodes[ni].rules[ri + 1u64].inputs, h)
+                    h = clamp_unstall_outputs(g.nodes[ni].slots, g.slot_snaps[ni], g.slot_margins[ni], g.nodes[ni].rules[ri + 1u64].outputs, h)
+                }
+            }
+            if h == 0u64 { return 0u64 }
+        }
+    }
+    h
+}
+
+/// Advances the `FactoryGraph` by `delta_ticks` using exact event-horizon jumping,
+/// bounded by `max_events` (`0` = uncapped). Guaranteed 100% bit-for-bit identical
+/// to running `step_one_tick()` `result.simulated_ticks` times.
+pub fn FactoryGraph.advance_exact(
+    mut g: FactoryGraph,
+    delta_ticks: u64,
+    max_events: u32,
+) -> IslandSettleResult {
+    if delta_ticks == 0u64 || g.nodes.is_empty() {
+        return IslandSettleResult {
+            simulated_ticks: delta_ticks,
+            events_executed: 0u32,
+            completed: true,
+            stalled: g.nodes.is_empty(),
+        }
+    }
+    if !g.finalized {
+        g.finalize_topology()
+    }
+
+    let simulated: u64 = 0u64
+    let events: u32 = 0u32
+    let nn: u64 = g.nodes.len()
+    let ne: u64 = g.resolved_edges.len()
+
+    while simulated < delta_ticks {
+        if max_events > 0u32 && events >= max_events {
+            g.sync_edge_phases()
+            return IslandSettleResult {
+                simulated_ticks: simulated,
+                events_executed: events,
+                completed: false,
+                stalled: false,
+            }
+        }
+
+        // Snapshot pre-tick state.
+        for ni in 0u64..nn {
+            for si in 0u64..g.nodes[ni].slots.len() {
+                g.slot_snaps[ni][si] = SlotSnap {
+                    resource_key: g.nodes[ni].slots[si].resource_key,
+                    meta_id: g.nodes[ni].slots[si].meta_id,
+                    amount: g.nodes[ni].slots[si].amount,
+                }
+            }
+            for ri in 0u64..g.nodes[ni].rules.len() {
+                g.rule_prog_snaps[ni][ri] = g.nodes[ni].rules[ri].progress_ticks
+            }
+            g.rr_snaps[ni] = g.nodes[ni].rr_offset
+        }
+        for ei in 0u64..ne {
+            g.edge_phase_snaps[ei] = g.resolved_edges[ei].phase_ticks
+        }
+
+        let step_f: TickStepFlags = step_one_tick_internal(mut g)
+        simulated += 1u64
+        if events < 0xFFFF_FFFFu32 {
+            events += 1u32
+        }
+
+        // Check whether any slot, rule progress, or round-robin cursor changed.
+        let any_state_changed: bool = step_f.any_rr_changed
+        if !any_state_changed {
+            for ni in 0u64..nn {
+                for si in 0u64..g.nodes[ni].slots.len() {
+                    let sl: FactorySlot = g.nodes[ni].slots[si]
+                    let sb: SlotSnap = g.slot_snaps[ni][si]
+                    if sl.amount != sb.amount || sl.resource_key != sb.resource_key || sl.meta_id != sb.meta_id {
+                        any_state_changed = true
+                        break
+                    }
+                }
+                if any_state_changed { break }
+                for ri in 0u64..g.nodes[ni].rules.len() {
+                    if g.nodes[ni].rules[ri].progress_ticks != g.rule_prog_snaps[ni][ri] {
+                        any_state_changed = true
+                        break
+                    }
+                }
+                if any_state_changed { break }
+            }
+        }
+
+        let any_rule_stepped: bool = for ni in 0u64..nn {
+            let hit: bool = for ri in 0u64..g.rule_stepped[ni].len() {
+                if g.rule_stepped[ni][ri] { break true }
+            } else {
+                false
+            }
+            if hit { break true }
+        } else {
+            false
+        }
+        let any_activity: bool = any_state_changed
+            || !g.tick_transfers.is_empty()
+            || step_f.any_discrete_event
+            || step_f.any_rr_changed
+            || any_rule_stepped
+
+        let rem: u64 = delta_ticks - simulated
+        if any_activity {
+            for ei in 0u64..ne {
+                g.edge_fired_since_change[ei] = false
+            }
+        } else {
+            // Truly quiescent tick: zero state changes, zero edge transfers, zero rule steps.
+            let all_edges_tested: bool = true
+            let min_phase: u64 = rem
+            let has_periodic: bool = false
+            for ei in 0u64..ne {
+                if !g.edge_fired_since_change[ei] {
+                    all_edges_tested = false
+                }
+                if g.resolved_edges[ei].interval_ticks > 1u32 {
+                    has_periodic = true
+                    let ph: u64 = g.resolved_edges[ei].phase_ticks.to_u64()
+                    if ph < min_phase { min_phase = ph }
+                }
+            }
+            if all_edges_tested {
+                // Every edge has been evaluated quiescently against this unchanging state
+                // and zero recipes/transfers occurred -> true O(1) fixed point!
+                // Advance periodic phases accurately modulo their interval.
+                if rem > 0u64 && has_periodic {
+                    for ei in 0u64..ne {
+                        let iv: u64 = g.resolved_edges[ei].interval_ticks.to_u64()
+                        if iv > 1u64 {
+                            let cur: u64 = g.resolved_edges[ei].phase_ticks.to_u64()
+                            let r_mod: u64 = rem % iv
+                            let next_p: u64 = if cur >= r_mod { cur - r_mod } else { cur + iv - r_mod }
+                            g.resolved_edges[ei].phase_ticks = next_p.to_u32()
+                        }
+                    }
+                }
+                g.sync_edge_phases()
+                return IslandSettleResult {
+                    simulated_ticks: delta_ticks,
+                    events_executed: events,
+                    completed: true,
+                    stalled: true,
+                }
+            }
+            // Dormant countdown jump: skip directly to the next periodic edge firing.
+            if rem > 0u64 && has_periodic && min_phase > 0u64 {
+                for ei in 0u64..ne {
+                    if g.resolved_edges[ei].interval_ticks > 1u32 {
+                        g.resolved_edges[ei].phase_ticks -= min_phase.to_u32()
+                    }
+                }
+                simulated += min_phase
+                continue
+            }
+        }
+
+        if rem == 0u64 || step_f.any_discrete_event || step_f.any_periodic_fired || step_f.any_rr_changed {
+            continue
+        }
+
+        // Strict-interior linear horizon jump.
+        let h: u64 = compute_factory_safe_horizon(g, rem)
+        if h == 0u64 {
+            continue
+        }
+
+        // Apply linear slot deltas (`S(1 + h) = S1 + h * (S1 - S0)`).
+        for ni in 0u64..nn {
+            for si in 0u64..g.nodes[ni].slots.len() {
+                let cur: u64 = g.nodes[ni].slots[si].amount
+                let prev: u64 = g.slot_snaps[ni][si].amount
+                if cur > prev {
+                    g.nodes[ni].slots[si].amount = cur + h * (cur - prev)
+                } else if cur < prev {
+                    g.nodes[ni].slots[si].amount = cur - h * (prev - cur)
+                }
+            }
+            for ri in 0u64..g.nodes[ni].rules.len() {
+                if g.rule_stepped[ni][ri] && g.nodes[ni].rules[ri].cycle_ticks > 1u32 {
+                    g.nodes[ni].rules[ri].progress_ticks += h.to_u32()
+                }
+            }
+        }
+
+        // Advance periodic edge countdowns cleanly modulo each edge's interval.
+        for ei in 0u64..ne {
+            let iv: u64 = g.resolved_edges[ei].interval_ticks.to_u64()
+            if iv > 1u64 {
+                let cur: u64 = g.resolved_edges[ei].phase_ticks.to_u64()
+                let h_mod: u64 = h % iv
+                let next_p: u64 = if cur >= h_mod { cur - h_mod } else { cur + iv - h_mod }
+                g.resolved_edges[ei].phase_ticks = next_p.to_u32()
+            }
+        }
+
+        // Scale exact per-edge resource transfer counters by `h`.
+        for ti in 0u64..g.tick_transfers.len() {
+            let (ek, delta_mv): (EdgeResKey, u64) = g.tick_transfers[ti]
+            if delta_mv > 0u64 {
+                let add_total: u64 = if h > 0xFFFF_FFFF_FFFF_FFFFu64 / delta_mv {
+                    0xFFFF_FFFF_FFFF_FFFFu64
+                } else {
+                    h * delta_mv
+                }
+                let prev_t: u64 = match g.transfer_totals.get_view(ek) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                g.transfer_totals.insert(ek, sat_add_u64_full(prev_t, add_total))
+            }
+        }
+
+        simulated += h
+    }
+
+    g.sync_edge_phases()
+    IslandSettleResult {
+        simulated_ticks: simulated,
+        events_executed: events,
+        completed: true,
+        stalled: false,
+    }
+}

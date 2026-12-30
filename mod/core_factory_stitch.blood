@@ -1,0 +1,1570 @@
+namespace pulse
+// Reproducibly exported from canonical `packages/pulse_core/factory_stitch.blood` (MIT License).
+// Copyright (c) 2026 FloorIsGround. Do not edit by hand; re-run `tools/export-standalone.sh`.
+
+// Cross-mod shared port-stitched multi-resource factory graph (`SharedFactoryGraph`).
+//
+// Pure-Blood (zero Marrow SDK imports). Allows independent tech/automation mods
+// (Powah, Charging Gadgets, Mekanism, XNet, Ender IO, and `pulse-vanilla`) to
+// register mod-owned multi-slot / multi-recipe / mixed-inventory `FactorySubgraph`s
+// with Marrow `PortBus`-aligned `FactoryBoundaryPort`s (`Item`, `Fluid`, `Energy`,
+// `Chemical`, `Heat`) and settle stitched components together with:
+//   - zero cross-mod compile/runtime dependencies,
+//   - exact 0-bit parity with tick-by-tick simulation,
+//   - zero retroactive cross-mod credit on staggered unloads,
+//   - exact per-`(domain, resource_key, meta_id)` zero-sum `PortDelta`s (`sum == 0`),
+//   - zero-duplication `CLAIM_ONLY` break guards and clean `DETACH` partial reloads.
+
+/// Sentinel `FactoryBoundaryPort.face` value indicating a wireless / cross-dimensional
+/// logical channel port (many-to-many stitching keyed by `(channel_ns, channel_id, domain)`).
+pub const PORT_FACE_CHANNEL: u8 = 255u8
+
+/// `OP_FACTORY_LIVE_TAP` transfer directions for half-loaded live↔unloaded streaming.
+pub const TAP_MODE_EXTRACT: u8 = 0u8
+pub const TAP_MODE_INSERT: u8 = 1u8
+
+/// One exposed `PortBus`-aligned boundary port on a `FactorySubgraph`.
+pub struct FactoryBoundaryPort {
+    pub node_id: u64
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub face: u8
+    pub dir_mask: u8
+    pub domain: u8
+    pub max_rate: u64
+    pub interval_ticks: u32
+    pub phase_ticks: u32
+    pub priority: i32
+    pub slot_mask: u64
+    pub filter_mode: u8
+    pub filter_keys: Vec<u64>
+}
+
+pub fn factory_boundary_port(
+    node_id: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    dir_mask: u8,
+    domain: u8,
+    max_rate: u64,
+) -> FactoryBoundaryPort {
+    FactoryBoundaryPort {
+        node_id,
+        dim,
+        x,
+        y,
+        z,
+        face,
+        dir_mask,
+        domain,
+        max_rate: std.num.min(max_rate, MAX_FACTORY_RESOURCE),
+        interval_ticks: 1u32,
+        phase_ticks: 0u32,
+        priority: 0i32,
+        slot_mask: 0u64,
+        filter_mode: FILTER_NONE,
+        filter_keys: Vec.new<u64>(),
+    }
+}
+
+/// Constructs a logical wireless / cross-dimensional channel port (`face = PORT_FACE_CHANNEL`)
+/// for Ender Gates, Quantum Entangloporters, Dimensional Transceivers, and Wireless Routers.
+pub fn factory_channel_port(
+    node_id: u64,
+    channel_ns: u64,
+    channel_id: u64,
+    dir_mask: u8,
+    domain: u8,
+    max_rate: u64,
+) -> FactoryBoundaryPort {
+    FactoryBoundaryPort {
+        node_id,
+        dim: (channel_id & 0xFFFF_FFFFu64).to_i32(),
+        x: (channel_ns & 0xFFFF_FFFFu64).to_i32(),
+        y: ((channel_ns >> 32u64) & 0xFFFF_FFFFu64).to_i32(),
+        z: ((channel_id >> 32u64) & 0xFFFF_FFFFu64).to_i32(),
+        face: PORT_FACE_CHANNEL,
+        dir_mask,
+        domain,
+        max_rate: std.num.min(max_rate, MAX_FACTORY_RESOURCE),
+        interval_ticks: 1u32,
+        phase_ticks: 0u32,
+        priority: 0i32,
+        slot_mask: 0u64,
+        filter_mode: FILTER_NONE,
+        filter_keys: Vec.new<u64>(),
+    }
+}
+
+/// Request parameters for half-loaded live↔unloaded boundary streaming (`SharedFactoryGraph.live_tap`).
+@derive(Copy, Eq)
+pub struct LiveTapReq {
+    pub tap_mode: u8
+    /// `0..=5`: loaded caller's physical face (Pulse looks up the opposite unloaded face);
+    /// `PORT_FACE_CHANNEL (255)`: logical wireless channel key packed in `(dim, x, y, z)`.
+    pub face: u8
+    pub domain: u8
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    /// Desired resource key (`0` = wildcard/unsorted extract on `TAP_MODE_EXTRACT`).
+    pub resource_key: u64
+    pub meta_id: u32
+    pub want_amount: u64
+    pub max_offscreen_ticks: u64
+    pub max_events: u32
+}
+
+/// Outcome returned by `SharedFactoryGraph.live_tap`.
+@derive(Copy, Eq)
+pub struct LiveTapOutcome {
+    pub status: u16
+    pub peer_found: bool
+    pub settled_world_tick: u64
+    pub moved_domain: u8
+    pub moved_resource_key: u64
+    pub moved_meta_id: u32
+    pub moved_amount: u64
+    /// Remaining extractable/insertable headroom on the tapped peer port(s) after transfer.
+    pub peer_remaining: u64
+    pub events_executed: u32
+}
+
+/// Exact signed net boundary flow (`imported - exported`) for one typed resource.
+@derive(Copy, Eq)
+pub struct PortDelta {
+    pub res: ResourceTuple
+    pub net_delta: i64
+}
+
+@derive(Copy, Eq)
+priv struct FactoryPortOwner {
+    priv caller_slot: u32
+    priv subgraph_id: u64
+    priv port_idx: u64
+}
+
+/// One mod-owned multi-resource factory subgraph in the shared world graph.
+pub struct FactorySubgraph {
+    pub caller_slot: u32
+    pub subgraph_id: u64
+    pub topology_rev: u64
+    pub world_epoch: u64
+    pub last_settled_world_tick: u64
+    pub anchored: bool
+    pub offscreen_eligible: bool
+    pub pending_simulated_ticks: u64
+    pub pending_peer_links: u16
+    pub pending_deltas: Map<ResourceTuple, i64>
+    pub nodes: Vec<FactoryNode>
+    pub edges: Vec<FactoryEdge>
+    pub ports: Vec<FactoryBoundaryPort>
+    priv port_last_tap_tick: Vec<u64>
+    priv port_tapped_at_tick: Vec<u64>
+    priv node_idx_map: Map<u64, u64>
+}
+
+pub fn FactorySubgraph.new(
+    caller_slot: u32,
+    subgraph_id: u64,
+    topology_rev: u64,
+    world_epoch: u64,
+    last_settled_world_tick: u64,
+    offscreen_eligible: bool,
+    move nodes: Vec<FactoryNode>,
+    move edges: Vec<FactoryEdge>,
+    move ports: Vec<FactoryBoundaryPort>,
+) -> FactorySubgraph {
+    let np: u64 = ports.len()
+    let ltt: Vec<u64> = Vec.with_capacity<u64>(np)
+    let tat: Vec<u64> = Vec.with_capacity<u64>(np)
+    let init_tap: u64 = sat_add_u64_full(last_settled_world_tick, 1u64)
+    for pi in 0u64..np {
+        ltt.push(init_tap)
+        tat.push(ports[pi].max_rate)
+    }
+    FactorySubgraph {
+        caller_slot,
+        subgraph_id,
+        topology_rev,
+        world_epoch,
+        last_settled_world_tick,
+        anchored: true,
+        offscreen_eligible,
+        pending_simulated_ticks: 0u64,
+        pending_peer_links: 0u16,
+        pending_deltas: Map.new<ResourceTuple, i64>(),
+        nodes: move nodes,
+        edges: move edges,
+        ports: move ports,
+        port_last_tap_tick: move ltt,
+        port_tapped_at_tick: move tat,
+        node_idx_map: Map.new<u64, u64>(),
+    }
+}
+
+pub struct FactorySettleOutcome {
+    pub status: u16
+    pub completed: bool
+    pub stalled: bool
+    pub cross_mod_active: bool
+    pub settled_world_tick: u64
+    pub simulated_ticks: u64
+    pub new_ticks_advanced: u64
+    pub events_executed: u32
+    pub peer_links: u16
+    pub port_deltas: Vec<PortDelta>
+    pub nodes: Vec<FactoryNode>
+    pub edge_phases: Vec<u32>
+}
+
+/// Shared world graph of mod-owned `FactorySubgraph`s stitched across Marrow `PortBus` faces
+/// and many-to-many wireless / cross-dimensional logical channels.
+pub struct SharedFactoryGraph {
+    pub subgraphs: Vec<FactorySubgraph>
+    priv subgraph_idx: Map<(u32, u64), u64>
+    priv port_index: Map<SimPortKey, FactoryPortOwner>
+    priv channel_index: Map<SimPortKey, Vec<FactoryPortOwner>>
+}
+
+pub fn SharedFactoryGraph.new() -> SharedFactoryGraph {
+    SharedFactoryGraph {
+        subgraphs: Vec.new<FactorySubgraph>(),
+        subgraph_idx: Map.new<(u32, u64), u64>(),
+        port_index: Map.new<SimPortKey, FactoryPortOwner>(),
+        channel_index: Map.new<SimPortKey, Vec<FactoryPortOwner>>(),
+    }
+}
+
+pub fn SharedFactoryGraph.clear(mut g: SharedFactoryGraph) {
+    g.subgraphs.clear()
+    g.subgraph_idx.clear()
+    g.port_index.clear()
+    g.channel_index.clear()
+}
+
+pub fn SharedFactoryGraph.subgraph_count(g: SharedFactoryGraph) -> u64 {
+    g.subgraphs.len()
+}
+
+priv fn fport_key_of(p: FactoryBoundaryPort) -> SimPortKey {
+    SimPortKey {
+        dim: p.dim,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        face: p.face,
+        domain: p.domain.to_u64(),
+    }
+}
+
+priv fn fport_opposite_key(p: FactoryBoundaryPort) -> Option<SimPortKey> {
+    if p.face > 5u8 {
+        return .None
+    }
+    let nx: i32 = p.x
+    let ny: i32 = p.y
+    let nz: i32 = p.z
+    let opp: u8 = p.face ^ 1u8
+    if p.face == 0u8 {
+        if ny == -2_147_483_648i32 { return .None }
+        ny -= 1i32
+    } else if p.face == 1u8 {
+        if ny == 2_147_483_647i32 { return .None }
+        ny += 1i32
+    } else if p.face == 2u8 {
+        if nz == -2_147_483_648i32 { return .None }
+        nz -= 1i32
+    } else if p.face == 3u8 {
+        if nz == 2_147_483_647i32 { return .None }
+        nz += 1i32
+    } else if p.face == 4u8 {
+        if nx == -2_147_483_648i32 { return .None }
+        nx -= 1i32
+    } else {
+        if nx == 2_147_483_647i32 { return .None }
+        nx += 1i32
+    }
+    .Some(SimPortKey {
+        dim: p.dim,
+        x: nx,
+        y: ny,
+        z: nz,
+        face: opp,
+        domain: p.domain.to_u64(),
+    })
+}
+
+priv fn fnode_clone(n: FactoryNode) -> FactoryNode {
+    let slots: Vec<FactorySlot> = Vec.with_capacity<FactorySlot>(n.slots.len())
+    for i in 0u64..n.slots.len() {
+        slots.push(n.slots[i])
+    }
+    let rules: Vec<RecipeRule> = Vec.with_capacity<RecipeRule>(n.rules.len())
+    for i in 0u64..n.rules.len() {
+        let r: RecipeRule = RecipeRule.new(n.rules[i].cycle_ticks, n.rules[i].progress_ticks, n.rules[i].flags)
+        for k in 0u64..n.rules[i].inputs.len() { r.inputs.push(n.rules[i].inputs[k]) }
+        for k in 0u64..n.rules[i].outputs.len() { r.outputs.push(n.rules[i].outputs[k]) }
+        for k in 0u64..n.rules[i].tick_inputs.len() { r.tick_inputs.push(n.rules[i].tick_inputs[k]) }
+        for k in 0u64..n.rules[i].tick_outputs.len() { r.tick_outputs.push(n.rules[i].tick_outputs[k]) }
+        rules.push(move r)
+    }
+    FactoryNode {
+        id: n.id,
+        flags: n.flags,
+        rr_offset: n.rr_offset,
+        slots: move slots,
+        rules: move rules,
+    }
+}
+
+priv fn fedge_clone(e: FactoryEdge) -> FactoryEdge {
+    let fk: Vec<u64> = Vec.with_capacity<u64>(e.filter_keys.len())
+    for i in 0u64..e.filter_keys.len() { fk.push(e.filter_keys[i]) }
+    FactoryEdge {
+        from_id: e.from_id,
+        to_id: e.to_id,
+        domain: e.domain,
+        max_rate: e.max_rate,
+        interval_ticks: e.interval_ticks,
+        phase_ticks: e.phase_ticks,
+        priority: e.priority,
+        filter_mode: e.filter_mode,
+        filter_keys: move fk,
+        src_slot_mask: e.src_slot_mask,
+        dst_slot_mask: e.dst_slot_mask,
+        flags: e.flags,
+    }
+}
+
+priv fn vec_contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+/// Computes the exact intersection of sender (`a_mode`, `a_keys`) and receiver (`b_mode`, `b_keys`) filters.
+/// Returns `.None` when the intersection is unsatisfiable (no resource can pass both filters).
+priv fn combine_port_filters(
+    a_mode: u8,
+    a_keys: Vec<u64>,
+    b_mode: u8,
+    b_keys: Vec<u64>,
+) -> Option<(u8, Vec<u64>)> {
+    if a_mode == FILTER_NONE {
+        if b_mode == FILTER_WHITELIST && b_keys.is_empty() { return .None }
+        let out: Vec<u64> = Vec.with_capacity<u64>(b_keys.len())
+        for i in 0u64..b_keys.len() { out.push(b_keys[i]) }
+        return .Some((b_mode, move out))
+    }
+    if b_mode == FILTER_NONE {
+        if a_mode == FILTER_WHITELIST && a_keys.is_empty() { return .None }
+        let out: Vec<u64> = Vec.with_capacity<u64>(a_keys.len())
+        for i in 0u64..a_keys.len() { out.push(a_keys[i]) }
+        return .Some((a_mode, move out))
+    }
+    if a_mode == FILTER_WHITELIST && b_mode == FILTER_WHITELIST {
+        let out: Vec<u64> = Vec.new<u64>()
+        for i in 0u64..a_keys.len() {
+            if vec_contains_u64(b_keys, a_keys[i]) && !vec_contains_u64(out, a_keys[i]) {
+                out.push(a_keys[i])
+            }
+        }
+        if out.is_empty() { return .None }
+        return .Some((FILTER_WHITELIST, move out))
+    }
+    if a_mode == FILTER_WHITELIST && b_mode == FILTER_BLACKLIST {
+        let out: Vec<u64> = Vec.new<u64>()
+        for i in 0u64..a_keys.len() {
+            if !vec_contains_u64(b_keys, a_keys[i]) && !vec_contains_u64(out, a_keys[i]) {
+                out.push(a_keys[i])
+            }
+        }
+        if out.is_empty() { return .None }
+        return .Some((FILTER_WHITELIST, move out))
+    }
+    if a_mode == FILTER_BLACKLIST && b_mode == FILTER_WHITELIST {
+        let out: Vec<u64> = Vec.new<u64>()
+        for i in 0u64..b_keys.len() {
+            if !vec_contains_u64(a_keys, b_keys[i]) && !vec_contains_u64(out, b_keys[i]) {
+                out.push(b_keys[i])
+            }
+        }
+        if out.is_empty() { return .None }
+        return .Some((FILTER_WHITELIST, move out))
+    }
+    // Both BLACKLIST: union of denied keys.
+    let out: Vec<u64> = Vec.with_capacity<u64>(a_keys.len() + b_keys.len())
+    for i in 0u64..a_keys.len() {
+        if !vec_contains_u64(out, a_keys[i]) { out.push(a_keys[i]) }
+    }
+    for i in 0u64..b_keys.len() {
+        if !vec_contains_u64(out, b_keys[i]) { out.push(b_keys[i]) }
+    }
+    .Some((FILTER_BLACKLIST, move out))
+}
+
+priv fn fstitch_error(status: u16) -> FactorySettleOutcome {
+    FactorySettleOutcome {
+        status,
+        completed: false,
+        stalled: false,
+        cross_mod_active: false,
+        settled_world_tick: 0u64,
+        simulated_ticks: 0u64,
+        new_ticks_advanced: 0u64,
+        events_executed: 0u32,
+        peer_links: 0u16,
+        port_deltas: Vec.new<PortDelta>(),
+        nodes: Vec.new<FactoryNode>(),
+        edge_phases: Vec.new<u32>(),
+    }
+}
+
+priv fn validate_factory_subgraph(
+    sg: FactorySubgraph,
+    existing: SharedFactoryGraph,
+    mut node_map: Map<u64, u64>,
+) -> u16 {
+    if sg.nodes.is_empty() {
+        return STITCH_BAD_DATA
+    }
+    for i in 0u64..sg.nodes.len() {
+        let nid: u64 = sg.nodes[i].id
+        if nid == 0u64 || node_map.contains(nid) {
+            return STITCH_BAD_DATA
+        }
+        let ns: u64 = sg.nodes[i].slots.len()
+        for si in 0u64..ns {
+            let sl: FactorySlot = sg.nodes[i].slots[si]
+            if sl.capacity > MAX_FACTORY_RESOURCE || sl.amount > sl.capacity {
+                return STITCH_BAD_DATA
+            }
+        }
+        for ri in 0u64..sg.nodes[i].rules.len() {
+            for k in 0u64..sg.nodes[i].rules[ri].inputs.len() {
+                if sg.nodes[i].rules[ri].inputs[k].slot_idx.to_u64() >= ns { return STITCH_BAD_DATA }
+            }
+            for k in 0u64..sg.nodes[i].rules[ri].outputs.len() {
+                if sg.nodes[i].rules[ri].outputs[k].slot_idx.to_u64() >= ns { return STITCH_BAD_DATA }
+            }
+            for k in 0u64..sg.nodes[i].rules[ri].tick_inputs.len() {
+                if sg.nodes[i].rules[ri].tick_inputs[k].slot_idx.to_u64() >= ns { return STITCH_BAD_DATA }
+            }
+            for k in 0u64..sg.nodes[i].rules[ri].tick_outputs.len() {
+                if sg.nodes[i].rules[ri].tick_outputs[k].slot_idx.to_u64() >= ns { return STITCH_BAD_DATA }
+            }
+        }
+        node_map.insert(nid, i)
+    }
+
+    for i in 0u64..sg.edges.len() {
+        let e_from: u64 = sg.edges[i].from_id
+        let e_to: u64 = sg.edges[i].to_id
+        if e_from == e_to || !node_map.contains(e_from) || !node_map.contains(e_to) {
+            return STITCH_BAD_DATA
+        }
+        if sg.edges[i].max_rate > MAX_FACTORY_RESOURCE || sg.edges[i].filter_mode > FILTER_BLACKLIST {
+            return STITCH_BAD_DATA
+        }
+    }
+
+    let seen_ports: Map<SimPortKey, bool> = Map.new<SimPortKey, bool>()
+    for i in 0u64..sg.ports.len() {
+        let p_nid: u64 = sg.ports[i].node_id
+        let p_face: u8 = sg.ports[i].face
+        let p_dir: u8 = sg.ports[i].dir_mask
+        let face_ok: bool = p_face <= 5u8 || p_face == PORT_FACE_CHANNEL
+        if !node_map.contains(p_nid) || !face_ok || p_dir == 0u8 || p_dir > PORT_DIR_BOTH {
+            return STITCH_BAD_DATA
+        }
+        if sg.ports[i].max_rate > MAX_FACTORY_RESOURCE || sg.ports[i].filter_mode > FILTER_BLACKLIST {
+            return STITCH_BAD_DATA
+        }
+        let pk: SimPortKey = fport_key_of(sg.ports[i])
+        if seen_ports.contains(pk) {
+            return STITCH_BAD_DATA
+        }
+        seen_ports.insert(pk, true)
+        // Physical faces have at most one owner; logical channels (`PORT_FACE_CHANNEL`) are many-to-many.
+        if p_face <= 5u8 {
+            if existing.port_index.get_view(pk) is .Some(po) {
+                if po.caller_slot != sg.caller_slot || po.subgraph_id != sg.subgraph_id {
+                    return STITCH_CONFLICT
+                }
+            }
+        }
+    }
+
+    STITCH_OK
+}
+
+priv fn fsubgraph_pair_stitches(
+    a_sg: FactorySubgraph,
+    a_pi: u64,
+    b_sg: FactorySubgraph,
+    b_pi: u64,
+) -> (bool, bool) {
+    let ap_dir: u8 = a_sg.ports[a_pi].dir_mask
+    let bp_dir: u8 = b_sg.ports[b_pi].dir_mask
+    let a_to_b: bool = (ap_dir & PORT_DIR_SEND) != 0u8
+        && (bp_dir & PORT_DIR_RECEIVE) != 0u8
+        && combine_port_filters(
+            a_sg.ports[a_pi].filter_mode,
+            a_sg.ports[a_pi].filter_keys,
+            b_sg.ports[b_pi].filter_mode,
+            b_sg.ports[b_pi].filter_keys,
+        ) is .Some(_)
+    let b_to_a: bool = (bp_dir & PORT_DIR_SEND) != 0u8
+        && (ap_dir & PORT_DIR_RECEIVE) != 0u8
+        && combine_port_filters(
+            b_sg.ports[b_pi].filter_mode,
+            b_sg.ports[b_pi].filter_keys,
+            a_sg.ports[a_pi].filter_mode,
+            a_sg.ports[a_pi].filter_keys,
+        ) is .Some(_)
+    if a_to_b && b_to_a {
+        // Passive Buffer/Container <-> Container bidirectional ping-pong suppression
+        // (unless either side has recipe rules or periodic transfer pulling/pushing).
+        let a_passive: bool = match a_sg.node_idx_map.get_view(a_sg.ports[a_pi].node_id) {
+            .Some(ni) => a_sg.nodes[ni].rules.is_empty() && a_sg.ports[a_pi].interval_ticks <= 1u32,
+            .None => false,
+        }
+        let b_passive: bool = match b_sg.node_idx_map.get_view(b_sg.ports[b_pi].node_id) {
+            .Some(ni) => b_sg.nodes[ni].rules.is_empty() && b_sg.ports[b_pi].interval_ticks <= 1u32,
+            .None => false,
+        }
+        if a_passive && b_passive {
+            return (false, false)
+        }
+    }
+    (a_to_b, b_to_a)
+}
+
+priv fn fgraph_collect_peer_owners(g: SharedFactoryGraph, p: FactoryBoundaryPort) -> Vec<FactoryPortOwner> {
+    let out: Vec<FactoryPortOwner> = Vec.new<FactoryPortOwner>()
+    if p.face == PORT_FACE_CHANNEL {
+        let pk: SimPortKey = fport_key_of(p)
+        if g.channel_index.get_view(pk) is .Some(list) {
+            for i in 0u64..list.len() {
+                out.push(list[i])
+            }
+        }
+    } else if fport_opposite_key(p) is .Some(opp) {
+        if g.port_index.get_view(opp) is .Some(po) {
+            out.push(FactoryPortOwner {
+                caller_slot: po.caller_slot,
+                subgraph_id: po.subgraph_id,
+                port_idx: po.port_idx,
+            })
+        }
+    }
+    // Deterministic sort by `(caller_slot, subgraph_id, port_idx)`.
+    let n: u64 = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: FactoryPortOwner = out[i]
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: FactoryPortOwner = out[j - 1u64]
+            let gt: bool = prev.caller_slot > cur.caller_slot
+                || (prev.caller_slot == cur.caller_slot && prev.subgraph_id > cur.subgraph_id)
+                || (prev.caller_slot == cur.caller_slot && prev.subgraph_id == cur.subgraph_id && prev.port_idx > cur.port_idx)
+            if gt {
+                out[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+priv fn fgraph_collect_component(g: SharedFactoryGraph, start_idx: u64) -> Vec<u64> {
+    let visited: Map<u64, bool> = Map.new<u64, bool>()
+    let queue: Vec<u64> = Vec.new<u64>()
+    let comp: Vec<u64> = Vec.new<u64>()
+    visited.insert(start_idx, true)
+    queue.push(start_idx)
+
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let cur: u64 = queue[head]
+        head += 1u64
+        comp.push(cur)
+
+        let n_ports: u64 = g.subgraphs[cur].ports.len()
+        for pi in 0u64..n_ports {
+            let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, g.subgraphs[cur].ports[pi])
+            for k in 0u64..peers.len() {
+                let po: FactoryPortOwner = peers[k]
+                if g.subgraph_idx.get_view((po.caller_slot, po.subgraph_id)) is .Some(peer_idx) {
+                    if peer_idx != cur && !visited.contains(peer_idx) {
+                        let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(
+                            g.subgraphs[cur],
+                            pi,
+                            g.subgraphs[peer_idx],
+                            po.port_idx,
+                        )
+                        if ab || ba {
+                            visited.insert(peer_idx, true)
+                            queue.push(peer_idx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Deterministic sort by `(caller_slot, subgraph_id)`.
+    let n: u64 = comp.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key_idx: u64 = comp[i]
+        let ks: u32 = g.subgraphs[key_idx].caller_slot
+        let ki: u64 = g.subgraphs[key_idx].subgraph_id
+        let j: u64 = i
+        while j > 0u64 {
+            let prev_idx: u64 = comp[j - 1u64]
+            let ps: u32 = g.subgraphs[prev_idx].caller_slot
+            let pi: u64 = g.subgraphs[prev_idx].subgraph_id
+            if ps > ks || (ps == ks && pi > ki) {
+                comp[j] = prev_idx
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        comp[j] = key_idx
+        i += 1u64
+    }
+    comp
+}
+
+priv fn fgraph_add_pending_delta(mut sg: FactorySubgraph, res: ResourceTuple, add_in: u64, sub_out: u64) {
+    let cur: i64 = match sg.pending_deltas.get_view(res) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let next_v: i64 = if add_in > 0u64 { sat_add_i64_u64(cur, add_in) } else { cur }
+    let final_v: i64 = if sub_out > 0u64 { sat_sub_i64_u64(next_v, sub_out) } else { next_v }
+    if final_v == 0i64 {
+        let _: Option<i64> = sg.pending_deltas.remove(res)
+    } else {
+        sg.pending_deltas.insert(res, final_v)
+    }
+}
+
+priv fn fgraph_settle_component_to(
+    mut g: SharedFactoryGraph,
+    comp: Vec<u64>,
+    world_epoch: u64,
+    target_world_tick: u64,
+    max_offscreen_ticks: u64,
+    max_events: u32,
+) -> (IslandSettleResult, u16) {
+    if comp.is_empty() {
+        return (
+            IslandSettleResult {
+                simulated_ticks: 0u64,
+                events_executed: 0u32,
+                completed: true,
+                stalled: true,
+            },
+            0u16,
+        )
+    }
+
+    // Epoch check & min anchor across participating subgraphs.
+    let epoch_mismatch: bool = for ci in 0u64..comp.len() {
+        if g.subgraphs[comp[ci]].world_epoch != world_epoch {
+            break true
+        }
+    } else {
+        false
+    }
+    if epoch_mismatch {
+        let reset_tap: u64 = sat_add_u64_full(target_world_tick, 1u64)
+        for ci in 0u64..comp.len() {
+            let idx: u64 = comp[ci]
+            g.subgraphs[idx].world_epoch = world_epoch
+            g.subgraphs[idx].last_settled_world_tick = target_world_tick
+            g.subgraphs[idx].pending_simulated_ticks = 0u64
+            g.subgraphs[idx].pending_deltas.clear()
+            g.subgraphs[idx].pending_peer_links = 0u16
+            for pi in 0u64..g.subgraphs[idx].port_last_tap_tick.len() {
+                g.subgraphs[idx].port_last_tap_tick[pi] = reset_tap
+                g.subgraphs[idx].port_tapped_at_tick[pi] = g.subgraphs[idx].ports[pi].max_rate
+            }
+        }
+        return (
+            IslandSettleResult {
+                simulated_ticks: 0u64,
+                events_executed: 0u32,
+                completed: true,
+                stalled: false,
+            },
+            0u16,
+        )
+    }
+
+    let anchor: u64 = g.subgraphs[comp[0u64]].last_settled_world_tick
+    let all_eligible: bool = true
+    for ci in 0u64..comp.len() {
+        let idx: u64 = comp[ci]
+        if g.subgraphs[idx].last_settled_world_tick < anchor {
+            anchor = g.subgraphs[idx].last_settled_world_tick
+        }
+        if !g.subgraphs[idx].offscreen_eligible {
+            all_eligible = false
+        }
+    }
+
+    let raw_delta: u64 = if target_world_tick > anchor { target_world_tick - anchor } else { 0u64 }
+    let capped_delta: u64 = if max_offscreen_ticks > 0u64 && raw_delta > max_offscreen_ticks {
+        max_offscreen_ticks
+    } else {
+        raw_delta
+    }
+    let skipped_ticks: u64 = raw_delta - capped_delta
+
+    if capped_delta == 0u64 || !all_eligible {
+        if !all_eligible || skipped_ticks > 0u64 {
+            for ci in 0u64..comp.len() {
+                g.subgraphs[comp[ci]].last_settled_world_tick = target_world_tick
+            }
+        }
+        return (
+            IslandSettleResult {
+                simulated_ticks: 0u64,
+                events_executed: 0u32,
+                completed: true,
+                stalled: false,
+            },
+            0u16,
+        )
+    }
+
+    // Build stitched temporary `FactoryGraph` with unique global node IDs `1..M`.
+    let fg: FactoryGraph = FactoryGraph.new()
+    let comp_pos_of_sg: Map<u64, u64> = Map.new<u64, u64>()
+    let sg_node_base: Vec<u64> = Vec.with_capacity<u64>(comp.len())
+    let sg_edge_base: Vec<u64> = Vec.with_capacity<u64>(comp.len())
+    let gid_owner_ci: Vec<u64> = Vec.new<u64>()
+    let next_gid: u64 = 1u64
+
+    for ci in 0u64..comp.len() {
+        let idx: u64 = comp[ci]
+        comp_pos_of_sg.insert(idx, ci)
+        sg_node_base.push(next_gid)
+        let nn: u64 = g.subgraphs[idx].nodes.len()
+        for ni in 0u64..nn {
+            let nd: FactoryNode = fnode_clone(g.subgraphs[idx].nodes[ni])
+            nd.id = next_gid
+            fg.upsert_node(move nd)
+            gid_owner_ci.push(ci)
+            next_gid += 1u64
+        }
+    }
+
+    // Add internal edges for each subgraph.
+    for ci in 0u64..comp.len() {
+        let idx: u64 = comp[ci]
+        sg_edge_base.push(fg.edges.len())
+        let base_gid: u64 = sg_node_base[ci]
+        let ne: u64 = g.subgraphs[idx].edges.len()
+        for ei in 0u64..ne {
+            let ed: FactoryEdge = fedge_clone(g.subgraphs[idx].edges[ei])
+            let .Some(fi) = g.subgraphs[idx].node_idx_map.get_view(ed.from_id) else { continue }
+            let .Some(ti) = g.subgraphs[idx].node_idx_map.get_view(ed.to_id) else { continue }
+            ed.from_id = base_gid + fi
+            ed.to_id = base_gid + ti
+            fg.add_edge(move ed)
+        }
+    }
+
+    // Add cross-subgraph stitched boundary port edges.
+    let peer_links: u16 = 0u16
+    let stitched_port_edges: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    for ci in 0u64..comp.len() {
+        let idx: u64 = comp[ci]
+        let base_a: u64 = sg_node_base[ci]
+        let n_ports: u64 = g.subgraphs[idx].ports.len()
+        for pi in 0u64..n_ports {
+            let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, g.subgraphs[idx].ports[pi])
+            for pk_i in 0u64..peers.len() {
+                let po: FactoryPortOwner = peers[pk_i]
+                let .Some(peer_idx) = g.subgraph_idx.get_view((po.caller_slot, po.subgraph_id)) else { continue }
+                if peer_idx == idx {
+                    continue
+                }
+                let .Some(peer_ci) = comp_pos_of_sg.get_view(peer_idx) else { continue }
+                let (a_to_b, _): (bool, bool) = fsubgraph_pair_stitches(
+                    g.subgraphs[idx],
+                    pi,
+                    g.subgraphs[peer_idx],
+                    po.port_idx,
+                )
+                if !a_to_b {
+                    continue
+                }
+                let .Some(local_fi) = g.subgraphs[idx].node_idx_map.get_view(g.subgraphs[idx].ports[pi].node_id) else { continue }
+                let .Some(local_ti) = g.subgraphs[peer_idx].node_idx_map.get_view(g.subgraphs[peer_idx].ports[po.port_idx].node_id) else { continue }
+
+                let .Some((f_mode, f_keys)) = combine_port_filters(
+                    g.subgraphs[idx].ports[pi].filter_mode,
+                    g.subgraphs[idx].ports[pi].filter_keys,
+                    g.subgraphs[peer_idx].ports[po.port_idx].filter_mode,
+                    g.subgraphs[peer_idx].ports[po.port_idx].filter_keys,
+                ) else { continue }
+
+                let rate_a: u64 = g.subgraphs[idx].ports[pi].max_rate
+                let rate_b: u64 = g.subgraphs[peer_idx].ports[po.port_idx].max_rate
+                let eff_rate: u64 = if rate_a == 0u64 {
+                    rate_b
+                } else if rate_b == 0u64 {
+                    rate_a
+                } else {
+                    std.num.min(rate_a, rate_b)
+                }
+                let iv_a: u32 = if g.subgraphs[idx].ports[pi].interval_ticks == 0u32 { 1u32 } else { g.subgraphs[idx].ports[pi].interval_ticks }
+                let iv_b: u32 = if g.subgraphs[peer_idx].ports[po.port_idx].interval_ticks == 0u32 { 1u32 } else { g.subgraphs[peer_idx].ports[po.port_idx].interval_ticks }
+                let eff_iv: u32 = if iv_a >= iv_b { iv_a } else { iv_b }
+                let eff_ph: u32 = if iv_a >= iv_b { g.subgraphs[idx].ports[pi].phase_ticks % eff_iv } else { g.subgraphs[peer_idx].ports[po.port_idx].phase_ticks % eff_iv }
+                let eff_prio: i32 = if g.subgraphs[idx].ports[pi].priority >= g.subgraphs[peer_idx].ports[po.port_idx].priority {
+                    g.subgraphs[idx].ports[pi].priority
+                } else {
+                    g.subgraphs[peer_idx].ports[po.port_idx].priority
+                }
+
+                let fg_edge_idx: u64 = fg.edges.len()
+                fg.add_edge(FactoryEdge {
+                    from_id: base_a + local_fi,
+                    to_id: sg_node_base[peer_ci] + local_ti,
+                    domain: g.subgraphs[idx].ports[pi].domain,
+                    max_rate: eff_rate,
+                    interval_ticks: eff_iv,
+                    phase_ticks: eff_ph,
+                    priority: eff_prio,
+                    filter_mode: f_mode,
+                    filter_keys: move f_keys,
+                    src_slot_mask: g.subgraphs[idx].ports[pi].slot_mask,
+                    dst_slot_mask: g.subgraphs[peer_idx].ports[po.port_idx].slot_mask,
+                    flags: FEDGE_FLAG_ENABLED,
+                })
+                if iv_a >= iv_b {
+                    stitched_port_edges.push((idx, pi, fg_edge_idx))
+                } else {
+                    stitched_port_edges.push((peer_idx, po.port_idx, fg_edge_idx))
+                }
+                if peer_links < 0xFFFFu16 {
+                    peer_links += 1u16
+                }
+            }
+        }
+    }
+
+    let res: IslandSettleResult = fg.advance_exact(capped_delta, max_events)
+
+    // Sync stitched periodic boundary port phases back to owning ports.
+    for si in 0u64..stitched_port_edges.len() {
+        let (p_sg_idx, p_port_idx, fg_ei): (u64, u64, u64) = stitched_port_edges[si]
+        if fg_ei < fg.edges.len() && p_sg_idx < g.subgraphs.len() && p_port_idx < g.subgraphs[p_sg_idx].ports.len() {
+            g.subgraphs[p_sg_idx].ports[p_port_idx].phase_ticks = fg.edges[fg_ei].phase_ticks
+        }
+    }
+
+    // Write back updated nodes & internal edge phases to every subgraph in the component.
+    let new_settled_tick: u64 = anchor + res.simulated_ticks + skipped_ticks
+    for ci in 0u64..comp.len() {
+        let idx: u64 = comp[ci]
+        let base_gid: u64 = sg_node_base[ci]
+        let nn: u64 = g.subgraphs[idx].nodes.len()
+        for ni in 0u64..nn {
+            let fg_ni: u64 = (base_gid - 1u64) + ni
+            let orig_id: u64 = g.subgraphs[idx].nodes[ni].id
+            let updated: FactoryNode = fnode_clone(fg.nodes[fg_ni])
+            updated.id = orig_id
+            g.subgraphs[idx].nodes[ni] = move updated
+        }
+        let e_base: u64 = sg_edge_base[ci]
+        let ne: u64 = g.subgraphs[idx].edges.len()
+        for ei in 0u64..ne {
+            if e_base + ei < fg.edges.len() {
+                g.subgraphs[idx].edges[ei].phase_ticks = fg.edges[e_base + ei].phase_ticks
+            }
+        }
+        g.subgraphs[idx].last_settled_world_tick = new_settled_tick
+        g.subgraphs[idx].pending_simulated_ticks = sat_add_u64_full(
+            g.subgraphs[idx].pending_simulated_ticks,
+            res.simulated_ticks,
+        )
+        if peer_links > g.subgraphs[idx].pending_peer_links {
+            g.subgraphs[idx].pending_peer_links = peer_links
+        }
+    }
+
+    // Accumulate exact per-`(domain, resource_key, meta_id)` cross-subgraph port deltas (strictly zero-sum!).
+    let xfers: Vec<EdgeTransferRecord> = fg.export_transfers()
+    for xi in 0u64..xfers.len() {
+        let tr: EdgeTransferRecord = xfers[xi]
+        if tr.amount == 0u64 || tr.from_id == 0u64 || tr.to_id == 0u64 {
+            continue
+        }
+        let f_ci: u64 = gid_owner_ci[tr.from_id - 1u64]
+        let t_ci: u64 = gid_owner_ci[tr.to_id - 1u64]
+        if f_ci != t_ci {
+            fgraph_add_pending_delta(mut g.subgraphs[comp[f_ci]], tr.res, 0u64, tr.amount)
+            fgraph_add_pending_delta(mut g.subgraphs[comp[t_ci]], tr.res, tr.amount, 0u64)
+        }
+    }
+
+    (res, peer_links)
+}
+
+priv fn fgraph_index_ports(mut g: SharedFactoryGraph, idx: u64) {
+    let cs: u32 = g.subgraphs[idx].caller_slot
+    let sid: u64 = g.subgraphs[idx].subgraph_id
+    for pi in 0u64..g.subgraphs[idx].ports.len() {
+        let pk: SimPortKey = fport_key_of(g.subgraphs[idx].ports[pi])
+        let owner: FactoryPortOwner = FactoryPortOwner {
+            caller_slot: cs,
+            subgraph_id: sid,
+            port_idx: pi,
+        }
+        if g.subgraphs[idx].ports[pi].face == PORT_FACE_CHANNEL {
+            let list: Vec<FactoryPortOwner> = match g.channel_index.remove(pk) {
+                .Some(existing) => move existing,
+                .None => Vec.new<FactoryPortOwner>(),
+            }
+            list.push(owner)
+            g.channel_index.insert(pk, move list)
+        } else {
+            g.port_index.insert(pk, owner)
+        }
+    }
+}
+
+priv fn fgraph_unindex_ports(mut g: SharedFactoryGraph, idx: u64) {
+    let cs: u32 = g.subgraphs[idx].caller_slot
+    let sid: u64 = g.subgraphs[idx].subgraph_id
+    for pi in 0u64..g.subgraphs[idx].ports.len() {
+        let pk: SimPortKey = fport_key_of(g.subgraphs[idx].ports[pi])
+        if g.subgraphs[idx].ports[pi].face == PORT_FACE_CHANNEL {
+            if g.channel_index.remove(pk) is .Some(list) {
+                let kept: Vec<FactoryPortOwner> = Vec.with_capacity<FactoryPortOwner>(list.len())
+                for k in 0u64..list.len() {
+                    let po: FactoryPortOwner = list[k]
+                    if po.caller_slot != cs || po.subgraph_id != sid || po.port_idx != pi {
+                        kept.push(po)
+                    }
+                }
+                if !kept.is_empty() {
+                    g.channel_index.insert(pk, move kept)
+                }
+            }
+        } else {
+            let _: Option<FactoryPortOwner> = g.port_index.remove(pk)
+        }
+    }
+}
+
+priv fn fgraph_remove_at(mut g: SharedFactoryGraph, idx: u64) {
+    let cs: u32 = g.subgraphs[idx].caller_slot
+    let sid: u64 = g.subgraphs[idx].subgraph_id
+    fgraph_unindex_ports(mut g, idx)
+    let _: Option<u64> = g.subgraph_idx.remove((cs, sid))
+    let last: u64 = g.subgraphs.len() - 1u64
+    let popped: Option<FactorySubgraph> = try { g.subgraphs.pop()? }
+    if idx != last {
+        if popped is .Some(moved) {
+            let m_cs: u32 = moved.caller_slot
+            let m_sid: u64 = moved.subgraph_id
+            g.subgraphs[idx] = move moved
+            g.subgraph_idx.insert((m_cs, m_sid), idx)
+        }
+    }
+}
+
+/// Inserts a new `FactorySubgraph` into the shared world port graph.
+/// Pre-settles any newly stitched existing peer components up to `now_world_tick`
+/// BEFORE linking so staggered unloads receive zero retroactive cross-mod credit.
+/// Returns `(status, peer_links_found, pre_settled_ticks)`.
+pub fn SharedFactoryGraph.upsert_subgraph(
+    mut g: SharedFactoryGraph,
+    move sg: FactorySubgraph,
+    now_world_tick: u64,
+) -> (u16, u16, u64) {
+    let sub: FactorySubgraph = move sg
+    if g.subgraph_idx.contains((sub.caller_slot, sub.subgraph_id)) {
+        return (STITCH_CONFLICT, 0u16, 0u64)
+    }
+    let node_map: Map<u64, u64> = Map.new<u64, u64>()
+    let v_status: u16 = validate_factory_subgraph(sub, g, mut node_map)
+    if v_status != STITCH_OK {
+        return (v_status, 0u16, 0u64)
+    }
+    sub.node_idx_map = move node_map
+
+    // Normalize all node slots and edge intervals/phases.
+    for ni in 0u64..sub.nodes.len() {
+        for si in 0u64..sub.nodes[ni].slots.len() {
+            sub.nodes[ni].slots[si] = normalize_slot(sub.nodes[ni].slots[si])
+        }
+        for ri in 0u64..sub.nodes[ni].rules.len() {
+            if sub.nodes[ni].rules[ri].cycle_ticks == 0u32 { sub.nodes[ni].rules[ri].cycle_ticks = 1u32 }
+            if sub.nodes[ni].rules[ri].progress_ticks >= sub.nodes[ni].rules[ri].cycle_ticks {
+                sub.nodes[ni].rules[ri].progress_ticks = 0u32
+            }
+        }
+    }
+    for ei in 0u64..sub.edges.len() {
+        if sub.edges[ei].interval_ticks == 0u32 { sub.edges[ei].interval_ticks = 1u32 }
+        sub.edges[ei].phase_ticks = sub.edges[ei].phase_ticks % sub.edges[ei].interval_ticks
+    }
+    let init_tap: u64 = sat_add_u64_full(sub.last_settled_world_tick, 1u64)
+    sub.port_last_tap_tick.clear()
+    sub.port_tapped_at_tick.clear()
+    for pi in 0u64..sub.ports.len() {
+        if sub.ports[pi].interval_ticks == 0u32 { sub.ports[pi].interval_ticks = 1u32 }
+        sub.ports[pi].phase_ticks = sub.ports[pi].phase_ticks % sub.ports[pi].interval_ticks
+        sub.port_last_tap_tick.push(init_tap)
+        sub.port_tapped_at_tick.push(sub.ports[pi].max_rate)
+    }
+
+    // Pre-settle any existing peer components touched by `sub.ports` BEFORE linking.
+    let pre_settled_ticks: u64 = 0u64
+    let peer_links: u16 = 0u16
+    let pre_done: Map<u64, bool> = Map.new<u64, bool>()
+    for pi in 0u64..sub.ports.len() {
+        let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, sub.ports[pi])
+        for pk_i in 0u64..peers.len() {
+            let po: FactoryPortOwner = peers[pk_i]
+            let .Some(peer_idx) = g.subgraph_idx.get_view((po.caller_slot, po.subgraph_id)) else { continue }
+            let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(sub, pi, g.subgraphs[peer_idx], po.port_idx)
+            if !ab && !ba {
+                continue
+            }
+            if peer_links < 0xFFFFu16 { peer_links += 1u16 }
+            if !pre_done.contains(peer_idx) {
+                let comp: Vec<u64> = fgraph_collect_component(g, peer_idx)
+                for ci in 0u64..comp.len() { pre_done.insert(comp[ci], true) }
+                let done_pre: bool = false
+                let passes: u32 = 0u32
+                while !done_pre && passes < 4u32 {
+                    let (pr, _): (IslandSettleResult, u16) = fgraph_settle_component_to(
+                        mut g,
+                        comp,
+                        sub.world_epoch,
+                        now_world_tick,
+                        0u64,
+                        65_536u32,
+                    )
+                    pre_settled_ticks = sat_add_f(pre_settled_ticks, pr.simulated_ticks)
+                    done_pre = pr.completed
+                    passes += 1u32
+                }
+                if !done_pre {
+                    // Refuse to link onto an unsettled peer component so retroactive credit can never occur.
+                    return (STITCH_CONFLICT, 0u16, pre_settled_ticks)
+                }
+            }
+        }
+    }
+
+    let cs: u32 = sub.caller_slot
+    let sid: u64 = sub.subgraph_id
+    let new_idx: u64 = g.subgraphs.len()
+    g.subgraphs.push(move sub)
+    g.subgraph_idx.insert((cs, sid), new_idx)
+    fgraph_index_ports(mut g, new_idx)
+
+    (STITCH_OK, peer_links, pre_settled_ticks)
+}
+
+/// Settles the stitched component containing `(caller_slot, subgraph_id)` up to
+/// `target_world_tick` (or returns already-committed state when `opts.claim_only`),
+/// returning updated nodes, edge phases, and exact per-resource `PortDelta`s.
+pub fn SharedFactoryGraph.settle_subgraph(
+    mut g: SharedFactoryGraph,
+    caller_slot: u32,
+    subgraph_id: u64,
+    world_epoch: u64,
+    target_world_tick: u64,
+    opts: SubgraphSettleOpts,
+) -> FactorySettleOutcome {
+    let .Some(idx) = g.subgraph_idx.get_view((caller_slot, subgraph_id)) else {
+        return fstitch_error(STITCH_NOT_FOUND)
+    }
+    if opts.expected_topology_rev != 0u64 && g.subgraphs[idx].topology_rev != opts.expected_topology_rev {
+        return fstitch_error(STITCH_CONFLICT)
+    }
+
+    let comp: Vec<u64> = fgraph_collect_component(g, idx)
+    let cross_mod: bool = comp.len() > 1u64
+    let res: IslandSettleResult = IslandSettleResult {
+        simulated_ticks: 0u64,
+        events_executed: 0u32,
+        completed: true,
+        stalled: false,
+    }
+    let live_links: u16 = 0u16
+    if !opts.claim_only {
+        let (r, pl): (IslandSettleResult, u16) = fgraph_settle_component_to(
+            mut g,
+            comp,
+            world_epoch,
+            target_world_tick,
+            opts.max_offscreen_ticks,
+            opts.max_events,
+        )
+        res = r
+        live_links = pl
+    }
+
+    let settled_tick: u64 = g.subgraphs[idx].last_settled_world_tick
+    let total_sim: u64 = g.subgraphs[idx].pending_simulated_ticks
+    let eff_links: u16 = if live_links > g.subgraphs[idx].pending_peer_links {
+        live_links
+    } else {
+        g.subgraphs[idx].pending_peer_links
+    }
+    let was_cross: bool = cross_mod || eff_links > 0u16
+
+    // Export deterministic sorted `PortDelta`s and clear claimed pending counters.
+    let deltas: Vec<PortDelta> = Vec.new<PortDelta>()
+    g.subgraphs[idx].pending_deltas.for_each { rk, rv =>
+        if rv != 0i64 {
+            deltas.push(PortDelta { res: rk, net_delta: rv })
+        }
+    }
+    // Sort `deltas` deterministically by `(domain, resource_key, meta_id)`.
+    let dn: u64 = deltas.len()
+    let di: u64 = 1u64
+    while di < dn {
+        let cur: PortDelta = deltas[di]
+        let dj: u64 = di
+        while dj > 0u64 {
+            let prev: PortDelta = deltas[dj - 1u64]
+            let gt: bool = prev.res.domain > cur.res.domain
+                || (prev.res.domain == cur.res.domain && prev.res.resource_key > cur.res.resource_key)
+                || (prev.res.domain == cur.res.domain && prev.res.resource_key == cur.res.resource_key && prev.res.meta_id > cur.res.meta_id)
+            if gt {
+                deltas[dj] = prev
+                dj -= 1u64
+            } else {
+                break
+            }
+        }
+        deltas[dj] = cur
+        di += 1u64
+    }
+
+    let out_nodes: Vec<FactoryNode> = Vec.with_capacity<FactoryNode>(g.subgraphs[idx].nodes.len())
+    for ni in 0u64..g.subgraphs[idx].nodes.len() {
+        out_nodes.push(fnode_clone(g.subgraphs[idx].nodes[ni]))
+    }
+    let out_phases: Vec<u32> = Vec.with_capacity<u32>(g.subgraphs[idx].edges.len())
+    for ei in 0u64..g.subgraphs[idx].edges.len() {
+        out_phases.push(g.subgraphs[idx].edges[ei].phase_ticks)
+    }
+
+    g.subgraphs[idx].pending_simulated_ticks = 0u64
+    g.subgraphs[idx].pending_deltas.clear()
+    g.subgraphs[idx].pending_peer_links = 0u16
+
+    if opts.detach {
+        fgraph_remove_at(mut g, idx)
+    }
+
+    FactorySettleOutcome {
+        status: STITCH_OK,
+        completed: res.completed,
+        stalled: res.stalled,
+        cross_mod_active: was_cross,
+        settled_world_tick: settled_tick,
+        simulated_ticks: total_sim,
+        new_ticks_advanced: res.simulated_ticks,
+        events_executed: res.events_executed,
+        peer_links: eff_links,
+        port_deltas: move deltas,
+        nodes: move out_nodes,
+        edge_phases: move out_phases,
+    }
+}
+
+/// Removes `(caller_slot, subgraph_id)`. If `settle_peers` is true, settles the
+/// component up to `now_world_tick` before detaching so peers preserve flow up to detach.
+pub fn SharedFactoryGraph.remove_subgraph(
+    mut g: SharedFactoryGraph,
+    caller_slot: u32,
+    subgraph_id: u64,
+    world_epoch: u64,
+    now_world_tick: u64,
+    settle_peers: bool,
+) -> bool {
+    let .Some(idx) = g.subgraph_idx.get_view((caller_slot, subgraph_id)) else {
+        return false
+    }
+    if settle_peers {
+        let comp: Vec<u64> = fgraph_collect_component(g, idx)
+        if comp.len() > 1u64 {
+            let _: (IslandSettleResult, u16) = fgraph_settle_component_to(
+                mut g,
+                comp,
+                world_epoch,
+                now_world_tick,
+                0u64,
+                65_536u32,
+            )
+        }
+    }
+    fgraph_remove_at(mut g, idx)
+    true
+}
+
+/// Removes all factory subgraphs owned by `caller_slot` (used by `OP_RESET_CALLER`).
+pub fn SharedFactoryGraph.remove_caller(mut g: SharedFactoryGraph, caller_slot: u32) {
+    let i: u64 = 0u64
+    while i < g.subgraphs.len() {
+        if g.subgraphs[i].caller_slot == caller_slot {
+            fgraph_remove_at(mut g, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn sat_mul_factory(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        0u64
+    } else if a > MAX_FACTORY_RESOURCE / b {
+        MAX_FACTORY_RESOURCE
+    } else {
+        a * b
+    }
+}
+
+priv fn live_tap_error(status: u16, settled_tick: u64) -> LiveTapOutcome {
+    LiveTapOutcome {
+        status,
+        peer_found: false,
+        settled_world_tick: settled_tick,
+        moved_domain: 0u8,
+        moved_resource_key: 0u64,
+        moved_meta_id: 0u32,
+        moved_amount: 0u64,
+        peer_remaining: 0u64,
+        events_executed: 0u32,
+    }
+}
+
+/// Half-loaded live↔unloaded boundary streaming (`OP_FACTORY_LIVE_TAP`):
+/// Advances the unloaded parked factory component attached to a physical border seam
+/// (`face 0..=5`, opposite of caller's loaded face) or logical wireless channel
+/// (`face == PORT_FACE_CHANNEL`) up to `now_world_tick`, transfers up to `req.want_amount`
+/// respecting the unloaded port's exact rate/interval budget, and records the exact
+/// signed `PortDelta` on the unloaded peer for strict single-unit conservation.
+pub fn SharedFactoryGraph.live_tap(
+    mut g: SharedFactoryGraph,
+    world_epoch: u64,
+    now_world_tick: u64,
+    req: LiveTapReq,
+) -> LiveTapOutcome {
+    let face_ok: bool = req.face <= 5u8 || req.face == PORT_FACE_CHANNEL
+    if req.tap_mode > TAP_MODE_INSERT || !face_ok || req.want_amount > MAX_FACTORY_RESOURCE {
+        return live_tap_error(STITCH_BAD_DATA, now_world_tick)
+    }
+    let (norm_k, norm_m): (u64, u32) = normalize_resource_key(req.domain, req.resource_key, req.meta_id)
+    if req.tap_mode == TAP_MODE_INSERT && norm_k == 0u64 {
+        return live_tap_error(STITCH_BAD_DATA, now_world_tick)
+    }
+
+    let probe_port: FactoryBoundaryPort = FactoryBoundaryPort {
+        node_id: 0u64,
+        dim: req.dim,
+        x: req.x,
+        y: req.y,
+        z: req.z,
+        face: req.face,
+        dir_mask: if req.tap_mode == TAP_MODE_EXTRACT { PORT_DIR_RECEIVE } else { PORT_DIR_SEND },
+        domain: req.domain,
+        max_rate: req.want_amount,
+        interval_ticks: 1u32,
+        phase_ticks: 0u32,
+        priority: 0i32,
+        slot_mask: 0u64,
+        filter_mode: FILTER_NONE,
+        filter_keys: Vec.new<u64>(),
+    }
+    let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, probe_port)
+    if peers.is_empty() {
+        return live_tap_error(STITCH_OK, now_world_tick)
+    }
+
+    // Pre-capture eligible peers and their pre-settle anchors BEFORE settling any component
+    // so multi-peer components never suffer anchor skew on `!has_prev_tap` peers.
+    let eligible_peers: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    for pi in 0u64..peers.len() {
+        let po: FactoryPortOwner = peers[pi]
+        let .Some(peer_idx) = g.subgraph_idx.get_view((po.caller_slot, po.subgraph_id)) else { continue }
+        if po.port_idx >= g.subgraphs[peer_idx].ports.len() { continue }
+        let p_dir: u8 = g.subgraphs[peer_idx].ports[po.port_idx].dir_mask
+        let dir_ok: bool = if req.tap_mode == TAP_MODE_EXTRACT {
+            (p_dir & PORT_DIR_SEND) != 0u8
+        } else {
+            (p_dir & PORT_DIR_RECEIVE) != 0u8
+        }
+        if !dir_ok || !g.subgraphs[peer_idx].offscreen_eligible || g.subgraphs[peer_idx].world_epoch != world_epoch {
+            continue
+        }
+        eligible_peers.push((peer_idx, po.port_idx, g.subgraphs[peer_idx].last_settled_world_tick))
+    }
+    if eligible_peers.is_empty() {
+        return live_tap_error(STITCH_OK, now_world_tick)
+    }
+
+    let settled_done: Map<u64, bool> = Map.new<u64, bool>()
+    let total_moved: u64 = 0u64
+    let chosen_key: u64 = norm_k
+    let chosen_meta: u32 = norm_m
+    let remaining: u64 = req.want_amount
+    let total_events: u32 = 0u32
+    let max_ev: u32 = if req.max_events == 0u32 { 65_536u32 } else { req.max_events }
+    let eff_settled_tick: u64 = now_world_tick
+    let have_settled_tick: bool = false
+
+    for ei in 0u64..eligible_peers.len() {
+        let (peer_idx, p_idx, prev_anchor): (u64, u64, u64) = eligible_peers[ei]
+        if !settled_done.contains(peer_idx) {
+            let comp: Vec<u64> = fgraph_collect_component(g, peer_idx)
+            for ci in 0u64..comp.len() { settled_done.insert(comp[ci], true) }
+            let (sr, _): (IslandSettleResult, u16) = fgraph_settle_component_to(
+                mut g,
+                comp,
+                world_epoch,
+                now_world_tick,
+                req.max_offscreen_ticks,
+                max_ev,
+            )
+            let ev_sum: u64 = total_events.to_u64() + sr.events_executed.to_u64()
+            total_events = if ev_sum > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { ev_sum.to_u32() }
+        }
+        let st_tick: u64 = g.subgraphs[peer_idx].last_settled_world_tick
+        if !have_settled_tick || st_tick < eff_settled_tick {
+            eff_settled_tick = st_tick
+            have_settled_tick = true
+        }
+
+        let .Some(local_ni) = g.subgraphs[peer_idx].node_idx_map.get_view(g.subgraphs[peer_idx].ports[p_idx].node_id) else {
+            continue
+        }
+        if (g.subgraphs[peer_idx].nodes[local_ni].flags & FNODE_FLAG_ENABLED) == 0u8
+            || (g.subgraphs[peer_idx].nodes[local_ni].flags & FNODE_FLAG_EXTERNAL_BOUNDARY) != 0u8
+        {
+            continue
+        }
+
+        // Compute exact unified pulse-token throughput budget for this peer port (anti-spam + 1 Hz batching).
+        // `port_last_tap_tick` stores `0` (never tapped) or `pulse_tick + 1` for the last opened pulse.
+        // `port_tapped_at_tick` stores units already consumed from the pulse at `last_tap` (`0..=p_rate`).
+        let p_rate: u64 = g.subgraphs[peer_idx].ports[p_idx].max_rate
+        let iv: u64 = if g.subgraphs[peer_idx].ports[p_idx].interval_ticks == 0u32 {
+            1u64
+        } else {
+            g.subgraphs[peer_idx].ports[p_idx].interval_ticks.to_u64()
+        }
+        let eff_now: u64 = st_tick
+        let raw_last_tap: u64 = g.subgraphs[peer_idx].port_last_tap_tick[p_idx]
+        let has_prev_tap: bool = raw_last_tap > 0u64
+        let last_tap: u64 = if has_prev_tap { raw_last_tap - 1u64 } else { 0u64 }
+        let prev_used: u64 = g.subgraphs[peer_idx].port_tapped_at_tick[p_idx]
+        let raw_base: u64 = if !has_prev_tap { prev_anchor } else { last_tap }
+        let raw_el: u64 = if eff_now > raw_base { eff_now - raw_base } else { 0u64 }
+        let clamped_offscreen: bool = req.max_offscreen_ticks > 0u64 && raw_el > req.max_offscreen_ticks
+        let el: u64 = if clamped_offscreen { req.max_offscreen_ticks } else { raw_el }
+        let eff_base: u64 = if clamped_offscreen { eff_now - el } else { raw_base }
+        let rem_in_open: u64 = if has_prev_tap && !clamped_offscreen && p_rate > prev_used {
+            p_rate - prev_used
+        } else {
+            0u64
+        }
+        let new_pulses: u64 = el / iv
+        let next_tap_tick: u64 = eff_base + new_pulses * iv
+        let port_budget: u64 = if p_rate == 0u64 {
+            remaining
+        } else {
+            sat_add_f(rem_in_open, sat_mul_factory(p_rate, new_pulses))
+        }
+
+        let smask: u64 = g.subgraphs[peer_idx].ports[p_idx].slot_mask
+        let fmode: u8 = g.subgraphs[peer_idx].ports[p_idx].filter_mode
+        let cap_this: u64 = std.num.min(remaining, port_budget)
+        let moved_here: u64 = 0u64
+        let skipped_non_matching: bool = false
+        let ns: u64 = g.subgraphs[peer_idx].nodes[local_ni].slots.len()
+
+        if req.tap_mode == TAP_MODE_EXTRACT {
+            if cap_this > 0u64 {
+                for si in 0u64..ns {
+                    if moved_here >= cap_this { break }
+                    let sl: FactorySlot = g.subgraphs[peer_idx].nodes[local_ni].slots[si]
+                    if sl.domain != req.domain || sl.amount == 0u64 { continue }
+                    if !edge_allows_src_slot(smask, si, sl.role) { continue }
+                    if !filter_allows_key(fmode, g.subgraphs[peer_idx].ports[p_idx].filter_keys, sl.resource_key) {
+                        continue
+                    }
+                    if chosen_key != 0u64 && (sl.resource_key != chosen_key || sl.meta_id != chosen_meta) {
+                        skipped_non_matching = true
+                        continue
+                    }
+                    if chosen_key == 0u64 {
+                        chosen_key = sl.resource_key
+                        chosen_meta = sl.meta_id
+                    }
+                    let take: u64 = std.num.min(cap_this - moved_here, sl.amount)
+                    g.subgraphs[peer_idx].nodes[local_ni].slots[si].amount -= take
+                    g.subgraphs[peer_idx].nodes[local_ni].slots[si] = normalize_slot(g.subgraphs[peer_idx].nodes[local_ni].slots[si])
+                    moved_here += take
+                }
+            }
+            if moved_here > 0u64 {
+                fgraph_add_pending_delta(
+                    mut g.subgraphs[peer_idx],
+                    ResourceTuple { domain: req.domain, resource_key: chosen_key, meta_id: chosen_meta },
+                    0u64,
+                    moved_here,
+                )
+            }
+        } else {
+            let allowed: bool = filter_allows_key(fmode, g.subgraphs[peer_idx].ports[p_idx].filter_keys, chosen_key)
+            if !allowed {
+                skipped_non_matching = true
+            } else if cap_this > 0u64 {
+                // Pass 1: Merge into existing matching non-empty slots.
+                for si in 0u64..ns {
+                    if moved_here >= cap_this { break }
+                    let sl: FactorySlot = g.subgraphs[peer_idx].nodes[local_ni].slots[si]
+                    if sl.domain != req.domain || sl.amount == 0u64 || sl.amount >= sl.capacity { continue }
+                    if !edge_allows_dst_slot(smask, si, sl.role) { continue }
+                    if sl.resource_key != chosen_key || sl.meta_id != chosen_meta { continue }
+                    let put: u64 = std.num.min(cap_this - moved_here, sl.capacity - sl.amount)
+                    g.subgraphs[peer_idx].nodes[local_ni].slots[si].amount += put
+                    g.subgraphs[peer_idx].nodes[local_ni].slots[si] = normalize_slot(g.subgraphs[peer_idx].nodes[local_ni].slots[si])
+                    moved_here += put
+                }
+                // Pass 2: Fill empty / locked-matching slots.
+                for si in 0u64..ns {
+                    if moved_here >= cap_this { break }
+                    let sl: FactorySlot = g.subgraphs[peer_idx].nodes[local_ni].slots[si]
+                    if sl.amount != 0u64 || !edge_allows_dst_slot(smask, si, sl.role) { continue }
+                    if !slot_can_accept(sl, req.domain, chosen_key, chosen_meta) { continue }
+                    let put: u64 = std.num.min(cap_this - moved_here, sl.capacity)
+                    g.subgraphs[peer_idx].nodes[local_ni].slots[si].resource_key = chosen_key
+                    g.subgraphs[peer_idx].nodes[local_ni].slots[si].meta_id = chosen_meta
+                    g.subgraphs[peer_idx].nodes[local_ni].slots[si].amount = put
+                    g.subgraphs[peer_idx].nodes[local_ni].slots[si] = normalize_slot(g.subgraphs[peer_idx].nodes[local_ni].slots[si])
+                    moved_here += put
+                }
+            }
+            if moved_here > 0u64 {
+                fgraph_add_pending_delta(
+                    mut g.subgraphs[peer_idx],
+                    ResourceTuple { domain: req.domain, resource_key: chosen_key, meta_id: chosen_meta },
+                    moved_here,
+                    0u64,
+                )
+            }
+        }
+
+        if moved_here > 0u64 {
+            if p_rate > 0u64 {
+                if remaining == moved_here && moved_here < port_budget {
+                    // Caller capped the draw before exhausting peer stock/budget:
+                    // consume exact pulse tokens so remaining headroom is preserved.
+                    if moved_here <= rem_in_open {
+                        g.subgraphs[peer_idx].port_tapped_at_tick[p_idx] = prev_used + moved_here
+                    } else {
+                        let extra: u64 = moved_here - rem_in_open
+                        let used_new: u64 = (extra + p_rate - 1u64) / p_rate
+                        let used_in_last: u64 = extra - (used_new - 1u64) * p_rate
+                        let adv_tick: u64 = eff_base + used_new * iv
+                        g.subgraphs[peer_idx].port_last_tap_tick[p_idx] = sat_add_u64_full(adv_tick, 1u64)
+                        g.subgraphs[peer_idx].port_tapped_at_tick[p_idx] = used_in_last
+                    }
+                } else {
+                    // Peer ran dry or consumed full budget: advance pulse clock to `next_tap_tick` fully spent.
+                    g.subgraphs[peer_idx].port_last_tap_tick[p_idx] = sat_add_u64_full(next_tap_tick, 1u64)
+                    g.subgraphs[peer_idx].port_tapped_at_tick[p_idx] = p_rate
+                }
+            } else {
+                g.subgraphs[peer_idx].port_last_tap_tick[p_idx] = sat_add_u64_full(eff_now, 1u64)
+                g.subgraphs[peer_idx].port_tapped_at_tick[p_idx] = 0u64
+            }
+            total_moved += moved_here
+            remaining -= moved_here
+        } else if !skipped_non_matching && port_budget > 0u64 && cap_this > 0u64 && p_rate > 0u64 {
+            // Peer had 0 transferable stock/space when polled: advance clock so idle polling never banks burst credit.
+            g.subgraphs[peer_idx].port_last_tap_tick[p_idx] = sat_add_u64_full(next_tap_tick, 1u64)
+            g.subgraphs[peer_idx].port_tapped_at_tick[p_idx] = p_rate
+        }
+    }
+
+    // Second pass: compute exact `peer_remaining` strictly for `(chosen_key, chosen_meta)` after finalization.
+    let peer_rem_stock: u64 = 0u64
+    for ei in 0u64..eligible_peers.len() {
+        let (peer_idx, p_idx, _): (u64, u64, u64) = eligible_peers[ei]
+        let .Some(local_ni) = g.subgraphs[peer_idx].node_idx_map.get_view(g.subgraphs[peer_idx].ports[p_idx].node_id) else {
+            continue
+        }
+        if (g.subgraphs[peer_idx].nodes[local_ni].flags & FNODE_FLAG_ENABLED) == 0u8
+            || (g.subgraphs[peer_idx].nodes[local_ni].flags & FNODE_FLAG_EXTERNAL_BOUNDARY) != 0u8
+        {
+            continue
+        }
+        let smask: u64 = g.subgraphs[peer_idx].ports[p_idx].slot_mask
+        let fmode: u8 = g.subgraphs[peer_idx].ports[p_idx].filter_mode
+        let ns: u64 = g.subgraphs[peer_idx].nodes[local_ni].slots.len()
+        if req.tap_mode == TAP_MODE_EXTRACT {
+            for si in 0u64..ns {
+                let sl: FactorySlot = g.subgraphs[peer_idx].nodes[local_ni].slots[si]
+                if sl.domain == req.domain && sl.amount > 0u64 && edge_allows_src_slot(smask, si, sl.role) {
+                    if chosen_key == 0u64 || (sl.resource_key == chosen_key && sl.meta_id == chosen_meta) {
+                        if filter_allows_key(fmode, g.subgraphs[peer_idx].ports[p_idx].filter_keys, sl.resource_key) {
+                            peer_rem_stock = sat_add_f(peer_rem_stock, sl.amount)
+                        }
+                    }
+                }
+            }
+        } else if filter_allows_key(fmode, g.subgraphs[peer_idx].ports[p_idx].filter_keys, chosen_key) {
+            for si in 0u64..ns {
+                let sl: FactorySlot = g.subgraphs[peer_idx].nodes[local_ni].slots[si]
+                if edge_allows_dst_slot(smask, si, sl.role) && slot_can_accept(sl, req.domain, chosen_key, chosen_meta) {
+                    peer_rem_stock = sat_add_f(peer_rem_stock, sl.capacity - sl.amount)
+                }
+            }
+        }
+    }
+
+    LiveTapOutcome {
+        status: STITCH_OK,
+        peer_found: true,
+        settled_world_tick: eff_settled_tick,
+        moved_domain: req.domain,
+        moved_resource_key: if total_moved > 0u64 { chosen_key } else { 0u64 },
+        moved_meta_id: if total_moved > 0u64 { chosen_meta } else { 0u32 },
+        moved_amount: total_moved,
+        peer_remaining: peer_rem_stock,
+        events_executed: total_events,
+    }
+}

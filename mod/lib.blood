@@ -217,7 +217,10 @@ pub fn on_service_call(
     }
     sl[0u64].engine.sync_clock(sample, .ServiceCall)
     let resp: Vec<u8> = sl[0u64].engine.handle_call(caller_slot, op, req)
-    if (op == OP_ISLAND_UPSERT || op == OP_ISLAND_SETTLE || op == OP_WORLD_CLOCK)
+    if (op == OP_ISLAND_UPSERT || op == OP_ISLAND_SETTLE || op == OP_WORLD_CLOCK
+        || op == OP_PORT_SUBGRAPH_UPSERT || op == OP_PORT_SUBGRAPH_SETTLE || op == OP_PORT_SUBGRAPH_REMOVE
+        || op == OP_FACTORY_SUBGRAPH_UPSERT || op == OP_FACTORY_SUBGRAPH_SETTLE
+        || op == OP_FACTORY_SUBGRAPH_REMOVE || op == OP_FACTORY_LIVE_TAP)
         && sl[0u64].engine.clock_dirty
     {
         persist_world_clock(mut sl[0u64])

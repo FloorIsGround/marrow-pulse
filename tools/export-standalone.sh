@@ -67,8 +67,8 @@ shutil.copyfile(host_dir / "LICENSE", dst / "LICENSE")
 """Mod {
     id: "pulse"
     name: "Pulse"
-    version: "0.1.1"
-    description: "Optional server-only demand-driven simulation host for Marrow: durable world clock, exact offscreen automation islands, and per-caller isolated wake scheduling without chunk loaders or client pack changes."
+    version: "0.2.0"
+    description: "Optional server-only demand-driven simulation host for Marrow: durable world clock, multi-domain cross-mod factory graphs (Item/Fluid/Energy/Chemical/Heat), wireless channels, half-loaded live boundary streaming, and wake scheduling without chunk loaders or client pack changes."
     license: "MIT"
     authors: ["FloorIsGround"]
     repo: "https://github.com/FloorIsGround/marrow-pulse"
@@ -119,6 +119,9 @@ core_files = [
     ("protocol.blood", "core_protocol.blood"),
     ("world_clock.blood", "core_world_clock.blood"),
     ("island.blood", "core_island.blood"),
+    ("stitch.blood", "core_stitch.blood"),
+    ("factory.blood", "core_factory.blood"),
+    ("factory_stitch.blood", "core_factory_stitch.blood"),
 ]
 
 proto_renames = [
@@ -143,7 +146,7 @@ for src_name, dst_name in core_files:
     )
     (dst / dst_name).write_text(header + body, encoding="utf-8")
 
-for host_name in ("protocol.blood", "engine.blood", "lib.blood", "tests.blood"):
+for host_name in ("protocol.blood", "factory_wire.blood", "engine.blood", "lib.blood", "tests.blood"):
     raw = (host_dir / host_name).read_text(encoding="utf-8")
     rewritten = raw.replace("pulse_core.", "")
     (dst / host_name).write_text(rewritten, encoding="utf-8")

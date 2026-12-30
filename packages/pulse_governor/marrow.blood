@@ -1,7 +1,7 @@
 Mod {
     id: "pulse-governor"
     name: "Pulse Governor"
-    version: "0.1.1"
+    version: "0.2.0"
     description: "Load-adaptive server TPS governor for Marrow: hot-chunk profiler, service_bus stride coordinator, /tick state awareness, batch entity_query_infos scanning, XP orb coalescing, stuck-path damping, and strict-invariant far mob hibernation."
     license: "MIT"
     authors: ["FloorIsGround"]
@@ -39,6 +39,6 @@ Mod {
     provides: ["pulse.governor.v1", "blood_marrow.tps_governor.v1"]
     exports: []
     deps: [
-        Dep { id: "pulse-core", req: "^0.1.0" },
+        Dep { id: "pulse-core", req: "^0.2.0" },
     ]
 }

@@ -1,0 +1,667 @@
+namespace pulse
+
+// Binary wire codecs for Pulse 0.2.0 typed multi-resource, multi-recipe,
+// mixed-inventory Shared Factory Islands (`op13` / `op14` / `op15`).
+
+pub const OP_FACTORY_SUBGRAPH_UPSERT: u16 = 13u16
+pub const OP_FACTORY_SUBGRAPH_SETTLE: u16 = 14u16
+pub const OP_FACTORY_SUBGRAPH_REMOVE: u16 = 15u16
+pub const OP_FACTORY_LIVE_TAP: u16 = 16u16
+
+pub const FACTORY_LIVE_TAP_REQ_BYTES: u64 = 56u64
+pub const FACTORY_LIVE_TAP_RESP_BYTES: u64 = 48u64
+pub const LIVE_TAP_RESP_FLAG_PEER_FOUND: u8 = 1u8 << 0u8
+
+pub const FACTORY_UPSERT_HDR_BYTES: u64 = 28u64
+pub const FACTORY_NODE_HDR_BYTES: u64 = 20u64
+pub const FACTORY_SLOT_WIRE_BYTES: u64 = 48u64
+pub const FACTORY_RULE_HDR_BYTES: u64 = 16u64
+pub const FACTORY_TERM_WIRE_BYTES: u64 = 24u64
+pub const FACTORY_EDGE_FIXED_BYTES: u64 = 56u64
+pub const FACTORY_PORT_FIXED_BYTES: u64 = 60u64
+
+pub const FACTORY_SETTLE_RESP_HDR_BYTES: u64 = 48u64
+pub const FACTORY_DELTA_WIRE_BYTES: u64 = 24u64
+pub const FACTORY_SETTLED_NODE_HDR_BYTES: u64 = 16u64
+pub const FACTORY_SETTLED_SLOT_WIRE_BYTES: u64 = 24u64
+
+pub struct FactoryUpsertDecoded {
+    pub flags: u16
+    pub subgraph_id: u64
+    pub topology_rev: u64
+    pub nodes: Vec<FactoryNode>
+    pub edges: Vec<FactoryEdge>
+    pub ports: Vec<FactoryBoundaryPort>
+}
+
+pub fn decode_factory_upsert_req(req: [u8]) -> (u16, Option<FactoryUpsertDecoded>) {
+    if req.len() > SERVICE_MAX_IO_BYTES {
+        return (STATUS_OVER_LIMIT, .None)
+    }
+    if req.len() < FACTORY_UPSERT_HDR_BYTES {
+        return (STATUS_BAD_LENGTH, .None)
+    }
+    if wire.get_u16_le(req, 0u64) != SIM_HOST_PROTO_VERSION {
+        return (STATUS_BAD_VERSION, .None)
+    }
+    let flags: u16 = wire.get_u16_le(req, 2u64)
+    if (flags & ISLAND_FLAG_OFFSCREEN_ELIGIBLE) != flags {
+        return (STATUS_BAD_LENGTH, .None)
+    }
+    let subgraph_id: u64 = wire.get_u64_le(req, 4u64)
+    let topology_rev: u64 = wire.get_u64_le(req, 12u64)
+    let node_count: u64 = wire.get_u16_le(req, 20u64).to_u64()
+    let edge_count: u64 = wire.get_u16_le(req, 22u64).to_u64()
+    let port_count: u64 = wire.get_u16_le(req, 24u64).to_u64()
+    if wire.get_u16_le(req, 26u64) != 0u16 {
+        return (STATUS_BAD_LENGTH, .None)
+    }
+
+    let pos: u64 = FACTORY_UPSERT_HDR_BYTES
+    if node_count > (req.len() - pos) / FACTORY_NODE_HDR_BYTES {
+        return (STATUS_BAD_LENGTH, .None)
+    }
+    let nodes: Vec<FactoryNode> = Vec.with_capacity<FactoryNode>(node_count)
+
+    for _ in 0u64..node_count {
+        if pos + FACTORY_NODE_HDR_BYTES > req.len() {
+            return (STATUS_BAD_LENGTH, .None)
+        }
+        let nid: u64 = wire.get_u64_le(req, pos)
+        let rr_offset: u32 = wire.get_u32_le(req, pos + 8u64)
+        let nflags: u8 = req[pos + 12u64]
+        if req[pos + 13u64] != 0u8 || wire.get_u16_le(req, pos + 18u64) != 0u16 {
+            return (STATUS_BAD_LENGTH, .None)
+        }
+        let slot_count: u64 = wire.get_u16_le(req, pos + 14u64).to_u64()
+        let rule_count: u64 = wire.get_u16_le(req, pos + 16u64).to_u64()
+        pos += FACTORY_NODE_HDR_BYTES
+
+        let nd: FactoryNode = FactoryNode.new(nid, nflags)
+        nd.rr_offset = rr_offset
+
+        if slot_count > (req.len() - pos) / FACTORY_SLOT_WIRE_BYTES {
+            return (STATUS_BAD_LENGTH, .None)
+        }
+        for _ in 0u64..slot_count {
+            if wire.get_u32_le(req, pos + 44u64) != 0u32 {
+                return (STATUS_BAD_LENGTH, .None)
+            }
+            nd.slots.push(FactorySlot {
+                slot_id: wire.get_u16_le(req, pos),
+                role: req[pos + 2u64],
+                domain: req[pos + 3u64],
+                meta_id: wire.get_u32_le(req, pos + 4u64),
+                resource_key: wire.get_u64_le(req, pos + 8u64),
+                amount: wire.get_u64_le(req, pos + 16u64),
+                capacity: wire.get_u64_le(req, pos + 24u64),
+                locked_key: wire.get_u64_le(req, pos + 32u64),
+                locked_meta: wire.get_u32_le(req, pos + 40u64),
+            })
+            pos += FACTORY_SLOT_WIRE_BYTES
+        }
+
+        for _ in 0u64..rule_count {
+            if pos + FACTORY_RULE_HDR_BYTES > req.len() {
+                return (STATUS_BAD_LENGTH, .None)
+            }
+            let ct: u32 = wire.get_u32_le(req, pos)
+            let pt: u32 = wire.get_u32_le(req, pos + 4u64)
+            let rflags: u8 = req[pos + 8u64]
+            let in_c: u64 = req[pos + 9u64].to_u64()
+            let out_c: u64 = req[pos + 10u64].to_u64()
+            let tin_c: u64 = req[pos + 11u64].to_u64()
+            let tout_c: u64 = req[pos + 12u64].to_u64()
+            if req[pos + 13u64] != 0u8 || req[pos + 14u64] != 0u8 || req[pos + 15u64] != 0u8 {
+                return (STATUS_BAD_LENGTH, .None)
+            }
+            pos += FACTORY_RULE_HDR_BYTES
+
+            let total_terms: u64 = in_c + out_c + tin_c + tout_c
+            if total_terms > (req.len() - pos) / FACTORY_TERM_WIRE_BYTES {
+                return (STATUS_BAD_LENGTH, .None)
+            }
+            let rule: RecipeRule = RecipeRule.new(ct, pt, rflags)
+            for _ in 0u64..in_c {
+                if wire.get_u16_le(req, pos + 2u64) != 0u16 { return (STATUS_BAD_LENGTH, .None) }
+                rule.inputs.push(RecipeTerm {
+                    slot_idx: wire.get_u16_le(req, pos),
+                    meta_id: wire.get_u32_le(req, pos + 4u64),
+                    resource_key: wire.get_u64_le(req, pos + 8u64),
+                    amount: wire.get_u64_le(req, pos + 16u64),
+                })
+                pos += FACTORY_TERM_WIRE_BYTES
+            }
+            for _ in 0u64..out_c {
+                if wire.get_u16_le(req, pos + 2u64) != 0u16 { return (STATUS_BAD_LENGTH, .None) }
+                rule.outputs.push(RecipeTerm {
+                    slot_idx: wire.get_u16_le(req, pos),
+                    meta_id: wire.get_u32_le(req, pos + 4u64),
+                    resource_key: wire.get_u64_le(req, pos + 8u64),
+                    amount: wire.get_u64_le(req, pos + 16u64),
+                })
+                pos += FACTORY_TERM_WIRE_BYTES
+            }
+            for _ in 0u64..tin_c {
+                if wire.get_u16_le(req, pos + 2u64) != 0u16 { return (STATUS_BAD_LENGTH, .None) }
+                rule.tick_inputs.push(RecipeTerm {
+                    slot_idx: wire.get_u16_le(req, pos),
+                    meta_id: wire.get_u32_le(req, pos + 4u64),
+                    resource_key: wire.get_u64_le(req, pos + 8u64),
+                    amount: wire.get_u64_le(req, pos + 16u64),
+                })
+                pos += FACTORY_TERM_WIRE_BYTES
+            }
+            for _ in 0u64..tout_c {
+                if wire.get_u16_le(req, pos + 2u64) != 0u16 { return (STATUS_BAD_LENGTH, .None) }
+                rule.tick_outputs.push(RecipeTerm {
+                    slot_idx: wire.get_u16_le(req, pos),
+                    meta_id: wire.get_u32_le(req, pos + 4u64),
+                    resource_key: wire.get_u64_le(req, pos + 8u64),
+                    amount: wire.get_u64_le(req, pos + 16u64),
+                })
+                pos += FACTORY_TERM_WIRE_BYTES
+            }
+            nd.rules.push(move rule)
+        }
+        nodes.push(move nd)
+    }
+
+    if edge_count > (req.len() - pos) / FACTORY_EDGE_FIXED_BYTES {
+        return (STATUS_BAD_LENGTH, .None)
+    }
+    let edges: Vec<FactoryEdge> = Vec.with_capacity<FactoryEdge>(edge_count)
+    for _ in 0u64..edge_count {
+        if pos + FACTORY_EDGE_FIXED_BYTES > req.len() {
+            return (STATUS_BAD_LENGTH, .None)
+        }
+        let from_id: u64 = wire.get_u64_le(req, pos)
+        let to_id: u64 = wire.get_u64_le(req, pos + 8u64)
+        let max_rate: u64 = wire.get_u64_le(req, pos + 16u64)
+        let src_mask: u64 = wire.get_u64_le(req, pos + 24u64)
+        let dst_mask: u64 = wire.get_u64_le(req, pos + 32u64)
+        let iv: u32 = wire.get_u32_le(req, pos + 40u64)
+        let ph: u32 = wire.get_u32_le(req, pos + 44u64)
+        let prio: i32 = wire.get_u32_le(req, pos + 48u64).to_i32()
+        let dom: u8 = req[pos + 52u64]
+        let fmode: u8 = req[pos + 53u64]
+        let eflags: u8 = req[pos + 54u64]
+        let fcnt: u64 = req[pos + 55u64].to_u64()
+        pos += FACTORY_EDGE_FIXED_BYTES
+
+        if fcnt > (req.len() - pos) / 8u64 {
+            return (STATUS_BAD_LENGTH, .None)
+        }
+        let fkeys: Vec<u64> = Vec.with_capacity<u64>(fcnt)
+        for _ in 0u64..fcnt {
+            fkeys.push(wire.get_u64_le(req, pos))
+            pos += 8u64
+        }
+        edges.push(FactoryEdge {
+            from_id,
+            to_id,
+            domain: dom,
+            max_rate,
+            interval_ticks: iv,
+            phase_ticks: ph,
+            priority: prio,
+            filter_mode: fmode,
+            filter_keys: move fkeys,
+            src_slot_mask: src_mask,
+            dst_slot_mask: dst_mask,
+            flags: eflags,
+        })
+    }
+
+    if port_count > (req.len() - pos) / FACTORY_PORT_FIXED_BYTES {
+        return (STATUS_BAD_LENGTH, .None)
+    }
+    let ports: Vec<FactoryBoundaryPort> = Vec.with_capacity<FactoryBoundaryPort>(port_count)
+    for _ in 0u64..port_count {
+        if pos + FACTORY_PORT_FIXED_BYTES > req.len() {
+            return (STATUS_BAD_LENGTH, .None)
+        }
+        let node_id: u64 = wire.get_u64_le(req, pos)
+        let dim: i32 = wire.get_u32_le(req, pos + 8u64).to_i32()
+        let x: i32 = wire.get_u32_le(req, pos + 12u64).to_i32()
+        let y: i32 = wire.get_u32_le(req, pos + 16u64).to_i32()
+        let z: i32 = wire.get_u32_le(req, pos + 20u64).to_i32()
+        let max_rate: u64 = wire.get_u64_le(req, pos + 24u64)
+        let slot_mask: u64 = wire.get_u64_le(req, pos + 32u64)
+        let iv: u32 = wire.get_u32_le(req, pos + 40u64)
+        let ph: u32 = wire.get_u32_le(req, pos + 44u64)
+        let prio: i32 = wire.get_u32_le(req, pos + 48u64).to_i32()
+        let face: u8 = req[pos + 52u64]
+        let dir_mask: u8 = req[pos + 53u64]
+        let dom: u8 = req[pos + 54u64]
+        let fmode: u8 = req[pos + 55u64]
+        let fcnt: u64 = req[pos + 56u64].to_u64()
+        if req[pos + 57u64] != 0u8 || req[pos + 58u64] != 0u8 || req[pos + 59u64] != 0u8 {
+            return (STATUS_BAD_LENGTH, .None)
+        }
+        pos += FACTORY_PORT_FIXED_BYTES
+
+        if fcnt > (req.len() - pos) / 8u64 {
+            return (STATUS_BAD_LENGTH, .None)
+        }
+        let fkeys: Vec<u64> = Vec.with_capacity<u64>(fcnt)
+        for _ in 0u64..fcnt {
+            fkeys.push(wire.get_u64_le(req, pos))
+            pos += 8u64
+        }
+        ports.push(FactoryBoundaryPort {
+            node_id,
+            dim,
+            x,
+            y,
+            z,
+            face,
+            dir_mask,
+            domain: dom,
+            max_rate,
+            interval_ticks: iv,
+            phase_ticks: ph,
+            priority: prio,
+            slot_mask,
+            filter_mode: fmode,
+            filter_keys: move fkeys,
+        })
+    }
+
+    if pos != req.len() {
+        return (STATUS_BAD_LENGTH, .None)
+    }
+
+    (
+        STATUS_OK,
+        .Some(FactoryUpsertDecoded {
+            flags,
+            subgraph_id,
+            topology_rev,
+            nodes: move nodes,
+            edges: move edges,
+            ports: move ports,
+        }),
+    )
+}
+
+pub fn encode_factory_upsert_req(
+    subgraph_id: u64,
+    topology_rev: u64,
+    flags: u16,
+    nodes: Vec<FactoryNode>,
+    edges: Vec<FactoryEdge>,
+    ports: Vec<FactoryBoundaryPort>,
+) -> Vec<u8> {
+    if nodes.len() > 0xFFFFu64 || edges.len() > 0xFFFFu64 || ports.len() > 0xFFFFu64 {
+        return []
+    }
+    let total: u64 = FACTORY_UPSERT_HDR_BYTES
+    for ni in 0u64..nodes.len() {
+        if nodes[ni].slots.len() > 0xFFFFu64 || nodes[ni].rules.len() > 0xFFFFu64 {
+            return []
+        }
+        total += FACTORY_NODE_HDR_BYTES + nodes[ni].slots.len() * FACTORY_SLOT_WIRE_BYTES
+        for ri in 0u64..nodes[ni].rules.len() {
+            if nodes[ni].rules[ri].inputs.len() > 255u64
+                || nodes[ni].rules[ri].outputs.len() > 255u64
+                || nodes[ni].rules[ri].tick_inputs.len() > 255u64
+                || nodes[ni].rules[ri].tick_outputs.len() > 255u64
+            {
+                return []
+            }
+            let tc: u64 = nodes[ni].rules[ri].inputs.len()
+                + nodes[ni].rules[ri].outputs.len()
+                + nodes[ni].rules[ri].tick_inputs.len()
+                + nodes[ni].rules[ri].tick_outputs.len()
+            total += FACTORY_RULE_HDR_BYTES + tc * FACTORY_TERM_WIRE_BYTES
+        }
+    }
+    for ei in 0u64..edges.len() {
+        if edges[ei].filter_keys.len() > 255u64 { return [] }
+        total += FACTORY_EDGE_FIXED_BYTES + edges[ei].filter_keys.len() * 8u64
+    }
+    for pi in 0u64..ports.len() {
+        if ports[pi].filter_keys.len() > 255u64 { return [] }
+        total += FACTORY_PORT_FIXED_BYTES + ports[pi].filter_keys.len() * 8u64
+    }
+    if total > SERVICE_MAX_IO_BYTES {
+        return []
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0u64..total { out.push(0u8) }
+    let s: [u8] = out.view_of_mut()
+    wire.put_u16_le(mut s, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut s, 2u64, flags)
+    wire.put_u64_le(mut s, 4u64, subgraph_id)
+    wire.put_u64_le(mut s, 12u64, topology_rev)
+    wire.put_u16_le(mut s, 20u64, nodes.len().to_u16())
+    wire.put_u16_le(mut s, 22u64, edges.len().to_u16())
+    wire.put_u16_le(mut s, 24u64, ports.len().to_u16())
+    wire.put_u16_le(mut s, 26u64, 0u16)
+
+    let pos: u64 = FACTORY_UPSERT_HDR_BYTES
+    for ni in 0u64..nodes.len() {
+        wire.put_u64_le(mut s, pos, nodes[ni].id)
+        wire.put_u32_le(mut s, pos + 8u64, nodes[ni].rr_offset)
+        s[pos + 12u64] = nodes[ni].flags
+        s[pos + 13u64] = 0u8
+        wire.put_u16_le(mut s, pos + 14u64, nodes[ni].slots.len().to_u16())
+        wire.put_u16_le(mut s, pos + 16u64, nodes[ni].rules.len().to_u16())
+        wire.put_u16_le(mut s, pos + 18u64, 0u16)
+        pos += FACTORY_NODE_HDR_BYTES
+
+        for si in 0u64..nodes[ni].slots.len() {
+            let sl: FactorySlot = nodes[ni].slots[si]
+            wire.put_u16_le(mut s, pos, sl.slot_id)
+            s[pos + 2u64] = sl.role
+            s[pos + 3u64] = sl.domain
+            wire.put_u32_le(mut s, pos + 4u64, sl.meta_id)
+            wire.put_u64_le(mut s, pos + 8u64, sl.resource_key)
+            wire.put_u64_le(mut s, pos + 16u64, sl.amount)
+            wire.put_u64_le(mut s, pos + 24u64, sl.capacity)
+            wire.put_u64_le(mut s, pos + 32u64, sl.locked_key)
+            wire.put_u32_le(mut s, pos + 40u64, sl.locked_meta)
+            wire.put_u32_le(mut s, pos + 44u64, 0u32)
+            pos += FACTORY_SLOT_WIRE_BYTES
+        }
+
+        for ri in 0u64..nodes[ni].rules.len() {
+            wire.put_u32_le(mut s, pos, nodes[ni].rules[ri].cycle_ticks)
+            wire.put_u32_le(mut s, pos + 4u64, nodes[ni].rules[ri].progress_ticks)
+            s[pos + 8u64] = nodes[ni].rules[ri].flags
+            s[pos + 9u64] = nodes[ni].rules[ri].inputs.len().to_u8()
+            s[pos + 10u64] = nodes[ni].rules[ri].outputs.len().to_u8()
+            s[pos + 11u64] = nodes[ni].rules[ri].tick_inputs.len().to_u8()
+            s[pos + 12u64] = nodes[ni].rules[ri].tick_outputs.len().to_u8()
+            s[pos + 13u64] = 0u8
+            s[pos + 14u64] = 0u8
+            s[pos + 15u64] = 0u8
+            pos += FACTORY_RULE_HDR_BYTES
+
+            for k in 0u64..nodes[ni].rules[ri].inputs.len() {
+                let t: RecipeTerm = nodes[ni].rules[ri].inputs[k]
+                wire.put_u16_le(mut s, pos, t.slot_idx)
+                wire.put_u16_le(mut s, pos + 2u64, 0u16)
+                wire.put_u32_le(mut s, pos + 4u64, t.meta_id)
+                wire.put_u64_le(mut s, pos + 8u64, t.resource_key)
+                wire.put_u64_le(mut s, pos + 16u64, t.amount)
+                pos += FACTORY_TERM_WIRE_BYTES
+            }
+            for k in 0u64..nodes[ni].rules[ri].outputs.len() {
+                let t: RecipeTerm = nodes[ni].rules[ri].outputs[k]
+                wire.put_u16_le(mut s, pos, t.slot_idx)
+                wire.put_u16_le(mut s, pos + 2u64, 0u16)
+                wire.put_u32_le(mut s, pos + 4u64, t.meta_id)
+                wire.put_u64_le(mut s, pos + 8u64, t.resource_key)
+                wire.put_u64_le(mut s, pos + 16u64, t.amount)
+                pos += FACTORY_TERM_WIRE_BYTES
+            }
+            for k in 0u64..nodes[ni].rules[ri].tick_inputs.len() {
+                let t: RecipeTerm = nodes[ni].rules[ri].tick_inputs[k]
+                wire.put_u16_le(mut s, pos, t.slot_idx)
+                wire.put_u16_le(mut s, pos + 2u64, 0u16)
+                wire.put_u32_le(mut s, pos + 4u64, t.meta_id)
+                wire.put_u64_le(mut s, pos + 8u64, t.resource_key)
+                wire.put_u64_le(mut s, pos + 16u64, t.amount)
+                pos += FACTORY_TERM_WIRE_BYTES
+            }
+            for k in 0u64..nodes[ni].rules[ri].tick_outputs.len() {
+                let t: RecipeTerm = nodes[ni].rules[ri].tick_outputs[k]
+                wire.put_u16_le(mut s, pos, t.slot_idx)
+                wire.put_u16_le(mut s, pos + 2u64, 0u16)
+                wire.put_u32_le(mut s, pos + 4u64, t.meta_id)
+                wire.put_u64_le(mut s, pos + 8u64, t.resource_key)
+                wire.put_u64_le(mut s, pos + 16u64, t.amount)
+                pos += FACTORY_TERM_WIRE_BYTES
+            }
+        }
+    }
+
+    for ei in 0u64..edges.len() {
+        wire.put_u64_le(mut s, pos, edges[ei].from_id)
+        wire.put_u64_le(mut s, pos + 8u64, edges[ei].to_id)
+        wire.put_u64_le(mut s, pos + 16u64, edges[ei].max_rate)
+        wire.put_u64_le(mut s, pos + 24u64, edges[ei].src_slot_mask)
+        wire.put_u64_le(mut s, pos + 32u64, edges[ei].dst_slot_mask)
+        wire.put_u32_le(mut s, pos + 40u64, edges[ei].interval_ticks)
+        wire.put_u32_le(mut s, pos + 44u64, edges[ei].phase_ticks)
+        wire.put_u32_le(mut s, pos + 48u64, edges[ei].priority.to_u32())
+        s[pos + 52u64] = edges[ei].domain
+        s[pos + 53u64] = edges[ei].filter_mode
+        s[pos + 54u64] = edges[ei].flags
+        s[pos + 55u64] = edges[ei].filter_keys.len().to_u8()
+        pos += FACTORY_EDGE_FIXED_BYTES
+        for ki in 0u64..edges[ei].filter_keys.len() {
+            wire.put_u64_le(mut s, pos, edges[ei].filter_keys[ki])
+            pos += 8u64
+        }
+    }
+
+    for pi in 0u64..ports.len() {
+        wire.put_u64_le(mut s, pos, ports[pi].node_id)
+        wire.put_u32_le(mut s, pos + 8u64, ports[pi].dim.to_u32())
+        wire.put_u32_le(mut s, pos + 12u64, ports[pi].x.to_u32())
+        wire.put_u32_le(mut s, pos + 16u64, ports[pi].y.to_u32())
+        wire.put_u32_le(mut s, pos + 20u64, ports[pi].z.to_u32())
+        wire.put_u64_le(mut s, pos + 24u64, ports[pi].max_rate)
+        wire.put_u64_le(mut s, pos + 32u64, ports[pi].slot_mask)
+        wire.put_u32_le(mut s, pos + 40u64, ports[pi].interval_ticks)
+        wire.put_u32_le(mut s, pos + 44u64, ports[pi].phase_ticks)
+        wire.put_u32_le(mut s, pos + 48u64, ports[pi].priority.to_u32())
+        s[pos + 52u64] = ports[pi].face
+        s[pos + 53u64] = ports[pi].dir_mask
+        s[pos + 54u64] = ports[pi].domain
+        s[pos + 55u64] = ports[pi].filter_mode
+        s[pos + 56u64] = ports[pi].filter_keys.len().to_u8()
+        s[pos + 57u64] = 0u8
+        s[pos + 58u64] = 0u8
+        s[pos + 59u64] = 0u8
+        pos += FACTORY_PORT_FIXED_BYTES
+        for ki in 0u64..ports[pi].filter_keys.len() {
+            wire.put_u64_le(mut s, pos, ports[pi].filter_keys[ki])
+            pos += 8u64
+        }
+    }
+    out
+}
+
+pub fn factory_settle_hdr_vec(
+    status: u16,
+    settle_flags: u8,
+    tick_flags: u8,
+    settled_world_tick: u64,
+    simulated_ticks: u64,
+    settlement_seq: u64,
+    events_executed: u32,
+    peer_links: u16,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(FACTORY_SETTLE_RESP_HDR_BYTES)
+    for _ in 0u64..FACTORY_SETTLE_RESP_HDR_BYTES { out.push(0u8) }
+    let s: [u8] = out.view_of_mut()
+    wire.put_u16_le(mut s, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut s, 2u64, status)
+    wire.put_u16_le(mut s, 4u64, 0u16)
+    wire.put_u16_le(mut s, 6u64, 0u16)
+    wire.put_u16_le(mut s, 8u64, 0u16)
+    s[10u64] = settle_flags
+    s[11u64] = tick_flags
+    wire.put_u64_le(mut s, 12u64, settled_world_tick)
+    wire.put_u64_le(mut s, 20u64, simulated_ticks)
+    wire.put_u64_le(mut s, 28u64, settlement_seq)
+    wire.put_u32_le(mut s, 36u64, events_executed)
+    wire.put_u16_le(mut s, 40u64, peer_links)
+    out
+}
+
+pub fn encode_factory_settle_resp(
+    outcome: FactorySettleOutcome,
+    tick_flags: u8,
+    settlement_seq: u64,
+) -> Vec<u8> {
+    let dn: u64 = outcome.port_deltas.len()
+    let en: u64 = outcome.edge_phases.len()
+    let nn: u64 = outcome.nodes.len()
+    let total: u64 = FACTORY_SETTLE_RESP_HDR_BYTES
+        + dn * FACTORY_DELTA_WIRE_BYTES
+        + en * 4u64
+    for ni in 0u64..nn {
+        total += FACTORY_SETTLED_NODE_HDR_BYTES
+            + outcome.nodes[ni].slots.len() * FACTORY_SETTLED_SLOT_WIRE_BYTES
+            + outcome.nodes[ni].rules.len() * 4u64
+    }
+    if total > SERVICE_MAX_IO_BYTES {
+        return factory_settle_hdr_vec(
+            STATUS_OVER_LIMIT,
+            0u8,
+            tick_flags,
+            outcome.settled_world_tick,
+            outcome.simulated_ticks,
+            settlement_seq,
+            outcome.events_executed,
+            outcome.peer_links,
+        )
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0u64..total { out.push(0u8) }
+    let s: [u8] = out.view_of_mut()
+    let sflags: u8 = (if outcome.completed { SETTLE_RESP_FLAG_COMPLETED } else { 0u8 })
+        | (if outcome.stalled { SETTLE_RESP_FLAG_STALLED } else { 0u8 })
+        | (if outcome.cross_mod_active { SETTLE_RESP_FLAG_CROSS_MOD_ACTIVE } else { 0u8 })
+    wire.put_u16_le(mut s, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut s, 2u64, STATUS_OK)
+    wire.put_u16_le(mut s, 4u64, nn.to_u16())
+    wire.put_u16_le(mut s, 6u64, dn.to_u16())
+    wire.put_u16_le(mut s, 8u64, en.to_u16())
+    s[10u64] = sflags
+    s[11u64] = tick_flags
+    wire.put_u64_le(mut s, 12u64, outcome.settled_world_tick)
+    wire.put_u64_le(mut s, 20u64, outcome.simulated_ticks)
+    wire.put_u64_le(mut s, 28u64, settlement_seq)
+    wire.put_u32_le(mut s, 36u64, outcome.events_executed)
+    wire.put_u16_le(mut s, 40u64, outcome.peer_links)
+
+    let pos: u64 = FACTORY_SETTLE_RESP_HDR_BYTES
+    for di in 0u64..dn {
+        let pd: PortDelta = outcome.port_deltas[di]
+        s[pos] = pd.res.domain
+        wire.put_u32_le(mut s, pos + 4u64, pd.res.meta_id)
+        wire.put_u64_le(mut s, pos + 8u64, pd.res.resource_key)
+        wire.put_u64_le(mut s, pos + 16u64, pd.net_delta.to_u64())
+        pos += FACTORY_DELTA_WIRE_BYTES
+    }
+    for ei in 0u64..en {
+        wire.put_u32_le(mut s, pos, outcome.edge_phases[ei])
+        pos += 4u64
+    }
+    for ni in 0u64..nn {
+        wire.put_u64_le(mut s, pos, outcome.nodes[ni].id)
+        wire.put_u32_le(mut s, pos + 8u64, outcome.nodes[ni].rr_offset)
+        wire.put_u16_le(mut s, pos + 12u64, outcome.nodes[ni].slots.len().to_u16())
+        wire.put_u16_le(mut s, pos + 14u64, outcome.nodes[ni].rules.len().to_u16())
+        pos += FACTORY_SETTLED_NODE_HDR_BYTES
+        for si in 0u64..outcome.nodes[ni].slots.len() {
+            let sl: FactorySlot = outcome.nodes[ni].slots[si]
+            wire.put_u16_le(mut s, pos, sl.slot_id)
+            s[pos + 2u64] = sl.domain
+            s[pos + 3u64] = 0u8
+            wire.put_u32_le(mut s, pos + 4u64, sl.meta_id)
+            wire.put_u64_le(mut s, pos + 8u64, sl.resource_key)
+            wire.put_u64_le(mut s, pos + 16u64, sl.amount)
+            pos += FACTORY_SETTLED_SLOT_WIRE_BYTES
+        }
+        for ri in 0u64..outcome.nodes[ni].rules.len() {
+            wire.put_u32_le(mut s, pos, outcome.nodes[ni].rules[ri].progress_ticks)
+            pos += 4u64
+        }
+    }
+    out
+}
+
+pub fn encode_factory_live_tap_req(mut dst: [u8], flags: u16, r: LiveTapReq) -> bool {
+    if dst.len() < FACTORY_LIVE_TAP_REQ_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, flags)
+    dst[4u64] = r.tap_mode
+    dst[5u64] = r.face
+    dst[6u64] = r.domain
+    dst[7u64] = 0u8
+    wire.put_u32_le(mut dst, 8u64, r.dim.to_u32())
+    wire.put_u32_le(mut dst, 12u64, r.x.to_u32())
+    wire.put_u32_le(mut dst, 16u64, r.y.to_u32())
+    wire.put_u32_le(mut dst, 20u64, r.z.to_u32())
+    wire.put_u64_le(mut dst, 24u64, r.resource_key)
+    wire.put_u32_le(mut dst, 32u64, r.meta_id)
+    wire.put_u32_le(mut dst, 36u64, r.max_events)
+    wire.put_u64_le(mut dst, 40u64, r.want_amount)
+    wire.put_u64_le(mut dst, 48u64, r.max_offscreen_ticks)
+    true
+}
+
+pub fn decode_factory_live_tap_req(src: [u8]) -> (u16, u16, LiveTapReq) {
+    let empty: LiveTapReq = LiveTapReq {
+        tap_mode: 0u8,
+        face: 0u8,
+        domain: 0u8,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        resource_key: 0u64,
+        meta_id: 0u32,
+        want_amount: 0u64,
+        max_offscreen_ticks: 0u64,
+        max_events: 0u32,
+    }
+    if src.len() != FACTORY_LIVE_TAP_REQ_BYTES {
+        return (STATUS_BAD_LENGTH, 0u16, empty)
+    }
+    if wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+        return (STATUS_BAD_VERSION, 0u16, empty)
+    }
+    let flags: u16 = wire.get_u16_le(src, 2u64)
+    if (flags & SETTLE_FLAG_RESPECT_FREEZE) != flags || src[7u64] != 0u8 {
+        return (STATUS_BAD_LENGTH, 0u16, empty)
+    }
+    (
+        STATUS_OK,
+        flags,
+        LiveTapReq {
+            tap_mode: src[4u64],
+            face: src[5u64],
+            domain: src[6u64],
+            dim: wire.get_u32_le(src, 8u64).to_i32(),
+            x: wire.get_u32_le(src, 12u64).to_i32(),
+            y: wire.get_u32_le(src, 16u64).to_i32(),
+            z: wire.get_u32_le(src, 20u64).to_i32(),
+            resource_key: wire.get_u64_le(src, 24u64),
+            meta_id: wire.get_u32_le(src, 32u64),
+            max_events: wire.get_u32_le(src, 36u64),
+            want_amount: wire.get_u64_le(src, 40u64),
+            max_offscreen_ticks: wire.get_u64_le(src, 48u64),
+        },
+    )
+}
+
+pub fn encode_factory_live_tap_resp(o: LiveTapOutcome, tick_flags: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(FACTORY_LIVE_TAP_RESP_BYTES)
+    for _ in 0u64..FACTORY_LIVE_TAP_RESP_BYTES { out.push(0u8) }
+    let s: [u8] = out.view_of_mut()
+    wire.put_u16_le(mut s, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut s, 2u64, o.status)
+    s[4u64] = if o.peer_found { LIVE_TAP_RESP_FLAG_PEER_FOUND } else { 0u8 }
+    s[5u64] = tick_flags
+    s[6u64] = o.moved_domain
+    s[7u64] = 0u8
+    wire.put_u64_le(mut s, 8u64, o.settled_world_tick)
+    wire.put_u64_le(mut s, 16u64, o.moved_resource_key)
+    wire.put_u32_le(mut s, 24u64, o.moved_meta_id)
+    wire.put_u32_le(mut s, 28u64, o.events_executed)
+    wire.put_u64_le(mut s, 32u64, o.moved_amount)
+    wire.put_u64_le(mut s, 40u64, o.peer_remaining)
+    out
+}

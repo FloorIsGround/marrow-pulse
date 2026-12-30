@@ -1,0 +1,9 @@
+Package {
+    name: "pulse_client"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "wire", caps: [] },
+        Dep { name: "marrow", caps: [] },
+    ]
+}

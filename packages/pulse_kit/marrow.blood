@@ -1,7 +1,7 @@
 Kit {
     id: "pulse-kit"
     name: "Pulse Kit"
-    version: "0.1.1"
+    version: "0.2.0"
     description: "Drop-in Marrow host adapter connecting SimTickLedger to pulse-governor, WorldRead.server_tick_state, and WorldRead.player_tracks_chunk with zero hook slots."
     license: "MIT"
     authors: ["FloorIsGround"]
@@ -17,6 +17,6 @@ Kit {
         "pulse_kit.is_chunk_observed",
     ]
     deps: [
-        Dep { id: "pulse-core", req: "^0.1.0" },
+        Dep { id: "pulse-core", req: "^0.2.0" },
     ]
 }

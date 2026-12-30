@@ -1,0 +1,1086 @@
+namespace pulse_client
+
+// Lightweight, zero-dependency Marrow client helper for Pulse (`pulse.sim.v1`).
+//
+// Mods can either import `pulse-client` as a Marrow Kit (`deps: [Dep { id: "pulse-client", req: "^0.2.0" }]`)
+// or copy this single MIT file directly into their mod while keeping `optional_deps: ["pulse"]`.
+// Replaces ~450-650 lines of hand-rolled wire codecs and settle/break guards with ~5 calls.
+
+pub const PULSE_SERVICE_V1: str = "pulse.sim.v1"
+pub const PROTO_VERSION: u16 = 1u16
+
+pub const OP_PING_STATUS: u16 = 1u16
+pub const OP_WORLD_CLOCK: u16 = 6u16
+pub const OP_FACTORY_SUBGRAPH_UPSERT: u16 = 13u16
+pub const OP_FACTORY_SUBGRAPH_SETTLE: u16 = 14u16
+pub const OP_FACTORY_SUBGRAPH_REMOVE: u16 = 15u16
+pub const OP_FACTORY_LIVE_TAP: u16 = 16u16
+
+pub const STATUS_OK: u16 = 0u16
+
+pub const FEAT_PERSISTED_WORLD_CLOCK: u16 = 1u16 << 4u16
+pub const FEAT_SHARED_PORT_ISLANDS: u16 = 1u16 << 6u16
+pub const FEAT_TYPED_FACTORY_ISLANDS: u16 = 1u16 << 7u16
+pub const FEAT_LIVE_BOUNDARY_TAP: u16 = 1u16 << 8u16
+
+pub const PORT_FACE_CHANNEL: u8 = 255u8
+pub const TAP_MODE_EXTRACT: u8 = 0u8
+pub const TAP_MODE_INSERT: u8 = 1u8
+pub const LIVE_TAP_RESP_FLAG_PEER_FOUND: u8 = 1u8 << 0u8
+
+pub const ISLAND_FLAG_OFFSCREEN_ELIGIBLE: u16 = 1u16 << 0u16
+pub const SETTLE_FLAG_RESPECT_FREEZE: u16 = 1u16 << 0u16
+pub const SETTLE_FLAG_DETACH: u16 = 1u16 << 1u16
+pub const SETTLE_FLAG_CLAIM_ONLY: u16 = 1u16 << 2u16
+pub const REMOVE_FLAG_SETTLE_PEERS: u16 = 1u16 << 0u16
+
+pub const RESP_FLAG_COMPLETED: u8 = 1u8 << 0u8
+pub const RESP_FLAG_STALLED: u8 = 1u8 << 1u8
+pub const RESP_FLAG_CROSS_MOD_ACTIVE: u8 = 1u8 << 2u8
+
+pub const CLOCK_FLAG_PERSISTED_LOADED: u8 = 1u8 << 0u8
+pub const CLOCK_FLAG_RUNS_NORMALLY: u8 = 1u8 << 1u8
+pub const TICK_FLAG_FROZEN: u8 = 1u8 << 0u8
+
+/// Marrow `PortBus`-aligned domains.
+pub const DOMAIN_ITEM: u8 = 0u8
+pub const DOMAIN_FLUID: u8 = 1u8
+pub const DOMAIN_ENERGY: u8 = 2u8
+pub const DOMAIN_CHEMICAL: u8 = 3u8
+pub const DOMAIN_HEAT: u8 = 4u8
+pub const DOMAIN_INTERNAL: u8 = 255u8
+
+pub const RES_ENERGY: u64 = 1u64
+pub const RES_HEAT: u64 = 2u64
+
+pub const SLOT_STORAGE: u8 = 0u8
+pub const SLOT_INPUT: u8 = 1u8
+pub const SLOT_OUTPUT: u8 = 2u8
+pub const SLOT_FUEL: u8 = 3u8
+pub const SLOT_ENERGY: u8 = 4u8
+pub const SLOT_INTERNAL: u8 = 5u8
+
+pub const NODE_ENABLED: u8 = 1u8 << 0u8
+pub const NODE_EXTERNAL_BOUNDARY: u8 = 1u8 << 1u8
+pub const NODE_ROUND_ROBIN_OUT: u8 = 1u8 << 2u8
+
+pub const RULE_ENABLED: u8 = 1u8 << 0u8
+pub const RULE_WHEN_OUTPUT_EMPTY: u8 = 1u8 << 1u8
+pub const RULE_REQUIRE_NEXT_READY: u8 = 1u8 << 2u8
+pub const RULE_DECAY_TICK_INPUT: u8 = 1u8 << 3u8
+
+pub const FILTER_NONE: u8 = 0u8
+pub const FILTER_WHITELIST: u8 = 1u8
+pub const FILTER_BLACKLIST: u8 = 2u8
+
+pub const EDGE_ENABLED: u8 = 1u8 << 0u8
+
+pub const PORT_SEND: u8 = 1u8 << 0u8
+pub const PORT_RECEIVE: u8 = 1u8 << 1u8
+pub const PORT_BOTH: u8 = PORT_SEND | PORT_RECEIVE
+
+pub const SERVICE_MAX_IO_BYTES: u64 = 262_144u64
+
+@derive(Copy, Eq)
+pub struct PulseClock {
+    pub world_epoch: u64
+    pub world_sim_tick: u64
+    pub settlement_seq: u64
+    pub clock_flags: u8
+    pub tick_flags: u8
+}
+
+pub fn PulseClock.runs_normally(c: PulseClock) -> bool {
+    (c.clock_flags & CLOCK_FLAG_RUNS_NORMALLY) != 0u8 && (c.tick_flags & TICK_FLAG_FROZEN) == 0u8
+}
+
+@derive(Copy, Eq)
+pub struct PulseParkReceipt {
+    pub world_sim_tick: u64
+    pub applied_count: u32
+    pub stitched_links: u16
+}
+
+@derive(Copy, Eq)
+pub struct PulseLiveTapReceipt {
+    pub status: u16
+    pub peer_found: bool
+    pub tick_flags: u8
+    pub settled_world_tick: u64
+    pub moved_domain: u8
+    pub moved_resource_key: u64
+    pub moved_meta_id: u32
+    pub moved_amount: u64
+    pub peer_remaining: u64
+    pub events_executed: u32
+}
+
+@derive(Copy, Eq)
+pub struct PulsePortDelta {
+    pub domain: u8
+    pub meta_id: u32
+    pub resource_key: u64
+    pub net_delta: i64
+}
+
+@derive(Copy, Eq)
+pub struct PulseSettledSlot {
+    pub slot_id: u16
+    pub domain: u8
+    pub meta_id: u32
+    pub resource_key: u64
+    pub amount: u64
+}
+
+pub struct PulseSettledNode {
+    pub id: u64
+    pub rr_offset: u32
+    pub slots: Vec<PulseSettledSlot>
+    pub rule_progress: Vec<u32>
+}
+
+pub struct PulseFactoryReceipt {
+    pub status: u16
+    pub completed: bool
+    pub stalled: bool
+    pub cross_mod_active: bool
+    pub tick_flags: u8
+    pub settled_world_tick: u64
+    pub simulated_ticks: u64
+    pub settlement_seq: u64
+    pub events_executed: u32
+    pub peer_links: u16
+    pub port_deltas: Vec<PulsePortDelta>
+    pub edge_phases: Vec<u32>
+    pub nodes: Vec<PulseSettledNode>
+}
+
+/// Returns the signed boundary net delta for `(domain, resource_key, meta_id)` in this receipt (`0` if absent).
+pub fn PulseFactoryReceipt.delta_of(r: PulseFactoryReceipt, domain: u8, resource_key: u64, meta_id: u32) -> i64 {
+    let eff_k: u64 = if domain == DOMAIN_ENERGY {
+        RES_ENERGY
+    } else if domain == DOMAIN_HEAT {
+        RES_HEAT
+    } else {
+        resource_key
+    }
+    let eff_m: u32 = if domain == DOMAIN_ENERGY || domain == DOMAIN_HEAT { 0u32 } else { meta_id }
+    for i in 0u64..r.port_deltas.len() {
+        let d: PulsePortDelta = r.port_deltas[i]
+        if d.domain == domain && d.resource_key == eff_k && d.meta_id == eff_m {
+            return d.net_delta
+        }
+    }
+    0i64
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic Declarative Subgraph Builder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct BuilderSlot {
+    priv slot_id: u16
+    priv role: u8
+    priv domain: u8
+    priv meta_id: u32
+    priv resource_key: u64
+    priv amount: u64
+    priv capacity: u64
+    priv locked_key: u64
+    priv locked_meta: u32
+}
+
+@derive(Copy, Eq)
+priv struct BuilderTerm {
+    priv slot_idx: u16
+    priv meta_id: u32
+    priv resource_key: u64
+    priv amount: u64
+}
+
+priv struct BuilderRule {
+    priv cycle_ticks: u32
+    priv progress_ticks: u32
+    priv flags: u8
+    priv inputs: Vec<BuilderTerm>
+    priv outputs: Vec<BuilderTerm>
+    priv tick_inputs: Vec<BuilderTerm>
+    priv tick_outputs: Vec<BuilderTerm>
+}
+
+priv struct BuilderNode {
+    priv id: u64
+    priv rr_offset: u32
+    priv flags: u8
+    priv slots: Vec<BuilderSlot>
+    priv rules: Vec<BuilderRule>
+}
+
+priv struct BuilderEdge {
+    priv from_id: u64
+    priv to_id: u64
+    priv max_rate: u64
+    priv src_slot_mask: u64
+    priv dst_slot_mask: u64
+    priv interval_ticks: u32
+    priv phase_ticks: u32
+    priv priority: i32
+    priv domain: u8
+    priv filter_mode: u8
+    priv flags: u8
+    priv filter_keys: Vec<u64>
+}
+
+priv struct BuilderPort {
+    priv node_id: u64
+    priv dim: i32
+    priv x: i32
+    priv y: i32
+    priv z: i32
+    priv max_rate: u64
+    priv slot_mask: u64
+    priv interval_ticks: u32
+    priv phase_ticks: u32
+    priv priority: i32
+    priv face: u8
+    priv dir_mask: u8
+    priv domain: u8
+    priv filter_mode: u8
+    priv filter_keys: Vec<u64>
+}
+
+/// Declarative builder for a Pulse `op13` multi-resource `FactorySubgraph`.
+pub struct FactoryBuilder {
+    pub subgraph_id: u64
+    pub topology_rev: u64
+    pub flags: u16
+    priv nodes: Vec<BuilderNode>
+    priv edges: Vec<BuilderEdge>
+    priv ports: Vec<BuilderPort>
+}
+
+pub fn FactoryBuilder.new(subgraph_id: u64, topology_rev: u64) -> FactoryBuilder {
+    FactoryBuilder {
+        subgraph_id,
+        topology_rev,
+        flags: ISLAND_FLAG_OFFSCREEN_ELIGIBLE,
+        nodes: Vec.new<BuilderNode>(),
+        edges: Vec.new<BuilderEdge>(),
+        ports: Vec.new<BuilderPort>(),
+    }
+}
+
+/// Adds a node and returns its local builder index `ni`.
+pub fn FactoryBuilder.add_node(mut b: FactoryBuilder, id: u64, flags: u8) -> u64 {
+    let idx: u64 = b.nodes.len()
+    b.nodes.push(BuilderNode {
+        id,
+        rr_offset: 0u32,
+        flags,
+        slots: Vec.new<BuilderSlot>(),
+        rules: Vec.new<BuilderRule>(),
+    })
+    idx
+}
+
+pub fn FactoryBuilder.set_node_rr_offset(mut b: FactoryBuilder, ni: u64, rr_offset: u32) {
+    if ni < b.nodes.len() {
+        b.nodes[ni].rr_offset = rr_offset
+    }
+}
+
+pub fn FactoryBuilder.add_slot(
+    mut b: FactoryBuilder,
+    ni: u64,
+    slot_id: u16,
+    role: u8,
+    domain: u8,
+    resource_key: u64,
+    meta_id: u32,
+    amount: u64,
+    capacity: u64,
+) -> u16 {
+    let idx: u16 = b.nodes[ni].slots.len().to_u16()
+    b.nodes[ni].slots.push(BuilderSlot {
+        slot_id,
+        role,
+        domain,
+        meta_id,
+        resource_key,
+        amount,
+        capacity,
+        locked_key: 0u64,
+        locked_meta: 0u32,
+    })
+    idx
+}
+
+pub fn FactoryBuilder.add_locked_slot(
+    mut b: FactoryBuilder,
+    ni: u64,
+    slot_id: u16,
+    role: u8,
+    domain: u8,
+    locked_key: u64,
+    locked_meta: u32,
+    amount: u64,
+    capacity: u64,
+) -> u16 {
+    let idx: u16 = b.nodes[ni].slots.len().to_u16()
+    b.nodes[ni].slots.push(BuilderSlot {
+        slot_id,
+        role,
+        domain,
+        meta_id: locked_meta,
+        resource_key: locked_key,
+        amount,
+        capacity,
+        locked_key,
+        locked_meta,
+    })
+    idx
+}
+
+pub fn FactoryBuilder.add_rule(mut b: FactoryBuilder, ni: u64, cycle_ticks: u32, progress_ticks: u32, flags: u8) -> u64 {
+    let ri: u64 = b.nodes[ni].rules.len()
+    b.nodes[ni].rules.push(BuilderRule {
+        cycle_ticks,
+        progress_ticks,
+        flags,
+        inputs: Vec.new<BuilderTerm>(),
+        outputs: Vec.new<BuilderTerm>(),
+        tick_inputs: Vec.new<BuilderTerm>(),
+        tick_outputs: Vec.new<BuilderTerm>(),
+    })
+    ri
+}
+
+pub fn FactoryBuilder.rule_input(mut b: FactoryBuilder, ni: u64, ri: u64, slot_idx: u16, key: u64, meta: u32, amount: u64) {
+    b.nodes[ni].rules[ri].inputs.push(BuilderTerm { slot_idx, meta_id: meta, resource_key: key, amount })
+}
+
+pub fn FactoryBuilder.rule_output(mut b: FactoryBuilder, ni: u64, ri: u64, slot_idx: u16, key: u64, meta: u32, amount: u64) {
+    b.nodes[ni].rules[ri].outputs.push(BuilderTerm { slot_idx, meta_id: meta, resource_key: key, amount })
+}
+
+pub fn FactoryBuilder.rule_tick_input(mut b: FactoryBuilder, ni: u64, ri: u64, slot_idx: u16, key: u64, meta: u32, amount: u64) {
+    b.nodes[ni].rules[ri].tick_inputs.push(BuilderTerm { slot_idx, meta_id: meta, resource_key: key, amount })
+}
+
+pub fn FactoryBuilder.rule_tick_output(mut b: FactoryBuilder, ni: u64, ri: u64, slot_idx: u16, key: u64, meta: u32, amount: u64) {
+    b.nodes[ni].rules[ri].tick_outputs.push(BuilderTerm { slot_idx, meta_id: meta, resource_key: key, amount })
+}
+
+pub fn FactoryBuilder.add_edge(
+    mut b: FactoryBuilder,
+    from_id: u64,
+    to_id: u64,
+    domain: u8,
+    max_rate: u64,
+    interval_ticks: u32,
+    phase_ticks: u32,
+    priority: i32,
+) -> u64 {
+    let ei: u64 = b.edges.len()
+    b.edges.push(BuilderEdge {
+        from_id,
+        to_id,
+        max_rate,
+        src_slot_mask: 0u64,
+        dst_slot_mask: 0u64,
+        interval_ticks,
+        phase_ticks,
+        priority,
+        domain,
+        filter_mode: FILTER_NONE,
+        flags: EDGE_ENABLED,
+        filter_keys: Vec.new<u64>(),
+    })
+    ei
+}
+
+pub fn FactoryBuilder.set_edge_masks(mut b: FactoryBuilder, ei: u64, src_mask: u64, dst_mask: u64) {
+    if ei < b.edges.len() {
+        b.edges[ei].src_slot_mask = src_mask
+        b.edges[ei].dst_slot_mask = dst_mask
+    }
+}
+
+pub fn FactoryBuilder.set_edge_filter(mut b: FactoryBuilder, ei: u64, filter_mode: u8, keys: [u64]) {
+    if ei < b.edges.len() {
+        b.edges[ei].filter_mode = filter_mode
+        b.edges[ei].filter_keys.clear()
+        for i in 0u64..keys.len() {
+            b.edges[ei].filter_keys.push(keys[i])
+        }
+    }
+}
+
+pub fn FactoryBuilder.add_port(
+    mut b: FactoryBuilder,
+    node_id: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    dir_mask: u8,
+    domain: u8,
+    max_rate: u64,
+) -> u64 {
+    let pi: u64 = b.ports.len()
+    b.ports.push(BuilderPort {
+        node_id,
+        dim,
+        x,
+        y,
+        z,
+        max_rate,
+        slot_mask: 0u64,
+        interval_ticks: 1u32,
+        phase_ticks: 0u32,
+        priority: 0i32,
+        face,
+        dir_mask,
+        domain,
+        filter_mode: FILTER_NONE,
+        filter_keys: Vec.new<u64>(),
+    })
+    pi
+}
+
+pub fn FactoryBuilder.set_port_timing(mut b: FactoryBuilder, pi: u64, interval_ticks: u32, phase_ticks: u32, priority: i32) {
+    if pi < b.ports.len() {
+        b.ports[pi].interval_ticks = interval_ticks
+        b.ports[pi].phase_ticks = phase_ticks
+        b.ports[pi].priority = priority
+    }
+}
+
+pub fn FactoryBuilder.set_port_slot_mask(mut b: FactoryBuilder, pi: u64, slot_mask: u64) {
+    if pi < b.ports.len() {
+        b.ports[pi].slot_mask = slot_mask
+    }
+}
+
+pub fn FactoryBuilder.set_port_filter(mut b: FactoryBuilder, pi: u64, filter_mode: u8, keys: [u64]) {
+    if pi < b.ports.len() {
+        b.ports[pi].filter_mode = filter_mode
+        b.ports[pi].filter_keys.clear()
+        for i in 0u64..keys.len() {
+            b.ports[pi].filter_keys.push(keys[i])
+        }
+    }
+}
+
+/// Adds a wireless / cross-dimensional logical channel port (`face = PORT_FACE_CHANNEL`).
+pub fn FactoryBuilder.add_channel_port(
+    mut b: FactoryBuilder,
+    node_id: u64,
+    channel_ns: u64,
+    channel_id: u64,
+    dir_mask: u8,
+    domain: u8,
+    max_rate: u64,
+) -> u64 {
+    b.add_port(
+        node_id,
+        (channel_id & 0xFFFF_FFFFu64).to_i32(),
+        (channel_ns & 0xFFFF_FFFFu64).to_i32(),
+        ((channel_ns >> 32u64) & 0xFFFF_FFFFu64).to_i32(),
+        ((channel_id >> 32u64) & 0xFFFF_FFFFu64).to_i32(),
+        PORT_FACE_CHANNEL,
+        dir_mask,
+        domain,
+        max_rate,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Wire Codecs (matches Pulse `op13` / `op14` / `op15` byte-for-byte)
+// ---------------------------------------------------------------------------
+
+pub fn encode_factory_upsert(b: FactoryBuilder) -> Option<Vec<u8>> {
+    if b.nodes.len() > 0xFFFFu64 || b.edges.len() > 0xFFFFu64 || b.ports.len() > 0xFFFFu64 {
+        return .None
+    }
+    let total: u64 = 28u64
+    for ni in 0u64..b.nodes.len() {
+        if b.nodes[ni].slots.len() > 0xFFFFu64 || b.nodes[ni].rules.len() > 0xFFFFu64 {
+            return .None
+        }
+        total += 20u64 + b.nodes[ni].slots.len() * 48u64
+        for ri in 0u64..b.nodes[ni].rules.len() {
+            if b.nodes[ni].rules[ri].inputs.len() > 255u64
+                || b.nodes[ni].rules[ri].outputs.len() > 255u64
+                || b.nodes[ni].rules[ri].tick_inputs.len() > 255u64
+                || b.nodes[ni].rules[ri].tick_outputs.len() > 255u64
+            {
+                return .None
+            }
+            let tc: u64 = b.nodes[ni].rules[ri].inputs.len()
+                + b.nodes[ni].rules[ri].outputs.len()
+                + b.nodes[ni].rules[ri].tick_inputs.len()
+                + b.nodes[ni].rules[ri].tick_outputs.len()
+            total += 16u64 + tc * 24u64
+        }
+    }
+    for ei in 0u64..b.edges.len() {
+        if b.edges[ei].filter_keys.len() > 255u64 { return .None }
+        total += 56u64 + b.edges[ei].filter_keys.len() * 8u64
+    }
+    for pi in 0u64..b.ports.len() {
+        if b.ports[pi].filter_keys.len() > 255u64 { return .None }
+        total += 60u64 + b.ports[pi].filter_keys.len() * 8u64
+    }
+    if total > SERVICE_MAX_IO_BYTES {
+        return .None
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0u64..total { out.push(0u8) }
+    let s: [u8] = out.view_of_mut()
+    wire.put_u16_le(mut s, 0u64, PROTO_VERSION)
+    wire.put_u16_le(mut s, 2u64, b.flags)
+    wire.put_u64_le(mut s, 4u64, b.subgraph_id)
+    wire.put_u64_le(mut s, 12u64, b.topology_rev)
+    wire.put_u16_le(mut s, 20u64, b.nodes.len().to_u16())
+    wire.put_u16_le(mut s, 22u64, b.edges.len().to_u16())
+    wire.put_u16_le(mut s, 24u64, b.ports.len().to_u16())
+
+    let pos: u64 = 28u64
+    for ni in 0u64..b.nodes.len() {
+        wire.put_u64_le(mut s, pos, b.nodes[ni].id)
+        wire.put_u32_le(mut s, pos + 8u64, b.nodes[ni].rr_offset)
+        s[pos + 12u64] = b.nodes[ni].flags
+        wire.put_u16_le(mut s, pos + 14u64, b.nodes[ni].slots.len().to_u16())
+        wire.put_u16_le(mut s, pos + 16u64, b.nodes[ni].rules.len().to_u16())
+        pos += 20u64
+
+        for si in 0u64..b.nodes[ni].slots.len() {
+            let sl: BuilderSlot = b.nodes[ni].slots[si]
+            wire.put_u16_le(mut s, pos, sl.slot_id)
+            s[pos + 2u64] = sl.role
+            s[pos + 3u64] = sl.domain
+            wire.put_u32_le(mut s, pos + 4u64, sl.meta_id)
+            wire.put_u64_le(mut s, pos + 8u64, sl.resource_key)
+            wire.put_u64_le(mut s, pos + 16u64, sl.amount)
+            wire.put_u64_le(mut s, pos + 24u64, sl.capacity)
+            wire.put_u64_le(mut s, pos + 32u64, sl.locked_key)
+            wire.put_u32_le(mut s, pos + 40u64, sl.locked_meta)
+            pos += 48u64
+        }
+
+        for ri in 0u64..b.nodes[ni].rules.len() {
+            wire.put_u32_le(mut s, pos, b.nodes[ni].rules[ri].cycle_ticks)
+            wire.put_u32_le(mut s, pos + 4u64, b.nodes[ni].rules[ri].progress_ticks)
+            s[pos + 8u64] = b.nodes[ni].rules[ri].flags
+            s[pos + 9u64] = b.nodes[ni].rules[ri].inputs.len().to_u8()
+            s[pos + 10u64] = b.nodes[ni].rules[ri].outputs.len().to_u8()
+            s[pos + 11u64] = b.nodes[ni].rules[ri].tick_inputs.len().to_u8()
+            s[pos + 12u64] = b.nodes[ni].rules[ri].tick_outputs.len().to_u8()
+            pos += 16u64
+
+            for k in 0u64..b.nodes[ni].rules[ri].inputs.len() {
+                let t: BuilderTerm = b.nodes[ni].rules[ri].inputs[k]
+                wire.put_u16_le(mut s, pos, t.slot_idx)
+                wire.put_u32_le(mut s, pos + 4u64, t.meta_id)
+                wire.put_u64_le(mut s, pos + 8u64, t.resource_key)
+                wire.put_u64_le(mut s, pos + 16u64, t.amount)
+                pos += 24u64
+            }
+            for k in 0u64..b.nodes[ni].rules[ri].outputs.len() {
+                let t: BuilderTerm = b.nodes[ni].rules[ri].outputs[k]
+                wire.put_u16_le(mut s, pos, t.slot_idx)
+                wire.put_u32_le(mut s, pos + 4u64, t.meta_id)
+                wire.put_u64_le(mut s, pos + 8u64, t.resource_key)
+                wire.put_u64_le(mut s, pos + 16u64, t.amount)
+                pos += 24u64
+            }
+            for k in 0u64..b.nodes[ni].rules[ri].tick_inputs.len() {
+                let t: BuilderTerm = b.nodes[ni].rules[ri].tick_inputs[k]
+                wire.put_u16_le(mut s, pos, t.slot_idx)
+                wire.put_u32_le(mut s, pos + 4u64, t.meta_id)
+                wire.put_u64_le(mut s, pos + 8u64, t.resource_key)
+                wire.put_u64_le(mut s, pos + 16u64, t.amount)
+                pos += 24u64
+            }
+            for k in 0u64..b.nodes[ni].rules[ri].tick_outputs.len() {
+                let t: BuilderTerm = b.nodes[ni].rules[ri].tick_outputs[k]
+                wire.put_u16_le(mut s, pos, t.slot_idx)
+                wire.put_u32_le(mut s, pos + 4u64, t.meta_id)
+                wire.put_u64_le(mut s, pos + 8u64, t.resource_key)
+                wire.put_u64_le(mut s, pos + 16u64, t.amount)
+                pos += 24u64
+            }
+        }
+    }
+
+    for ei in 0u64..b.edges.len() {
+        wire.put_u64_le(mut s, pos, b.edges[ei].from_id)
+        wire.put_u64_le(mut s, pos + 8u64, b.edges[ei].to_id)
+        wire.put_u64_le(mut s, pos + 16u64, b.edges[ei].max_rate)
+        wire.put_u64_le(mut s, pos + 24u64, b.edges[ei].src_slot_mask)
+        wire.put_u64_le(mut s, pos + 32u64, b.edges[ei].dst_slot_mask)
+        wire.put_u32_le(mut s, pos + 40u64, b.edges[ei].interval_ticks)
+        wire.put_u32_le(mut s, pos + 44u64, b.edges[ei].phase_ticks)
+        wire.put_u32_le(mut s, pos + 48u64, b.edges[ei].priority.to_u32())
+        s[pos + 52u64] = b.edges[ei].domain
+        s[pos + 53u64] = b.edges[ei].filter_mode
+        s[pos + 54u64] = b.edges[ei].flags
+        s[pos + 55u64] = b.edges[ei].filter_keys.len().to_u8()
+        pos += 56u64
+        for ki in 0u64..b.edges[ei].filter_keys.len() {
+            wire.put_u64_le(mut s, pos, b.edges[ei].filter_keys[ki])
+            pos += 8u64
+        }
+    }
+
+    for pi in 0u64..b.ports.len() {
+        wire.put_u64_le(mut s, pos, b.ports[pi].node_id)
+        wire.put_u32_le(mut s, pos + 8u64, b.ports[pi].dim.to_u32())
+        wire.put_u32_le(mut s, pos + 12u64, b.ports[pi].x.to_u32())
+        wire.put_u32_le(mut s, pos + 16u64, b.ports[pi].y.to_u32())
+        wire.put_u32_le(mut s, pos + 20u64, b.ports[pi].z.to_u32())
+        wire.put_u64_le(mut s, pos + 24u64, b.ports[pi].max_rate)
+        wire.put_u64_le(mut s, pos + 32u64, b.ports[pi].slot_mask)
+        wire.put_u32_le(mut s, pos + 40u64, b.ports[pi].interval_ticks)
+        wire.put_u32_le(mut s, pos + 44u64, b.ports[pi].phase_ticks)
+        wire.put_u32_le(mut s, pos + 48u64, b.ports[pi].priority.to_u32())
+        s[pos + 52u64] = b.ports[pi].face
+        s[pos + 53u64] = b.ports[pi].dir_mask
+        s[pos + 54u64] = b.ports[pi].domain
+        s[pos + 55u64] = b.ports[pi].filter_mode
+        s[pos + 56u64] = b.ports[pi].filter_keys.len().to_u8()
+        pos += 60u64
+        for ki in 0u64..b.ports[pi].filter_keys.len() {
+            wire.put_u64_le(mut s, pos, b.ports[pi].filter_keys[ki])
+            pos += 8u64
+        }
+    }
+    .Some(move out)
+}
+
+pub fn decode_factory_settle_resp(src: [u8]) -> Option<PulseFactoryReceipt> {
+    if src.len() < 48u64 || wire.get_u16_le(src, 0u64) != PROTO_VERSION {
+        return .None
+    }
+    let status: u16 = wire.get_u16_le(src, 2u64)
+    let node_count: u64 = wire.get_u16_le(src, 4u64).to_u64()
+    let delta_count: u64 = wire.get_u16_le(src, 6u64).to_u64()
+    let phase_count: u64 = wire.get_u16_le(src, 8u64).to_u64()
+    let sflags: u8 = src[10u64]
+    let tick_flags: u8 = src[11u64]
+    let settled_world_tick: u64 = wire.get_u64_le(src, 12u64)
+    let simulated_ticks: u64 = wire.get_u64_le(src, 20u64)
+    let settlement_seq: u64 = wire.get_u64_le(src, 28u64)
+    let events_executed: u32 = wire.get_u32_le(src, 36u64)
+    let peer_links: u16 = wire.get_u16_le(src, 40u64)
+
+    let pos: u64 = 48u64
+    if delta_count > (src.len() - pos) / 24u64 { return .None }
+    let deltas: Vec<PulsePortDelta> = Vec.with_capacity<PulsePortDelta>(delta_count)
+    for _ in 0u64..delta_count {
+        deltas.push(PulsePortDelta {
+            domain: src[pos],
+            meta_id: wire.get_u32_le(src, pos + 4u64),
+            resource_key: wire.get_u64_le(src, pos + 8u64),
+            net_delta: wire.get_u64_le(src, pos + 16u64).to_i64(),
+        })
+        pos += 24u64
+    }
+
+    if phase_count > (src.len() - pos) / 4u64 { return .None }
+    let phases: Vec<u32> = Vec.with_capacity<u32>(phase_count)
+    for _ in 0u64..phase_count {
+        phases.push(wire.get_u32_le(src, pos))
+        pos += 4u64
+    }
+
+    if node_count > (src.len() - pos) / 16u64 { return .None }
+    let nodes: Vec<PulseSettledNode> = Vec.with_capacity<PulseSettledNode>(node_count)
+    for _ in 0u64..node_count {
+        if pos + 16u64 > src.len() { return .None }
+        let id: u64 = wire.get_u64_le(src, pos)
+        let rr_offset: u32 = wire.get_u32_le(src, pos + 8u64)
+        let sc: u64 = wire.get_u16_le(src, pos + 12u64).to_u64()
+        let rc: u64 = wire.get_u16_le(src, pos + 14u64).to_u64()
+        pos += 16u64
+        if sc > (src.len() - pos) / 24u64 { return .None }
+        let slots: Vec<PulseSettledSlot> = Vec.with_capacity<PulseSettledSlot>(sc)
+        for _ in 0u64..sc {
+            slots.push(PulseSettledSlot {
+                slot_id: wire.get_u16_le(src, pos),
+                domain: src[pos + 2u64],
+                meta_id: wire.get_u32_le(src, pos + 4u64),
+                resource_key: wire.get_u64_le(src, pos + 8u64),
+                amount: wire.get_u64_le(src, pos + 16u64),
+            })
+            pos += 24u64
+        }
+        if rc > (src.len() - pos) / 4u64 { return .None }
+        let progs: Vec<u32> = Vec.with_capacity<u32>(rc)
+        for _ in 0u64..rc {
+            progs.push(wire.get_u32_le(src, pos))
+            pos += 4u64
+        }
+        nodes.push(PulseSettledNode {
+            id,
+            rr_offset,
+            slots: move slots,
+            rule_progress: move progs,
+        })
+    }
+
+    if pos != src.len() {
+        return .None
+    }
+
+    .Some(PulseFactoryReceipt {
+        status,
+        completed: (sflags & RESP_FLAG_COMPLETED) != 0u8,
+        stalled: (sflags & RESP_FLAG_STALLED) != 0u8,
+        cross_mod_active: (sflags & RESP_FLAG_CROSS_MOD_ACTIVE) != 0u8,
+        tick_flags,
+        settled_world_tick,
+        simulated_ticks,
+        settlement_seq,
+        events_executed,
+        peer_links,
+        port_deltas: move deltas,
+        edge_phases: move phases,
+        nodes: move nodes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Marrow Service Bus Client
+// ---------------------------------------------------------------------------
+
+/// Stateful client handle caching Pulse's service hash, features, and instance epoch.
+@derive(Copy, Eq)
+pub struct PulseClient {
+    pub service_hash: u64
+    pub probed: bool
+    pub available: bool
+    pub features: u16
+    pub instance_epoch: u32
+}
+
+pub fn PulseClient.new() -> PulseClient {
+    PulseClient {
+        service_hash: marrow.service_hash(PULSE_SERVICE_V1),
+        probed: false,
+        available: false,
+        features: 0u16,
+        instance_epoch: 0u32,
+    }
+}
+
+pub fn PulseClient.reset_probe(mut c: PulseClient) {
+    c.probed = false
+    c.available = false
+    c.features = 0u16
+    c.instance_epoch = 0u32
+}
+
+/// Probes `pulse.sim.v1` and returns `true` iff Pulse is present and supports typed factory islands.
+pub fn PulseClient.probe_factory_host(mut c: PulseClient) -> bool needs { marrow.Core } {
+    if c.probed {
+        return c.available && (c.features & FEAT_TYPED_FACTORY_ISLANDS) != 0u16
+    }
+    c.probed = true
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u16_le(mut req, 0u64, PROTO_VERSION)
+    let resp: [u8; 32] = [0u8; 32]
+    let n: i64 = marrow.Core.service_call(c.service_hash, OP_PING_STATUS, req, mut resp)
+    if n < 24i64 || wire.get_u16_le(resp, 0u64) != PROTO_VERSION || wire.get_u16_le(resp, 2u64) != STATUS_OK {
+        c.available = false
+        return false
+    }
+    c.features = wire.get_u16_le(resp, 10u64)
+    c.instance_epoch = wire.get_u32_le(resp, 12u64)
+    c.available = true
+    (c.features & FEAT_TYPED_FACTORY_ISLANDS) != 0u16
+}
+
+/// Queries Pulse's durable persisted `WorldSimClock` (`op6`).
+pub fn PulseClient.query_world_clock(mut c: PulseClient) -> Option<PulseClock> needs { marrow.Core } {
+    if !c.probed {
+        let _: bool = c.probe_factory_host()
+    }
+    if !c.available || (c.features & FEAT_PERSISTED_WORLD_CLOCK) == 0u16 {
+        return .None
+    }
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u16_le(mut req, 0u64, PROTO_VERSION)
+    let resp: [u8; 32] = [0u8; 32]
+    let n: i64 = marrow.Core.service_call(c.service_hash, OP_WORLD_CLOCK, req, mut resp)
+    if n != 32i64 || wire.get_u16_le(resp, 0u64) != PROTO_VERSION || wire.get_u16_le(resp, 2u64) != STATUS_OK {
+        return .None
+    }
+    .Some(PulseClock {
+        world_epoch: wire.get_u64_le(resp, 8u64),
+        world_sim_tick: wire.get_u64_le(resp, 16u64),
+        settlement_seq: wire.get_u64_le(resp, 24u64),
+        clock_flags: resp[4u64],
+        tick_flags: resp[5u64],
+    })
+}
+
+/// Parks a declarative `FactorySubgraph` in Pulse (`op13`).
+pub fn PulseClient.park_factory(mut c: PulseClient, b: FactoryBuilder) -> Option<PulseParkReceipt> needs { marrow.Core } {
+    if !c.probe_factory_host() {
+        return .None
+    }
+    let .Some(req) = encode_factory_upsert(b) else { return .None }
+    let resp: [u8; 32] = [0u8; 32]
+    let n: i64 = marrow.Core.service_call(c.service_hash, OP_FACTORY_SUBGRAPH_UPSERT, req.view_of(), mut resp)
+    if n != 20i64 || wire.get_u16_le(resp, 0u64) != PROTO_VERSION || wire.get_u16_le(resp, 2u64) != STATUS_OK {
+        return .None
+    }
+    .Some(PulseParkReceipt {
+        world_sim_tick: wire.get_u64_le(resp, 4u64),
+        applied_count: wire.get_u32_le(resp, 12u64),
+        stitched_links: wire.get_u16_le(resp, 16u64),
+    })
+}
+
+/// Low-level `op14` settle helper with explicit flags (`RESPECT_FREEZE`, `DETACH`, `CLAIM_ONLY`).
+pub fn PulseClient.settle_factory_raw(
+    mut c: PulseClient,
+    subgraph_id: u64,
+    topology_rev: u64,
+    max_offscreen_ticks: u64,
+    max_events: u32,
+    flags: u16,
+) -> Option<PulseFactoryReceipt> needs { marrow.Core } {
+    if !c.probe_factory_host() {
+        return .None
+    }
+    let req: [u8; 32] = [0u8; 32]
+    wire.put_u16_le(mut req, 0u64, PROTO_VERSION)
+    wire.put_u16_le(mut req, 2u64, flags)
+    wire.put_u64_le(mut req, 4u64, subgraph_id)
+    wire.put_u64_le(mut req, 12u64, max_offscreen_ticks)
+    wire.put_u32_le(mut req, 20u64, max_events)
+    wire.put_u64_le(mut req, 24u64, topology_rev)
+
+    // Start with a compact 16 KiB stack/heap response buffer; grow to 256 KiB only if needed.
+    let buf: Vec<u8> = Vec.with_capacity<u8>(16_384u64)
+    for _ in 0u64..16_384u64 { buf.push(0u8) }
+    let n: i64 = marrow.Core.service_call(c.service_hash, OP_FACTORY_SUBGRAPH_SETTLE, req, mut buf.view_of_mut())
+    if n < 0i64 {
+        let big: Vec<u8> = Vec.with_capacity<u8>(SERVICE_MAX_IO_BYTES)
+        for _ in 0u64..SERVICE_MAX_IO_BYTES { big.push(0u8) }
+        let n2: i64 = marrow.Core.service_call(c.service_hash, OP_FACTORY_SUBGRAPH_SETTLE, req, mut big.view_of_mut())
+        if n2 < 48i64 { return .None }
+        return decode_factory_settle_resp(big.view_of()[0u64..n2.to_u64()])
+    }
+    if n < 48i64 {
+        return .None
+    }
+    decode_factory_settle_resp(buf.view_of()[0u64..n.to_u64()])
+}
+
+/// Settles and detaches a parked factory subgraph on chunk reload (respecting `/tick freeze`).
+pub fn PulseClient.settle_and_detach(
+    mut c: PulseClient,
+    subgraph_id: u64,
+    topology_rev: u64,
+    max_offscreen_ticks: u64,
+) -> Option<PulseFactoryReceipt> needs { marrow.Core } {
+    c.settle_factory_raw(
+        subgraph_id,
+        topology_rev,
+        max_offscreen_ticks,
+        65_536u32,
+        SETTLE_FLAG_RESPECT_FREEZE | SETTLE_FLAG_DETACH,
+    )
+}
+
+/// Settles a parked factory subgraph in-place without detaching (for synchronized world-save checkpoints).
+pub fn PulseClient.checkpoint_factory(
+    mut c: PulseClient,
+    subgraph_id: u64,
+    topology_rev: u64,
+    max_offscreen_ticks: u64,
+) -> Option<PulseFactoryReceipt> needs { marrow.Core } {
+    c.settle_factory_raw(
+        subgraph_id,
+        topology_rev,
+        max_offscreen_ticks,
+        65_536u32,
+        SETTLE_FLAG_RESPECT_FREEZE,
+    )
+}
+
+/// Zero-duplication block-break guard (`CLAIM_ONLY | DETACH`, `0` new ticks simulated).
+/// Call before breaking/dropping any block owned by a parked subgraph with `SEND` ports.
+pub fn PulseClient.claim_on_break(
+    mut c: PulseClient,
+    subgraph_id: u64,
+    topology_rev: u64,
+) -> Option<PulseFactoryReceipt> needs { marrow.Core } {
+    c.settle_factory_raw(
+        subgraph_id,
+        topology_rev,
+        0u64,
+        0u32,
+        SETTLE_FLAG_CLAIM_ONLY | SETTLE_FLAG_DETACH,
+    )
+}
+
+/// Idempotently removes a parked factory subgraph (`op15`).
+pub fn PulseClient.remove_factory(mut c: PulseClient, subgraph_id: u64, settle_peers: bool) -> bool needs { marrow.Core } {
+    if !c.probe_factory_host() {
+        return false
+    }
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u16_le(mut req, 0u64, PROTO_VERSION)
+    wire.put_u16_le(mut req, 2u64, if settle_peers { REMOVE_FLAG_SETTLE_PEERS } else { 0u16 })
+    wire.put_u64_le(mut req, 4u64, subgraph_id)
+    let resp: [u8; 8] = [0u8; 8]
+    let n: i64 = marrow.Core.service_call(c.service_hash, OP_FACTORY_SUBGRAPH_REMOVE, req, mut resp)
+    n >= 4i64 && wire.get_u16_le(resp, 0u64) == PROTO_VERSION && wire.get_u16_le(resp, 2u64) == STATUS_OK
+}
+
+/// Low-level `OP_FACTORY_LIVE_TAP` (`op16`) call for half-loaded live↔unloaded streaming.
+pub fn PulseClient.live_tap_raw(
+    mut c: PulseClient,
+    tap_mode: u8,
+    face: u8,
+    domain: u8,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    resource_key: u64,
+    meta_id: u32,
+    want_amount: u64,
+    max_offscreen_ticks: u64,
+) -> Option<PulseLiveTapReceipt> needs { marrow.Core } {
+    if !c.probe_factory_host() || (c.features & FEAT_LIVE_BOUNDARY_TAP) == 0u16 {
+        return .None
+    }
+    let req: [u8; 56] = [0u8; 56]
+    wire.put_u16_le(mut req, 0u64, PROTO_VERSION)
+    wire.put_u16_le(mut req, 2u64, SETTLE_FLAG_RESPECT_FREEZE)
+    req[4u64] = tap_mode
+    req[5u64] = face
+    req[6u64] = domain
+    wire.put_u32_le(mut req, 8u64, dim.to_u32())
+    wire.put_u32_le(mut req, 12u64, x.to_u32())
+    wire.put_u32_le(mut req, 16u64, y.to_u32())
+    wire.put_u32_le(mut req, 20u64, z.to_u32())
+    wire.put_u64_le(mut req, 24u64, resource_key)
+    wire.put_u32_le(mut req, 32u64, meta_id)
+    wire.put_u32_le(mut req, 36u64, 65_536u32)
+    wire.put_u64_le(mut req, 40u64, want_amount)
+    wire.put_u64_le(mut req, 48u64, max_offscreen_ticks)
+
+    let resp: [u8; 48] = [0u8; 48]
+    let n: i64 = marrow.Core.service_call(c.service_hash, OP_FACTORY_LIVE_TAP, req, mut resp)
+    if n != 48i64 || wire.get_u16_le(resp, 0u64) != PROTO_VERSION {
+        return .None
+    }
+    .Some(PulseLiveTapReceipt {
+        status: wire.get_u16_le(resp, 2u64),
+        peer_found: (resp[4u64] & LIVE_TAP_RESP_FLAG_PEER_FOUND) != 0u8,
+        tick_flags: resp[5u64],
+        settled_world_tick: wire.get_u64_le(resp, 8u64),
+        moved_domain: resp[6u64],
+        moved_resource_key: wire.get_u64_le(resp, 16u64),
+        moved_meta_id: wire.get_u32_le(resp, 24u64),
+        moved_amount: wire.get_u64_le(resp, 32u64),
+        peer_remaining: wire.get_u64_le(resp, 40u64),
+        events_executed: wire.get_u32_le(resp, 28u64),
+    })
+}
+
+/// Pulls from an unloaded physical neighbor across a loaded↔unloaded chunk seam.
+pub fn PulseClient.live_tap_extract(
+    mut c: PulseClient,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+    resource_key: u64,
+    meta_id: u32,
+    want_amount: u64,
+    max_offscreen_ticks: u64,
+) -> Option<PulseLiveTapReceipt> needs { marrow.Core } {
+    c.live_tap_raw(TAP_MODE_EXTRACT, face, domain, dim, x, y, z, resource_key, meta_id, want_amount, max_offscreen_ticks)
+}
+
+/// Pushes into an unloaded physical neighbor across a loaded↔unloaded chunk seam.
+pub fn PulseClient.live_tap_insert(
+    mut c: PulseClient,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+    resource_key: u64,
+    meta_id: u32,
+    want_amount: u64,
+    max_offscreen_ticks: u64,
+) -> Option<PulseLiveTapReceipt> needs { marrow.Core } {
+    c.live_tap_raw(TAP_MODE_INSERT, face, domain, dim, x, y, z, resource_key, meta_id, want_amount, max_offscreen_ticks)
+}
+
+/// Pulls from unloaded distant/cross-dimensional wireless channel sender(s) into a loaded receiver.
+pub fn PulseClient.live_tap_channel_extract(
+    mut c: PulseClient,
+    channel_ns: u64,
+    channel_id: u64,
+    domain: u8,
+    resource_key: u64,
+    meta_id: u32,
+    want_amount: u64,
+    max_offscreen_ticks: u64,
+) -> Option<PulseLiveTapReceipt> needs { marrow.Core } {
+    c.live_tap_raw(
+        TAP_MODE_EXTRACT,
+        PORT_FACE_CHANNEL,
+        domain,
+        (channel_id & 0xFFFF_FFFFu64).to_i32(),
+        (channel_ns & 0xFFFF_FFFFu64).to_i32(),
+        ((channel_ns >> 32u64) & 0xFFFF_FFFFu64).to_i32(),
+        ((channel_id >> 32u64) & 0xFFFF_FFFFu64).to_i32(),
+        resource_key,
+        meta_id,
+        want_amount,
+        max_offscreen_ticks,
+    )
+}
+
+/// Pushes from a loaded transmitter into unloaded distant/cross-dimensional wireless channel receiver(s).
+pub fn PulseClient.live_tap_channel_insert(
+    mut c: PulseClient,
+    channel_ns: u64,
+    channel_id: u64,
+    domain: u8,
+    resource_key: u64,
+    meta_id: u32,
+    want_amount: u64,
+    max_offscreen_ticks: u64,
+) -> Option<PulseLiveTapReceipt> needs { marrow.Core } {
+    c.live_tap_raw(
+        TAP_MODE_INSERT,
+        PORT_FACE_CHANNEL,
+        domain,
+        (channel_id & 0xFFFF_FFFFu64).to_i32(),
+        (channel_ns & 0xFFFF_FFFFu64).to_i32(),
+        ((channel_ns >> 32u64) & 0xFFFF_FFFFu64).to_i32(),
+        ((channel_id >> 32u64) & 0xFFFF_FFFFu64).to_i32(),
+        resource_key,
+        meta_id,
+        want_amount,
+        max_offscreen_ticks,
+    )
+}

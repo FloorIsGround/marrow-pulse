@@ -610,3 +610,938 @@ test "v2 audit: anchored tick-0 fresh world vs unanchored legacy tick-0 and epoc
     assert stale.world_epoch == 99u64
     assert stale.last_settled_world_tick == 100u64
 }
+
+test "shared_port_graph_cross_mod_stitch_conservation_staggered_and_claim_only" {
+    let g: SharedIslandGraph = SharedIslandGraph.new()
+    let clk: WorldSimClock = WorldSimClock { world_epoch: 55u64, world_sim_tick: 10u64, settlement_seq: 0u64 }
+
+    // Mod 1 (Powah-like): Furnator Producer (4 coal = 192,000 FE, output=20 FE/t, cap=20,000)
+    // with East SEND port at (0, 5, 64, 4, face=5 East, rate=80).
+    let sg_a: PortSubgraph = PortSubgraph.new(
+        1u32, 100u64, 1u64, 55u64, 10u64, true,
+        [island_producer(1u64, DOMAIN_ENERGY, 192_000u64, false, 0u64, 20_000u64, 20u64)],
+        [],
+        [BoundaryPort {
+            node_id: 1u64, dim: 0i32, x: 5i32, y: 64i32, z: 4i32,
+            face: 5u8, dir_mask: PORT_DIR_SEND, domain: DOMAIN_ENERGY, max_rate: 80u64,
+        }],
+    )
+    let (st_a, links_a, _) = g.upsert_subgraph(clk, move sg_a)
+    assert st_a == STITCH_OK && links_a == 0u16
+
+    // Duplicate upsert of an already-active subgraph ID must be rejected (STITCH_CONFLICT)
+    // so callers cannot overwrite unclaimed deltas.
+    let sg_dup: PortSubgraph = PortSubgraph.new(1u32, 100u64, 2u64, 55u64, 10u64, true, [], [], [])
+    let (st_dup, _, _) = g.upsert_subgraph(clk, move sg_dup)
+    assert st_dup == STITCH_CONFLICT
+
+    // Staggered unload: 500 ticks pass while Mod 2 is still loaded -> Mod 1 fills its internal
+    // buffer to 10,000 FE and sends 0 FE across the unmatched East port!
+    clk.world_sim_tick = 510u64
+
+    // Mod 2 (Charging Gadgets-like): Station Tank (Buffer 0/1,000,000) -> Gadget (Consumer 0/1,000,000, rate=2500)
+    // with West RECEIVE port at (0, 6, 64, 4, face=4 West, rate=1,000,000).
+    let sg_b: PortSubgraph = PortSubgraph.new(
+        2u32, 200u64, 1u64, 55u64, 510u64, true,
+        [
+            island_buffer(1u64, DOMAIN_ENERGY, 0u64, 1_000_000u64, 2_500u64),
+            island_consumer(2u64, DOMAIN_ENERGY, 0u64, 1_000_000u64, 2_500u64),
+        ],
+        [IslandEdge {
+            from_id: 1u64, to_id: 2u64, domain: DOMAIN_ENERGY,
+            max_rate_per_tick: 2_500u64, from_port_gen: 0u64, to_port_gen: 0u64,
+        }],
+        [BoundaryPort {
+            node_id: 1u64, dim: 0i32, x: 6i32, y: 64i32, z: 4i32,
+            face: 4u8, dir_mask: PORT_DIR_RECEIVE, domain: DOMAIN_ENERGY, max_rate: 1_000_000u64,
+        }],
+    )
+    let (st_b, links_b, pre_adv) = g.upsert_subgraph(clk, move sg_b)
+    assert st_b == STITCH_OK && links_b == 1u16 && pre_adv
+
+    // Port spoofing attempt by Mod 3 on Mod 2's port must be rejected cleanly with STITCH_CONFLICT.
+    let sg_spoof: PortSubgraph = PortSubgraph.new(
+        3u32, 300u64, 1u64, 55u64, 510u64, true,
+        [island_buffer(1u64, DOMAIN_ENERGY, 0u64, 1000u64, 100u64)],
+        [],
+        [BoundaryPort {
+            node_id: 1u64, dim: 0i32, x: 6i32, y: 64i32, z: 4i32,
+            face: 4u8, dir_mask: PORT_DIR_RECEIVE, domain: DOMAIN_ENERGY, max_rate: 100u64,
+        }],
+    )
+    let (st_sp, _, _) = g.upsert_subgraph(clk, move sg_spoof)
+    assert st_sp == STITCH_CONFLICT
+
+    // 500 more ticks pass (510 -> 1010) while BOTH are unloaded and stitched!
+    // During 510..1010: Mod 1 dumps its 10,000 buffered FE + 10,000 new FE = 20,000 FE into Mod 2's Tank -> Gadget!
+    clk.world_sim_tick = 1_010u64
+
+    // Mod 2 reloads FIRST at tick 1010 (DETACH): claims +20,000 FE!
+    let out_b: SubgraphSettleOutcome = g.settle_subgraph(2u32, 200u64, clk, SubgraphSettleOpts {
+        max_offscreen_ticks: 500u64, max_events: 65_536u32, expected_topology_rev: 1u64, detach: true, claim_only: false,
+    })
+    assert out_b.status == STITCH_OK && out_b.completed && out_b.cross_mod_active
+    assert out_b.simulated_ticks == 500u64 && out_b.peer_links == 1u16
+    assert out_b.net_port_delta == 20_000i64
+    assert out_b.nodes[0u64].stored + out_b.nodes[1u64].stored == 20_000u64
+    assert out_b.nodes[1u64].stored == 20_000u64 // Gadget received all 20,000 FE!
+
+    // 50 more ticks pass (1010 -> 1060), then Mod 1's Furnator is broken and issues CLAIM_ONLY | DETACH:
+    // Must receive the exact -20,000 FE debit with 0 extra ticks credited for 1010..1060!
+    clk.world_sim_tick = 1_060u64
+    let out_a: SubgraphSettleOutcome = g.settle_subgraph(1u32, 100u64, clk, SubgraphSettleOpts {
+        max_offscreen_ticks: 0u64, max_events: 65_536u32, expected_topology_rev: 1u64, detach: true, claim_only: true,
+    })
+    assert out_a.status == STITCH_OK && out_a.completed && out_a.new_ticks_advanced == 0u64
+    assert out_a.simulated_ticks == 1_000u64 // 500 solo + 500 stitched
+    assert out_a.net_port_delta == -20_000i64
+    // Exact conservation across both mods: 192,000 == 172,000 (fuel left) + 0 (furn buf) + 20,000 (gadget)!
+    assert out_a.nodes[0u64].stored == 172_000u64
+    assert out_a.nodes[0u64].secondary_stored == 0u64
+    assert out_a.net_port_delta + out_b.net_port_delta == 0i64
+    assert g.subgraph_count() == 0u64
+}
+
+priv fn assert_factory_eq(label: str, a: FactoryGraph, b: FactoryGraph) needs { std.test.Asserts } {
+    assert a.nodes.len() == b.nodes.len()
+    for ni in 0u64..a.nodes.len() {
+        assert a.nodes[ni].id == b.nodes[ni].id
+        assert a.nodes[ni].rr_offset == b.nodes[ni].rr_offset
+        assert a.nodes[ni].slots.len() == b.nodes[ni].slots.len()
+        for si in 0u64..a.nodes[ni].slots.len() {
+            let sa: FactorySlot = a.nodes[ni].slots[si]
+            let sb: FactorySlot = b.nodes[ni].slots[si]
+            if sa != sb {
+                std.test.assert_eq("${label} node=${ni} slot=${si} amount", sa.amount, sb.amount)
+                std.test.assert_eq("${label} node=${ni} slot=${si} key", sa.resource_key, sb.resource_key)
+                std.test.assert_eq("${label} node=${ni} slot=${si} meta", sa.meta_id, sb.meta_id)
+            }
+        }
+        assert a.nodes[ni].rules.len() == b.nodes[ni].rules.len()
+        for ri in 0u64..a.nodes[ni].rules.len() {
+            std.test.assert_eq(
+                "${label} node=${ni} rule=${ri} prog",
+                a.nodes[ni].rules[ri].progress_ticks,
+                b.nodes[ni].rules[ri].progress_ticks,
+            )
+        }
+    }
+    assert a.edges.len() == b.edges.len()
+    for ei in 0u64..a.edges.len() {
+        std.test.assert_eq("${label} edge=${ei} phase", a.edges[ei].phase_ticks, b.edges[ei].phase_ticks)
+    }
+}
+
+priv fn build_vanilla_furnace_factory() -> FactoryGraph {
+    let k_raw_iron: u64 = 1001u64
+    let k_iron_ingot: u64 = 1002u64
+    let k_coal: u64 = 1003u64
+    let k_cobble: u64 = 1004u64
+    let k_burn: u64 = 9001u64
+
+    let g: FactoryGraph = FactoryGraph.new()
+
+    // Node 1: Mixed Vanilla Input Chest (3 slots: Raw Iron, Cobble, Coal).
+    let chest_in: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    chest_in.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, k_raw_iron, 0u32, 10u64, 64u64))
+    chest_in.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, k_cobble, 0u32, 3u64, 64u64))
+    chest_in.slots.push(factory_slot(2u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, k_coal, 0u32, 4u64, 64u64))
+    g.upsert_node(move chest_in)
+
+    // Node 2: Unsorted Top Hopper (5 slots, interval=8, pulls from chest_in -> pushes ore into furnace slot 0).
+    let hop_top: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    for si in 0u16..5u16 {
+        hop_top.slots.push(factory_slot(si, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    }
+    g.upsert_node(move hop_top)
+
+    // Node 3: Vanilla Furnace (slot 0=input, 1=fuel, 2=output, 3=internal burn_ticks).
+    let furn: FactoryNode = FactoryNode.new(3u64, FNODE_FLAG_ENABLED)
+    furn.slots.push(factory_locked_slot(0u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ITEM, k_raw_iron, 0u32, 0u64, 64u64))
+    furn.slots.push(factory_locked_slot(1u16, SLOT_ROLE_FUEL, TYPED_DOMAIN_ITEM, k_coal, 0u32, 2u64, 64u64))
+    furn.slots.push(factory_slot(2u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    furn.slots.push(factory_locked_slot(3u16, SLOT_ROLE_INTERNAL, TYPED_DOMAIN_INTERNAL, k_burn, 0u32, 0u64, 1600u64))
+
+    // Rule 0: Ignite 1 Coal -> 1600 burn_ticks ONLY when burn_slot==0 AND Rule 1 ready.
+    let r_ign: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED | RULE_FLAG_WHEN_OUTPUT_EMPTY | RULE_FLAG_REQUIRE_NEXT_READY)
+    r_ign.inputs.push(RecipeTerm { slot_idx: 1u16, resource_key: k_coal, meta_id: 0u32, amount: 1u64 })
+    r_ign.outputs.push(RecipeTerm { slot_idx: 3u16, resource_key: k_burn, meta_id: 0u32, amount: 1600u64 })
+    furn.rules.push(move r_ign)
+
+    // Rule 1: Smelt 1 Raw Iron -> 1 Iron Ingot in 200 ticks, consuming 1 burn_tick/t (with litTime decay!).
+    let r_smelt: RecipeRule = RecipeRule.new(200u32, 0u32, RULE_FLAG_ENABLED | RULE_FLAG_DECAY_TICK_INPUT)
+    r_smelt.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: k_raw_iron, meta_id: 0u32, amount: 1u64 })
+    r_smelt.outputs.push(RecipeTerm { slot_idx: 2u16, resource_key: k_iron_ingot, meta_id: 0u32, amount: 1u64 })
+    r_smelt.tick_inputs.push(RecipeTerm { slot_idx: 3u16, resource_key: k_burn, meta_id: 0u32, amount: 1u64 })
+    furn.rules.push(move r_smelt)
+    g.upsert_node(move furn)
+
+    // Node 4: Output Chest (2 slots).
+    let chest_out: FactoryNode = FactoryNode.new(4u64, FNODE_FLAG_ENABLED)
+    chest_out.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    chest_out.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    g.upsert_node(move chest_out)
+
+    // Hopper pull from chest_in (interval=8, unsorted).
+    let e1: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 1u64)
+    e1.interval_ticks = 8u32
+    g.add_edge(move e1)
+
+    // Hopper push into furnace top (interval=8, dst_slot_mask = slot 0 only; locked to raw iron).
+    let e2: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_ITEM, 1u64)
+    e2.interval_ticks = 8u32
+    e2.phase_ticks = 4u32
+    e2.dst_slot_mask = 1u64 << 0u64
+    g.add_edge(move e2)
+
+    // Output hopper pull from furnace bottom into chest_out (interval=8, src_slot_mask = slot 2 only).
+    let e3: FactoryEdge = factory_edge(3u64, 4u64, TYPED_DOMAIN_ITEM, 1u64)
+    e3.interval_ticks = 8u32
+    e3.phase_ticks = 2u32
+    e3.src_slot_mask = 1u64 << 2u64
+    g.add_edge(move e3)
+
+    g
+}
+
+test "factory_vanilla_mixed_chest_hopper_furnace_exact_parity" {
+    let g_fast: FactoryGraph = build_vanilla_furnace_factory()
+    let g_ref: FactoryGraph = build_vanilla_furnace_factory()
+
+    let ticks: u64 = 5_000u64
+    let res: IslandSettleResult = g_fast.advance_exact(ticks, 0u32)
+    assert res.completed && res.simulated_ticks == ticks && res.stalled
+    assert res.events_executed < 400u32
+
+    for _ in 0u64..ticks {
+        let _: bool = g_ref.step_one_tick()
+    }
+    g_ref.sync_edge_phases()
+
+    assert_factory_eq("vanilla_furnace", g_fast, g_ref)
+    // All 10 Raw Iron smelted into 10 Iron Ingots in chest_out; 2 Coal burned (1600*2=3200t, 2000t smelting + 1200t decay -> 0 burn left);
+    // Cobble (3) + Coal (4) from mixed chest moved into top hopper untouched without jamming!
+    assert g_fast.nodes[3u64].slots[0u64].amount == 10u64
+    assert g_fast.nodes[3u64].slots[0u64].resource_key == 1002u64
+    assert g_fast.nodes[2u64].slots[1u64].amount == 0u64 // 2 coal burned (8 items on 1st coal, 2 items on 2nd coal)
+    assert g_fast.nodes[2u64].slots[3u64].amount == 0u64 // litTime decayed cleanly to 0!
+}
+
+priv fn build_mekanism_enderio_multiresource_factory() -> FactoryGraph {
+    let k_water: u64 = 2001u64
+    let k_h2: u64 = 2002u64
+    let k_o2: u64 = 2003u64
+    let k_coal: u64 = 2004u64
+    let k_substrate: u64 = 2005u64
+    let k_ethene: u64 = 2006u64
+    let k_iron: u64 = 2007u64
+    let k_redstone: u64 = 2008u64
+    let k_silicon: u64 = 2009u64
+    let k_cond_iron: u64 = 2010u64
+
+    let g: FactoryGraph = FactoryGraph.new()
+
+    // Node 1: Power source (Solar/Battery: 500,000 FE).
+    let bat: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    bat.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 500_000u64, 500_000u64))
+    g.upsert_node(move bat)
+
+    // Node 2: Mekanism Electrolytic Separator (Water + 100 FE/t -> 2 H2 + 1 O2 every tick).
+    let sep: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    sep.slots.push(factory_locked_slot(0u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_FLUID, k_water, 0u32, 2_000u64, 10_000u64))
+    sep.slots.push(factory_slot(1u16, SLOT_ROLE_ENERGY, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 10_000u64, 20_000u64))
+    sep.slots.push(factory_locked_slot(2u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_CHEMICAL, k_h2, 0u32, 0u64, 10_000u64))
+    sep.slots.push(factory_locked_slot(3u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_CHEMICAL, k_o2, 0u32, 0u64, 10_000u64))
+    let r_sep: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED)
+    r_sep.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: k_water, meta_id: 0u32, amount: 2u64 })
+    r_sep.tick_inputs.push(RecipeTerm { slot_idx: 1u16, resource_key: RES_KEY_ENERGY, meta_id: 0u32, amount: 100u64 })
+    r_sep.outputs.push(RecipeTerm { slot_idx: 2u16, resource_key: k_h2, meta_id: 0u32, amount: 2u64 })
+    r_sep.outputs.push(RecipeTerm { slot_idx: 3u16, resource_key: k_o2, meta_id: 0u32, amount: 1u64 })
+    sep.rules.push(move r_sep)
+    g.upsert_node(move sep)
+
+    // Node 3: Mekanism Pressurized Reaction Chamber (2 Coal + 200 Water + 100 H2 + 20 FE/t * 100t -> 1 Substrate + 100 Ethene).
+    let prc: FactoryNode = FactoryNode.new(3u64, FNODE_FLAG_ENABLED)
+    prc.slots.push(factory_locked_slot(0u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ITEM, k_coal, 0u32, 20u64, 64u64))
+    prc.slots.push(factory_locked_slot(1u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_FLUID, k_water, 0u32, 2_000u64, 10_000u64))
+    prc.slots.push(factory_locked_slot(2u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_CHEMICAL, k_h2, 0u32, 0u64, 10_000u64))
+    prc.slots.push(factory_slot(3u16, SLOT_ROLE_ENERGY, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 5_000u64, 20_000u64))
+    prc.slots.push(factory_slot(4u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    prc.slots.push(factory_locked_slot(5u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_CHEMICAL, k_ethene, 0u32, 0u64, 10_000u64))
+    let r_prc: RecipeRule = RecipeRule.new(100u32, 0u32, RULE_FLAG_ENABLED)
+    r_prc.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: k_coal, meta_id: 0u32, amount: 2u64 })
+    r_prc.inputs.push(RecipeTerm { slot_idx: 1u16, resource_key: k_water, meta_id: 0u32, amount: 200u64 })
+    r_prc.inputs.push(RecipeTerm { slot_idx: 2u16, resource_key: k_h2, meta_id: 0u32, amount: 100u64 })
+    r_prc.tick_inputs.push(RecipeTerm { slot_idx: 3u16, resource_key: RES_KEY_ENERGY, meta_id: 0u32, amount: 20u64 })
+    r_prc.outputs.push(RecipeTerm { slot_idx: 4u16, resource_key: k_substrate, meta_id: 0u32, amount: 1u64 })
+    r_prc.outputs.push(RecipeTerm { slot_idx: 5u16, resource_key: k_ethene, meta_id: 0u32, amount: 100u64 })
+    prc.rules.push(move r_prc)
+    g.upsert_node(move prc)
+
+    // Node 4: Ender IO 3-Input Alloy Smelter (1 Iron + 1 Redstone + 1 Silicon + 40 FE/t * 160t -> 1 Conductive Iron).
+    let alloy: FactoryNode = FactoryNode.new(4u64, FNODE_FLAG_ENABLED)
+    alloy.slots.push(factory_locked_slot(0u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ITEM, k_iron, 0u32, 8u64, 64u64))
+    alloy.slots.push(factory_locked_slot(1u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ITEM, k_redstone, 0u32, 6u64, 64u64))
+    alloy.slots.push(factory_locked_slot(2u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ITEM, k_silicon, 0u32, 10u64, 64u64))
+    alloy.slots.push(factory_slot(3u16, SLOT_ROLE_ENERGY, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, 100_000u64))
+    alloy.slots.push(factory_slot(4u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    let r_alloy: RecipeRule = RecipeRule.new(160u32, 0u32, RULE_FLAG_ENABLED)
+    r_alloy.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: k_iron, meta_id: 0u32, amount: 1u64 })
+    r_alloy.inputs.push(RecipeTerm { slot_idx: 1u16, resource_key: k_redstone, meta_id: 0u32, amount: 1u64 })
+    r_alloy.inputs.push(RecipeTerm { slot_idx: 2u16, resource_key: k_silicon, meta_id: 0u32, amount: 1u64 })
+    r_alloy.tick_inputs.push(RecipeTerm { slot_idx: 3u16, resource_key: RES_KEY_ENERGY, meta_id: 0u32, amount: 40u64 })
+    r_alloy.outputs.push(RecipeTerm { slot_idx: 4u16, resource_key: k_cond_iron, meta_id: 0u32, amount: 1u64 })
+    alloy.rules.push(move r_alloy)
+    g.upsert_node(move alloy)
+
+    // Edges: Battery feeds all 3 machines; Separator feeds H2 chemical tube to PRC (filtered to H2!).
+    g.add_edge(factory_edge(1u64, 2u64, TYPED_DOMAIN_ENERGY, 200u64))
+    g.add_edge(factory_edge(1u64, 3u64, TYPED_DOMAIN_ENERGY, 100u64))
+    g.add_edge(factory_edge(1u64, 4u64, TYPED_DOMAIN_ENERGY, 100u64))
+    let tube_h2: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_CHEMICAL, 16u64)
+    tube_h2.filter_mode = FILTER_WHITELIST
+    tube_h2.filter_keys.push(k_h2)
+    g.add_edge(move tube_h2)
+
+    g
+}
+
+test "factory_mekanism_and_enderio_multi_domain_exact_parity" {
+    let g_fast: FactoryGraph = build_mekanism_enderio_multiresource_factory()
+    let g_ref: FactoryGraph = build_mekanism_enderio_multiresource_factory()
+
+    let ticks: u64 = 2_000u64
+    let res: IslandSettleResult = g_fast.advance_exact(ticks, 0u32)
+    assert res.completed && res.simulated_ticks == ticks
+    assert res.events_executed < 120u32
+
+    for _ in 0u64..ticks {
+        let _: bool = g_ref.step_one_tick()
+    }
+    g_ref.sync_edge_phases()
+
+    assert_factory_eq("mek_eio_multi", g_fast, g_ref)
+    // PRC produced 10 Substrate + 1,000 Ethene (bounded by 20 Coal & 2000 Water & 2000 H2).
+    assert g_fast.nodes[2u64].slots[4u64].amount == 10u64
+    assert g_fast.nodes[2u64].slots[5u64].amount == 1_000u64
+    // Alloy Smelter produced 6 Conductive Iron (bottlenecked by 6 Redstone), leaving 2 Iron + 4 Silicon!
+    assert g_fast.nodes[3u64].slots[4u64].amount == 6u64
+    assert g_fast.nodes[3u64].slots[0u64].amount == 2u64
+    assert g_fast.nodes[3u64].slots[1u64].amount == 0u64
+    assert g_fast.nodes[3u64].slots[2u64].amount == 4u64
+}
+
+priv fn build_xnet_routed_network() -> FactoryGraph {
+    let k_a: u64 = 3001u64
+    let k_b: u64 = 3002u64
+    let k_c: u64 = 3003u64
+    let g: FactoryGraph = FactoryGraph.new()
+
+    // Node 1: Mixed Source Chest with round-robin enabled across equal-priority outputs.
+    let src: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED | FNODE_FLAG_ROUND_ROBIN_OUT)
+    src.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, k_a, 0u32, 30u64, 64u64))
+    src.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, k_b, 0u32, 20u64, 64u64))
+    src.slots.push(factory_slot(2u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, k_c, 0u32, 10u64, 64u64))
+    g.upsert_node(move src)
+
+    // Node 2: High-priority whitelist sink for k_a (cap 12).
+    let d1: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    d1.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 12u64))
+    g.upsert_node(move d1)
+
+    // Node 3 & Node 4: Equal-priority round-robin sinks with blacklist against k_c.
+    let d2: FactoryNode = FactoryNode.new(3u64, FNODE_FLAG_ENABLED)
+    d2.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    d2.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    g.upsert_node(move d2)
+
+    let d3: FactoryNode = FactoryNode.new(4u64, FNODE_FLAG_ENABLED)
+    d3.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    d3.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    g.upsert_node(move d3)
+
+    // Edge 1->2: priority 10, whitelist k_a, delay 5, rate 2.
+    let e1: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 2u64)
+    e1.priority = 10i32
+    e1.interval_ticks = 5u32
+    e1.filter_mode = FILTER_WHITELIST
+    e1.filter_keys.push(k_a)
+    g.add_edge(move e1)
+
+    // Edge 1->3 and 1->4: priority 0 (round-robin!), blacklist k_c, delay 5, rate 2.
+    let e2: FactoryEdge = factory_edge(1u64, 3u64, TYPED_DOMAIN_ITEM, 2u64)
+    e2.interval_ticks = 5u32
+    e2.filter_mode = FILTER_BLACKLIST
+    e2.filter_keys.push(k_c)
+    g.add_edge(move e2)
+
+    let e3: FactoryEdge = factory_edge(1u64, 4u64, TYPED_DOMAIN_ITEM, 2u64)
+    e3.interval_ticks = 5u32
+    e3.filter_mode = FILTER_BLACKLIST
+    e3.filter_keys.push(k_c)
+    g.add_edge(move e3)
+
+    g
+}
+
+test "factory_xnet_priority_filters_and_round_robin_exact_parity" {
+    let g_fast: FactoryGraph = build_xnet_routed_network()
+    let g_ref: FactoryGraph = build_xnet_routed_network()
+
+    let ticks: u64 = 400u64
+    let res: IslandSettleResult = g_fast.advance_exact(ticks, 0u32)
+    assert res.completed && res.simulated_ticks == ticks && res.stalled
+
+    for _ in 0u64..ticks {
+        let _: bool = g_ref.step_one_tick()
+    }
+    g_ref.sync_edge_phases()
+
+    assert_factory_eq("xnet_routing", g_fast, g_ref)
+    // k_c (10 items) blocked by blacklist -> stays in src; each pulse moves 2 k_a to d1, d2, d3 (5 pulses = 10 k_a each);
+    // remaining 20 k_b split across d2 & d3!
+    assert g_fast.nodes[0u64].slots[2u64].amount == 10u64
+    assert g_fast.nodes[1u64].slots[0u64].amount == 10u64
+    let tot_d2: u64 = g_fast.nodes[2u64].slots[0u64].amount + g_fast.nodes[2u64].slots[1u64].amount
+    let tot_d3: u64 = g_fast.nodes[3u64].slots[0u64].amount + g_fast.nodes[3u64].slots[1u64].amount
+    assert tot_d2 + tot_d3 == 40u64 && tot_d2 > 0u64 && tot_d3 > 0u64
+}
+
+test "shared_factory_three_mod_vanilla_powah_charging_gadgets_zero_sum" {
+    let k_coal: u64 = 4001u64
+    let k_burn: u64 = 9002u64
+    let g: SharedFactoryGraph = SharedFactoryGraph.new()
+    let epoch: u64 = 0x5566_7788u64
+
+    // Mod 10 (`pulse-vanilla`): Vanilla Chest (2 Coal) + Hopper at (0, 64, 0) pushing EAST into Powah Furnator.
+    let v_chest: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    v_chest.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, k_coal, 0u32, 2u64, 64u64))
+    let v_port: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 0i32, 64i32, 0i32, 5u8, PORT_DIR_SEND, TYPED_DOMAIN_ITEM, 1u64,
+    )
+    v_port.interval_ticks = 8u32
+    let sg_van: FactorySubgraph = FactorySubgraph.new(
+        10u32, 100u64, 1u64, epoch, 100u64, true,
+        [move v_chest],
+        [],
+        [move v_port],
+    )
+    let (st1, pl1, _): (u16, u16, u64) = g.upsert_subgraph(move sg_van, 100u64)
+    assert st1 == STITCH_OK && pl1 == 0u16
+
+    // Mod 20 (`powah`): Furnator at (1, 64, 0) receiving Coal from WEST, burning 1 Coal -> 1600 burn -> 20 FE/t, exporting EAST.
+    let p_furn: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    p_furn.slots.push(factory_locked_slot(0u16, SLOT_ROLE_FUEL, TYPED_DOMAIN_ITEM, k_coal, 0u32, 0u64, 64u64))
+    p_furn.slots.push(factory_locked_slot(1u16, SLOT_ROLE_INTERNAL, TYPED_DOMAIN_INTERNAL, k_burn, 0u32, 0u64, 1600u64))
+    p_furn.slots.push(factory_slot(2u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, 20_000u64))
+    let pr0: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED | RULE_FLAG_WHEN_OUTPUT_EMPTY)
+    pr0.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: k_coal, meta_id: 0u32, amount: 1u64 })
+    pr0.outputs.push(RecipeTerm { slot_idx: 1u16, resource_key: k_burn, meta_id: 0u32, amount: 1600u64 })
+    p_furn.rules.push(move pr0)
+    let pr1: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED)
+    pr1.tick_inputs.push(RecipeTerm { slot_idx: 1u16, resource_key: k_burn, meta_id: 0u32, amount: 1u64 })
+    pr1.tick_outputs.push(RecipeTerm { slot_idx: 2u16, resource_key: RES_KEY_ENERGY, meta_id: 0u32, amount: 20u64 })
+    p_furn.rules.push(move pr1)
+
+    let p_in_coal: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 1i32, 64i32, 0i32, 4u8, PORT_DIR_RECEIVE, TYPED_DOMAIN_ITEM, 64u64,
+    )
+    p_in_coal.slot_mask = 1u64 << 0u64
+    let p_out_fe: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 1i32, 64i32, 0i32, 5u8, PORT_DIR_SEND, TYPED_DOMAIN_ENERGY, 80u64,
+    )
+    p_out_fe.slot_mask = 1u64 << 2u64
+    let sg_pow: FactorySubgraph = FactorySubgraph.new(
+        20u32, 200u64, 1u64, epoch, 100u64, true,
+        [move p_furn],
+        [],
+        [move p_in_coal, move p_out_fe],
+    )
+    let (st2, pl2, _): (u16, u16, u64) = g.upsert_subgraph(move sg_pow, 100u64)
+    assert st2 == STITCH_OK && pl2 == 1u16
+
+    // Mod 30 (`charginggadgets`): Station at (2, 64, 0) receiving FE from WEST (staggered join at tick 200!).
+    let c_sta: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    c_sta.slots.push(factory_slot(0u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, 1_000_000u64))
+    let c_in_fe: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 2i32, 64i32, 0i32, 4u8, PORT_DIR_RECEIVE, TYPED_DOMAIN_ENERGY, 1_000_000u64,
+    )
+    let sg_cg: FactorySubgraph = FactorySubgraph.new(
+        30u32, 300u64, 1u64, epoch, 200u64, true,
+        [move c_sta],
+        [],
+        [move c_in_fe],
+    )
+    // Staggered join at tick 200 pre-settles Vanilla + Powah solo for 100 ticks (0 retroactive FE to CG!).
+    let (st3, pl3, pre3): (u16, u16, u64) = g.upsert_subgraph(move sg_cg, 200u64)
+    assert st3 == STITCH_OK && pl3 == 1u16 && pre3 == 100u64
+
+    // Advance 4,000 more ticks (200 -> 4,200): both Coals burn completely -> 64,000 FE total flows into CG Station!
+    let out_cg: FactorySettleOutcome = g.settle_subgraph(30u32, 300u64, epoch, 4_200u64, SubgraphSettleOpts {
+        max_offscreen_ticks: 0u64, max_events: 65_536u32, expected_topology_rev: 1u64, detach: true, claim_only: false,
+    })
+    assert out_cg.status == STITCH_OK && out_cg.completed && out_cg.cross_mod_active
+    assert out_cg.nodes[0u64].slots[0u64].amount == 64_000u64
+    assert out_cg.port_deltas.len() == 1u64 && out_cg.port_deltas[0u64].net_delta == 64_000i64
+
+    // Powah reloads and claims both its +2 Coal import AND its -64,000 FE export!
+    let out_pow: FactorySettleOutcome = g.settle_subgraph(20u32, 200u64, epoch, 4_200u64, SubgraphSettleOpts {
+        max_offscreen_ticks: 0u64, max_events: 65_536u32, expected_topology_rev: 1u64, detach: true, claim_only: true,
+    })
+    assert out_pow.status == STITCH_OK && out_pow.new_ticks_advanced == 0u64
+    assert out_pow.nodes[0u64].slots[0u64].amount == 0u64
+    assert out_pow.nodes[0u64].slots[1u64].amount == 0u64
+    assert out_pow.nodes[0u64].slots[2u64].amount == 0u64
+    assert out_pow.port_deltas.len() == 2u64
+    assert out_pow.port_deltas[0u64].res.domain == TYPED_DOMAIN_ITEM && out_pow.port_deltas[0u64].net_delta == 2i64
+    assert out_pow.port_deltas[1u64].res.domain == TYPED_DOMAIN_ENERGY && out_pow.port_deltas[1u64].net_delta == -64_000i64
+
+    // Vanilla chest breaks and calls CLAIM_ONLY | DETACH -> receives exact -2 Coal debit (zero duplication!).
+    let out_van: FactorySettleOutcome = g.settle_subgraph(10u32, 100u64, epoch, 4_250u64, SubgraphSettleOpts {
+        max_offscreen_ticks: 0u64, max_events: 65_536u32, expected_topology_rev: 1u64, detach: true, claim_only: true,
+    })
+    assert out_van.status == STITCH_OK && out_van.new_ticks_advanced == 0u64
+    assert out_van.nodes[0u64].slots[0u64].amount == 0u64
+    assert out_van.port_deltas.len() == 1u64
+    assert out_van.port_deltas[0u64].res.domain == TYPED_DOMAIN_ITEM && out_van.port_deltas[0u64].net_delta == -2i64
+
+    // Strict zero-sum conservation across ALL 3 independent mods on BOTH domains!
+    assert out_van.port_deltas[0u64].net_delta + out_pow.port_deltas[0u64].net_delta == 0i64
+    assert out_pow.port_deltas[1u64].net_delta + out_cg.port_deltas[0u64].net_delta == 0i64
+    assert g.subgraph_count() == 0u64
+}
+
+test "shared_factory_wireless_cross_dim_and_half_loaded_live_tap_conservation" {
+    let k_coal: u64 = 6001u64
+    let k_burn: u64 = 9006u64
+    let k_ore: u64 = 6002u64
+    let ch_ns: u64 = 0x504F_5741_4845_4E44u64 // "POWAHEND"
+    let ch_id: u64 = 7u64
+    let epoch: u64 = 0xAAAA_BBBBu64
+    let g: SharedFactoryGraph = SharedFactoryGraph.new()
+
+    // 1. Unloaded Nether Reactor (dim = -1) parked at tick 100 with 1 Coal (32,000 FE @ 20 FE/t) on wireless channel 7.
+    let n_reac: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n_reac.slots.push(factory_locked_slot(0u16, SLOT_ROLE_FUEL, TYPED_DOMAIN_ITEM, k_coal, 0u32, 1u64, 64u64))
+    n_reac.slots.push(factory_locked_slot(1u16, SLOT_ROLE_INTERNAL, TYPED_DOMAIN_INTERNAL, k_burn, 0u32, 0u64, 1600u64))
+    n_reac.slots.push(factory_slot(2u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, 100_000u64))
+    let r0: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED | RULE_FLAG_WHEN_OUTPUT_EMPTY)
+    r0.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: k_coal, meta_id: 0u32, amount: 1u64 })
+    r0.outputs.push(RecipeTerm { slot_idx: 1u16, resource_key: k_burn, meta_id: 0u32, amount: 1600u64 })
+    n_reac.rules.push(move r0)
+    let r1: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED)
+    r1.tick_inputs.push(RecipeTerm { slot_idx: 1u16, resource_key: k_burn, meta_id: 0u32, amount: 1u64 })
+    r1.tick_outputs.push(RecipeTerm { slot_idx: 2u16, resource_key: RES_KEY_ENERGY, meta_id: 0u32, amount: 20u64 })
+    n_reac.rules.push(move r1)
+
+    let p_ch_out: FactoryBoundaryPort = factory_channel_port(1u64, ch_ns, ch_id, PORT_DIR_SEND, TYPED_DOMAIN_ENERGY, 80u64)
+    p_ch_out.slot_mask = 1u64 << 2u64
+    let sg_nether: FactorySubgraph = FactorySubgraph.new(
+        10u32, 101u64, 1u64, epoch, 100u64, true,
+        [move n_reac],
+        [],
+        [move p_ch_out],
+    )
+    let (st1, pl1, _): (u16, u16, u64) = g.upsert_subgraph(move sg_nether, 100u64)
+    assert st1 == STITCH_OK && pl1 == 0u16
+
+    // 2. Loaded Overworld Base taps wireless channel 7 at 1 Hz (ticks 120, 140, 160):
+    //    Tick 120 (20t elapsed): reactor produced 400 FE; port budget = 20 * 80 = 1600 -> base pulls 400 FE!
+    let ch_dim: i32 = (ch_id & 0xFFFF_FFFFu64).to_i32()
+    let ch_x: i32 = (ch_ns & 0xFFFF_FFFFu64).to_i32()
+    let ch_y: i32 = ((ch_ns >> 32u64) & 0xFFFF_FFFFu64).to_i32()
+    let ch_z: i32 = ((ch_id >> 32u64) & 0xFFFF_FFFFu64).to_i32()
+
+    let t1: LiveTapOutcome = g.live_tap(epoch, 120u64, LiveTapReq {
+        tap_mode: TAP_MODE_EXTRACT, face: PORT_FACE_CHANNEL, domain: TYPED_DOMAIN_ENERGY,
+        dim: ch_dim, x: ch_x, y: ch_y, z: ch_z,
+        resource_key: RES_KEY_ENERGY, meta_id: 0u32, want_amount: 10_000u64,
+        max_offscreen_ticks: 0u64, max_events: 65_536u32,
+    })
+    assert t1.status == STITCH_OK && t1.peer_found && t1.moved_amount == 400u64 && t1.peer_remaining == 0u64
+
+    // Same-tick spam tap at tick 120 must move 0 (anti-spam cap + buffer empty).
+    let t_spam: LiveTapOutcome = g.live_tap(epoch, 120u64, LiveTapReq {
+        tap_mode: TAP_MODE_EXTRACT, face: PORT_FACE_CHANNEL, domain: TYPED_DOMAIN_ENERGY,
+        dim: ch_dim, x: ch_x, y: ch_y, z: ch_z,
+        resource_key: RES_KEY_ENERGY, meta_id: 0u32, want_amount: 10_000u64,
+        max_offscreen_ticks: 0u64, max_events: 65_536u32,
+    })
+    assert t_spam.status == STITCH_OK && t_spam.moved_amount == 0u64
+
+    // Tick 160 (40 more ticks -> 800 FE produced): base pulls 500 FE, leaving 300 FE buffered in reactor.
+    let t2: LiveTapOutcome = g.live_tap(epoch, 160u64, LiveTapReq {
+        tap_mode: TAP_MODE_EXTRACT, face: PORT_FACE_CHANNEL, domain: TYPED_DOMAIN_ENERGY,
+        dim: ch_dim, x: ch_x, y: ch_y, z: ch_z,
+        resource_key: RES_KEY_ENERGY, meta_id: 0u32, want_amount: 500u64,
+        max_offscreen_ticks: 0u64, max_events: 65_536u32,
+    })
+    assert t2.status == STITCH_OK && t2.moved_amount == 500u64 && t2.peer_remaining == 300u64
+
+    // 3. Now Overworld Base ALSO unloads at tick 160 and parks an unloaded Ender Gate receiver on channel 7!
+    let n_base: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n_base.slots.push(factory_slot(0u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, 100_000u64))
+    let p_ch_in: FactoryBoundaryPort = factory_channel_port(1u64, ch_ns, ch_id, PORT_DIR_RECEIVE, TYPED_DOMAIN_ENERGY, 100_000u64)
+    let sg_overworld: FactorySubgraph = FactorySubgraph.new(
+        20u32, 202u64, 1u64, epoch, 160u64, true,
+        [move n_base],
+        [],
+        [move p_ch_in],
+    )
+    let (st2, pl2, _): (u16, u16, u64) = g.upsert_subgraph(move sg_overworld, 160u64)
+    assert st2 == STITCH_OK && pl2 == 1u16
+
+    // Advance to tick 2,000 -> remaining 31,100 FE (300 buffered + 1540t * 20 FE/t) flows over channel 7 to Overworld!
+    let out_ow: FactorySettleOutcome = g.settle_subgraph(20u32, 202u64, epoch, 2_000u64, SubgraphSettleOpts {
+        max_offscreen_ticks: 0u64, max_events: 65_536u32, expected_topology_rev: 1u64, detach: true, claim_only: false,
+    })
+    assert out_ow.status == STITCH_OK && out_ow.completed && out_ow.cross_mod_active
+    assert out_ow.nodes[0u64].slots[0u64].amount == 31_100u64
+
+    // Nether Reactor reloads and claims: exact -32,000 FE exported (900 live-tapped + 31,100 unloaded-stitched)!
+    let out_ne: FactorySettleOutcome = g.settle_subgraph(10u32, 101u64, epoch, 2_000u64, SubgraphSettleOpts {
+        max_offscreen_ticks: 0u64, max_events: 65_536u32, expected_topology_rev: 1u64, detach: true, claim_only: true,
+    })
+    assert out_ne.status == STITCH_OK && out_ne.nodes[0u64].slots[0u64].amount == 0u64
+    assert out_ne.nodes[0u64].slots[1u64].amount == 0u64 && out_ne.nodes[0u64].slots[2u64].amount == 0u64
+    assert out_ne.port_deltas.len() == 1u64 && out_ne.port_deltas[0u64].net_delta == -32_000i64
+    // Exact conservation: 400 + 500 (loaded live taps) + 31,100 (unloaded wireless) == 32,000 FE!
+    assert t1.moved_amount + t2.moved_amount + out_ow.nodes[0u64].slots[0u64].amount == 32_000u64
+
+    // 4. Physical seam live insert + wildcard unsorted extract on an unloaded mixed chest at (16, 64, 0) facing WEST (4):
+    let n_chest: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n_chest.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    let p_west: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 16i32, 64i32, 0i32, 4u8, PORT_DIR_BOTH, TYPED_DOMAIN_ITEM, 16u64,
+    )
+    let sg_chest: FactorySubgraph = FactorySubgraph.new(
+        30u32, 303u64, 1u64, epoch, 2_000u64, true,
+        [move n_chest],
+        [],
+        [move p_west],
+    )
+    let (st3, _, _): (u16, u16, u64) = g.upsert_subgraph(move sg_chest, 2_000u64)
+    assert st3 == STITCH_OK
+
+    // Loaded neighbor at (15, 64, 0) pushes 12 k_ore EAST (face 5) into unloaded chest at (16, 64, 0) WEST (face 4):
+    let ins: LiveTapOutcome = g.live_tap(epoch, 2_001u64, LiveTapReq {
+        tap_mode: TAP_MODE_INSERT, face: 5u8, domain: TYPED_DOMAIN_ITEM,
+        dim: 0i32, x: 15i32, y: 64i32, z: 0i32,
+        resource_key: k_ore, meta_id: 0u32, want_amount: 12u64,
+        max_offscreen_ticks: 0u64, max_events: 65_536u32,
+    })
+    assert ins.status == STITCH_OK && ins.peer_found && ins.moved_amount == 12u64 && ins.peer_remaining == 52u64
+
+    // Loaded neighbor pulls back 5 items using wildcard resource_key == 0 at tick 2,002:
+    let ext: LiveTapOutcome = g.live_tap(epoch, 2_002u64, LiveTapReq {
+        tap_mode: TAP_MODE_EXTRACT, face: 5u8, domain: TYPED_DOMAIN_ITEM,
+        dim: 0i32, x: 15i32, y: 64i32, z: 0i32,
+        resource_key: 0u64, meta_id: 0u32, want_amount: 5u64,
+        max_offscreen_ticks: 0u64, max_events: 65_536u32,
+    })
+    assert ext.status == STITCH_OK && ext.moved_resource_key == k_ore && ext.moved_amount == 5u64 && ext.peer_remaining == 7u64
+
+    // Chest reloads -> exact net +7 k_ore and 7 k_ore in slot 0!
+    let out_ch: FactorySettleOutcome = g.settle_subgraph(30u32, 303u64, epoch, 2_002u64, SubgraphSettleOpts {
+        max_offscreen_ticks: 0u64, max_events: 65_536u32, expected_topology_rev: 1u64, detach: true, claim_only: false,
+    })
+    assert out_ch.status == STITCH_OK && out_ch.nodes[0u64].slots[0u64].amount == 7u64
+    assert out_ch.port_deltas.len() == 1u64 && out_ch.port_deltas[0u64].net_delta == 7i64
+}
+
+priv fn build_helium_rnr_graph() -> FactoryGraph {
+    let gf: FactoryGraph = FactoryGraph.new()
+    let nd: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    nd.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 8888u64, 0u32, 10u64, 64u64))
+    nd.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 9999u64, 0u32, 10u64, 100u64))
+    let rr0: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED | RULE_FLAG_REQUIRE_NEXT_READY)
+    rr0.outputs.push(RecipeTerm { slot_idx: 1u16, resource_key: 9999u64, meta_id: 0u32, amount: 1u64 })
+    let rr1: RecipeRule = RecipeRule.new(1u32, 0u32, 0u8) // disabled probe rule
+    rr1.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 8888u64, meta_id: 0u32, amount: 5u64 })
+    nd.rules.push(move rr0)
+    nd.rules.push(move rr1)
+    let sink: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    sink.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    gf.upsert_node(move nd)
+    gf.upsert_node(move sink)
+    gf.add_edge(factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 1u64))
+    gf
+}
+
+test "helium_regression_overlapping_terms_require_next_ready_and_live_tap_budget" {
+    // Regression 1 (P0 #1): overlapping tick_inputs + inputs on slot 0 (5 < 2+4) must NOT duplicate diamond!
+    let g1: FactoryGraph = FactoryGraph.new()
+    let n1: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n1.slots.push(factory_slot(0u16, SLOT_ROLE_ENERGY, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 5u64, 100u64))
+    n1.slots.push(factory_slot(1u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    let r_ov: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED)
+    r_ov.tick_inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: RES_KEY_ENERGY, meta_id: 0u32, amount: 2u64 })
+    r_ov.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: RES_KEY_ENERGY, meta_id: 0u32, amount: 4u64 })
+    r_ov.outputs.push(RecipeTerm { slot_idx: 1u16, resource_key: 7777u64, meta_id: 0u32, amount: 1u64 })
+    n1.rules.push(move r_ov)
+    g1.upsert_node(move n1)
+    let _ = g1.advance_exact(5u64, 0u32)
+    assert g1.nodes[0u64].slots[0u64].amount == 5u64 && g1.nodes[0u64].slots[1u64].amount == 0u64
+
+    // Regression 2 (P0 #2): RULE_FLAG_REQUIRE_NEXT_READY active jump must match step_one_tick()^9 bit-for-bit!
+    let ga: FactoryGraph = build_helium_rnr_graph()
+    let gb: FactoryGraph = build_helium_rnr_graph()
+    let _ = ga.advance_exact(9u64, 0u32)
+    for _ in 0u64..9u64 { let _ = gb.step_one_tick() }
+    gb.sync_edge_phases()
+    assert_factory_eq("rnr_parity", ga, gb)
+    assert ga.nodes[0u64].slots[1u64].amount == 15u64
+
+    // Regression 3 (P0 #4): live_tap zero-elapsed == 0, partial-draw preserves periodic pulses, idle polling never banks!
+    let sg: SharedFactoryGraph = SharedFactoryGraph.new()
+    let ep: u64 = 0x1234u64
+    let n_hop: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n_hop.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 5555u64, 0u32, 10u64, 64u64))
+    let p_hop: FactoryBoundaryPort = factory_boundary_port(1u64, 0i32, 1i32, 64i32, 0i32, 4u8, PORT_DIR_SEND, TYPED_DOMAIN_ITEM, 1u64)
+    p_hop.interval_ticks = 8u32
+    let fsg: FactorySubgraph = FactorySubgraph.new(1u32, 1u64, 1u64, ep, 0u64, true, [move n_hop], [], [move p_hop])
+    let (st_u, _, _): (u16, u16, u64) = sg.upsert_subgraph(move fsg, 0u64)
+    assert st_u == STITCH_OK
+
+    // At t == 0 (0 elapsed ticks): must move 0!
+    let t0: LiveTapOutcome = sg.live_tap(ep, 0u64, LiveTapReq {
+        tap_mode: TAP_MODE_EXTRACT, face: 5u8, domain: TYPED_DOMAIN_ITEM,
+        dim: 0i32, x: 0i32, y: 64i32, z: 0i32, resource_key: 0u64, meta_id: 0u32,
+        want_amount: 10u64, max_offscreen_ticks: 0u64, max_events: 65_536u32,
+    })
+    assert t0.moved_amount == 0u64
+
+    // At t == 80 (10 pulses earned), partial draw of 1 item preserves the other 9 pulses at t == 81!
+    let t80: LiveTapOutcome = sg.live_tap(ep, 80u64, LiveTapReq {
+        tap_mode: TAP_MODE_EXTRACT, face: 5u8, domain: TYPED_DOMAIN_ITEM,
+        dim: 0i32, x: 0i32, y: 64i32, z: 0i32, resource_key: 0u64, meta_id: 0u32,
+        want_amount: 1u64, max_offscreen_ticks: 0u64, max_events: 65_536u32,
+    })
+    assert t80.moved_amount == 1u64 && t80.peer_remaining == 9u64
+
+    let t81: LiveTapOutcome = sg.live_tap(ep, 81u64, LiveTapReq {
+        tap_mode: TAP_MODE_EXTRACT, face: 5u8, domain: TYPED_DOMAIN_ITEM,
+        dim: 0i32, x: 0i32, y: 64i32, z: 0i32, resource_key: 0u64, meta_id: 0u32,
+        want_amount: 9u64, max_offscreen_ticks: 0u64, max_events: 65_536u32,
+    })
+    assert t81.moved_amount == 9u64 && t81.peer_remaining == 0u64
+
+    // Regression 4 (Helium Re-Audit P0 A): stalled `will_complete` rule with overlapping `tick_inputs` + `inputs`
+    // (`ct = 2, pt = 1`, `tick_inputs = 3` + `inputs = 3` = 6 needed, `slot 0 = 4`, inflow `1/t`) must match `step_one_tick()^5`!
+    let ga2: FactoryGraph = FactoryGraph.new()
+    let gb2: FactoryGraph = FactoryGraph.new()
+    for which in 0u64..2u64 {
+        let na: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+        na.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 4242u64, 0u32, 4u64, 64u64))
+        na.slots.push(factory_slot(1u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+        let ro: RecipeRule = RecipeRule.new(2u32, 1u32, RULE_FLAG_ENABLED)
+        ro.tick_inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 4242u64, meta_id: 0u32, amount: 3u64 })
+        ro.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 4242u64, meta_id: 0u32, amount: 3u64 })
+        ro.outputs.push(RecipeTerm { slot_idx: 1u16, resource_key: 4343u64, meta_id: 0u32, amount: 1u64 })
+        na.rules.push(move ro)
+        let nb: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+        nb.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 4242u64, 0u32, 64u64, 64u64))
+        if which == 0u64 {
+            ga2.upsert_node(move na)
+            ga2.upsert_node(move nb)
+            ga2.add_edge(factory_edge(2u64, 1u64, TYPED_DOMAIN_ITEM, 1u64))
+        } else {
+            gb2.upsert_node(move na)
+            gb2.upsert_node(move nb)
+            gb2.add_edge(factory_edge(2u64, 1u64, TYPED_DOMAIN_ITEM, 1u64))
+        }
+    }
+    let _ = ga2.advance_exact(5u64, 0u32)
+    for _ in 0u64..5u64 { let _ = gb2.step_one_tick() }
+    gb2.sync_edge_phases()
+    assert_factory_eq("stalled_will_complete_overlap", ga2, gb2)
+    assert ga2.nodes[0u64].slots[0u64].amount == 0u64 && ga2.nodes[0u64].slots[1u64].amount == 1u64 && ga2.nodes[0u64].rules[0u64].progress_ticks == 1u32
+
+    // Regression 5 (Helium Re-Audit P1 B & C): `p_rate = 4, iv = 8` delivers full 12/12 across 12x1 partial draws
+    // at `t = 124`, and wildcard multi-peer extract preserves non-matching Peer 1's tap clock!
+    let sg2: SharedFactoryGraph = SharedFactoryGraph.new()
+    let ch_ns: u64 = 0xCAFEu64
+    let ch_id: u64 = 1u64
+    let np0: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    np0.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 1001u64, 0u32, 12u64, 64u64))
+    let pp0: FactoryBoundaryPort = factory_channel_port(1u64, ch_ns, ch_id, PORT_DIR_SEND, TYPED_DOMAIN_ITEM, 4u64)
+    pp0.interval_ticks = 8u32
+    let f0: FactorySubgraph = FactorySubgraph.new(1u32, 1u64, 1u64, ep, 100u64, true, [move np0], [], [move pp0])
+    let (st0, _, _): (u16, u16, u64) = sg2.upsert_subgraph(move f0, 100u64)
+    assert st0 == STITCH_OK
+
+    let np1: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    np1.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 2002u64, 0u32, 12u64, 64u64))
+    let pp1: FactoryBoundaryPort = factory_channel_port(1u64, ch_ns, ch_id, PORT_DIR_SEND, TYPED_DOMAIN_ITEM, 4u64)
+    pp1.interval_ticks = 8u32
+    let f1: FactorySubgraph = FactorySubgraph.new(2u32, 2u64, 1u64, ep, 100u64, true, [move np1], [], [move pp1])
+    let (st1, _, _): (u16, u16, u64) = sg2.upsert_subgraph(move f1, 100u64)
+    assert st1 == STITCH_OK
+
+    // 12 partial draws of 1 unit at `t = 124` (3 pulses * 4 = 12) must drain all 12 of key 1001 from Peer 0!
+    let ch_dim: i32 = (ch_id & 0xFFFF_FFFFu64).to_i32()
+    let ch_x: i32 = (ch_ns & 0xFFFF_FFFFu64).to_i32()
+    let ch_y: i32 = ((ch_ns >> 32u64) & 0xFFFF_FFFFu64).to_i32()
+    let ch_z: i32 = ((ch_id >> 32u64) & 0xFFFF_FFFFu64).to_i32()
+    let got_a: u64 = 0u64
+    for _ in 0u64..12u64 {
+        let r_a: LiveTapOutcome = sg2.live_tap(ep, 124u64, LiveTapReq {
+            tap_mode: TAP_MODE_EXTRACT, face: PORT_FACE_CHANNEL, domain: TYPED_DOMAIN_ITEM,
+            dim: ch_dim, x: ch_x, y: ch_y, z: ch_z,
+            resource_key: 0u64, meta_id: 0u32, want_amount: 1u64,
+            max_offscreen_ticks: 0u64, max_events: 65_536u32,
+        })
+        assert r_a.moved_resource_key == 1001u64 && r_a.moved_amount == 1u64
+        got_a += r_a.moved_amount
+    }
+    assert got_a == 12u64
+    // Now wildcard call immediately draws all 12 of key 2002 from Peer 1 (whose tap clock was never burned)!
+    let r_b: LiveTapOutcome = sg2.live_tap(ep, 124u64, LiveTapReq {
+        tap_mode: TAP_MODE_EXTRACT, face: PORT_FACE_CHANNEL, domain: TYPED_DOMAIN_ITEM,
+        dim: ch_dim, x: ch_x, y: ch_y, z: ch_z,
+        resource_key: 0u64, meta_id: 0u32, want_amount: 20u64,
+        max_offscreen_ticks: 0u64, max_events: 65_536u32,
+    })
+    assert r_b.moved_resource_key == 2002u64 && r_b.moved_amount == 12u64 && r_b.peer_remaining == 0u64
+
+    // Regression 6 (Helium Final P0): intra-tick threshold crossing where Rule 0 stalls (`2 < 3`)
+    // and Rule 1 on the same node pushes `slot 0: 2 -> 3` during Phase B must match `step_one_tick()^5`!
+    let ga3: FactoryGraph = FactoryGraph.new()
+    let gb3: FactoryGraph = FactoryGraph.new()
+    for which in 0u64..2u64 {
+        let nd: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+        nd.slots.push(factory_slot(0u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ITEM, 100u64, 0u32, 2u64, 64u64))
+        nd.slots.push(factory_slot(1u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ITEM, 200u64, 0u32, 0u64, 64u64))
+        nd.slots.push(factory_slot(2u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ITEM, 300u64, 0u32, 50u64, 64u64))
+        let r0: RecipeRule = RecipeRule.new(2u32, 1u32, RULE_FLAG_ENABLED)
+        r0.tick_inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 100u64, meta_id: 0u32, amount: 1u64 })
+        r0.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 100u64, meta_id: 0u32, amount: 2u64 })
+        r0.outputs.push(RecipeTerm { slot_idx: 1u16, resource_key: 200u64, meta_id: 0u32, amount: 1u64 })
+        let r1: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED)
+        r1.tick_inputs.push(RecipeTerm { slot_idx: 2u16, resource_key: 300u64, meta_id: 0u32, amount: 1u64 })
+        r1.tick_outputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 100u64, meta_id: 0u32, amount: 1u64 })
+        nd.rules.push(move r0)
+        nd.rules.push(move r1)
+        if which == 0u64 {
+            ga3.upsert_node(move nd)
+        } else {
+            gb3.upsert_node(move nd)
+        }
+    }
+    let _ = ga3.advance_exact(5u64, 0u32)
+    for _ in 0u64..5u64 { let _ = gb3.step_one_tick() }
+    gb3.sync_edge_phases()
+    assert_factory_eq("intra_tick_threshold_crossing", ga3, gb3)
+    assert ga3.nodes[0u64].slots[0u64].amount == 3u64
+    assert ga3.nodes[0u64].slots[1u64].amount == 1u64
+    assert ga3.nodes[0u64].slots[2u64].amount == 45u64
+
+    // Regression 7 (Helium Sign-Off P0): active `ct > 1` rule `inputs`/`outputs` intra-tick margin
+    // (Counterexample A: `max_out` on inputs; Counterexample B: `max_in` on outputs) must match `step_one_tick()^6`!
+    let ga4: FactoryGraph = FactoryGraph.new()
+    let gb4: FactoryGraph = FactoryGraph.new()
+    for which in 0u64..2u64 {
+        let nd: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+        nd.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 1u64, 0u32, 16u64, 100u64))
+        let r0: RecipeRule = RecipeRule.new(10u32, 0u32, RULE_FLAG_ENABLED)
+        r0.tick_inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 1u64, meta_id: 0u32, amount: 5u64 })
+        let r1: RecipeRule = RecipeRule.new(10u32, 0u32, RULE_FLAG_ENABLED)
+        r1.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 1u64, meta_id: 0u32, amount: 10u64 })
+        r1.tick_outputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 1u64, meta_id: 0u32, amount: 4u64 })
+        nd.rules.push(move r0)
+        nd.rules.push(move r1)
+        if which == 0u64 { ga4.upsert_node(move nd) } else { gb4.upsert_node(move nd) }
+    }
+    let _ = ga4.advance_exact(6u64, 0u32)
+    for _ in 0u64..6u64 { let _ = gb4.step_one_tick() }
+    gb4.sync_edge_phases()
+    assert_factory_eq("active_ct_gt1_input_margin", ga4, gb4)
+    assert ga4.nodes[0u64].slots[0u64].amount == 4u64
+    assert ga4.nodes[0u64].rules[0u64].progress_ticks == 4u32 && ga4.nodes[0u64].rules[1u64].progress_ticks == 2u32
+
+    let ga5: FactoryGraph = FactoryGraph.new()
+    let gb5: FactoryGraph = FactoryGraph.new()
+    for which in 0u64..2u64 {
+        let nd: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+        nd.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 1u64, 0u32, 84u64, 100u64))
+        let r0: RecipeRule = RecipeRule.new(10u32, 0u32, RULE_FLAG_ENABLED)
+        r0.tick_outputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 1u64, meta_id: 0u32, amount: 5u64 })
+        let r1: RecipeRule = RecipeRule.new(10u32, 0u32, RULE_FLAG_ENABLED)
+        r1.outputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 1u64, meta_id: 0u32, amount: 10u64 })
+        r1.tick_inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 1u64, meta_id: 0u32, amount: 4u64 })
+        nd.rules.push(move r0)
+        nd.rules.push(move r1)
+        if which == 0u64 { ga5.upsert_node(move nd) } else { gb5.upsert_node(move nd) }
+    }
+    let _ = ga5.advance_exact(6u64, 0u32)
+    for _ in 0u64..6u64 { let _ = gb5.step_one_tick() }
+    gb5.sync_edge_phases()
+    assert_factory_eq("active_ct_gt1_output_margin", ga5, gb5)
+    assert ga5.nodes[0u64].slots[0u64].amount == 96u64
+    assert ga5.nodes[0u64].rules[0u64].progress_ticks == 4u32 && ga5.nodes[0u64].rules[1u64].progress_ticks == 2u32
+
+    // Regression 8 (Helium Theorem Audit Counterexamples A & B):
+    // 8a. Transient mid-tick pass-through on periodic edge `P` (`B->A` prio 10, `A->C` periodic prio 5, `A->D` prio 0).
+    let ga6: FactoryGraph = FactoryGraph.new()
+    let gb6: FactoryGraph = FactoryGraph.new()
+    for which in 0u64..2u64 {
+        let nb: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+        nb.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 1u64, 0u32, 100u64, 1_000u64))
+        let na: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+        na.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+        let nc: FactoryNode = FactoryNode.new(3u64, FNODE_FLAG_ENABLED)
+        nc.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+        let nd: FactoryNode = FactoryNode.new(4u64, FNODE_FLAG_ENABLED)
+        nd.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 1u64, 0u32, 10u64, 1_000u64))
+        let e1: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 5u64)
+        e1.priority = 10i32
+        let ep_edge: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_ITEM, 1u64)
+        ep_edge.interval_ticks = 10u32
+        ep_edge.phase_ticks = 1u32
+        ep_edge.priority = 5i32
+        let e2: FactoryEdge = factory_edge(2u64, 4u64, TYPED_DOMAIN_ITEM, 5u64)
+        e2.priority = 0i32
+        if which == 0u64 {
+            ga6.upsert_node(move nb); ga6.upsert_node(move na); ga6.upsert_node(move nc); ga6.upsert_node(move nd)
+            ga6.add_edge(move e1); ga6.add_edge(move ep_edge); ga6.add_edge(move e2)
+        } else {
+            gb6.upsert_node(move nb); gb6.upsert_node(move na); gb6.upsert_node(move nc); gb6.upsert_node(move nd)
+            gb6.add_edge(move e1); gb6.add_edge(move ep_edge); gb6.add_edge(move e2)
+        }
+    }
+    let _ = ga6.advance_exact(5u64, 0u32)
+    for _ in 0u64..5u64 { let _ = gb6.step_one_tick() }
+    gb6.sync_edge_phases()
+    assert_factory_eq("periodic_transient_passthrough", ga6, gb6)
+    assert ga6.nodes[2u64].slots[0u64].amount == 1u64 && ga6.nodes[3u64].slots[0u64].amount == 34u64
+
+    // 8b. Zero-net round trip with periodic LCM alignment (`iv=2`, `iv=3`, `iv=1`) must align at tick 6 (`B=0, A=0, C=5`)!
+    let ga7: FactoryGraph = FactoryGraph.new()
+    let gb7: FactoryGraph = FactoryGraph.new()
+    for which in 0u64..2u64 {
+        let nb: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+        nb.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 1u64, 0u32, 5u64, 64u64))
+        let na: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+        na.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+        let nc: FactoryNode = FactoryNode.new(3u64, FNODE_FLAG_ENABLED)
+        nc.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+        let e1: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 5u64)
+        e1.interval_ticks = 2u32; e1.phase_ticks = 1u32; e1.priority = 10i32
+        let ep_edge: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_ITEM, 5u64)
+        ep_edge.interval_ticks = 3u32; ep_edge.phase_ticks = 2u32; ep_edge.priority = 5i32
+        let e2: FactoryEdge = factory_edge(2u64, 1u64, TYPED_DOMAIN_ITEM, 5u64)
+        e2.priority = 0i32
+        if which == 0u64 {
+            ga7.upsert_node(move nb); ga7.upsert_node(move na); ga7.upsert_node(move nc)
+            ga7.add_edge(move e1); ga7.add_edge(move ep_edge); ga7.add_edge(move e2)
+        } else {
+            gb7.upsert_node(move nb); gb7.upsert_node(move na); gb7.upsert_node(move nc)
+            gb7.add_edge(move e1); gb7.add_edge(move ep_edge); gb7.add_edge(move e2)
+        }
+    }
+    let _ = ga7.advance_exact(10u64, 0u32)
+    for _ in 0u64..10u64 { let _ = gb7.step_one_tick() }
+    gb7.sync_edge_phases()
+    assert_factory_eq("zero_net_periodic_lcm", ga7, gb7)
+    assert ga7.nodes[0u64].slots[0u64].amount == 0u64 && ga7.nodes[2u64].slots[0u64].amount == 5u64
+}

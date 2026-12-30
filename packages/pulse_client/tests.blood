@@ -1,0 +1,25 @@
+namespace pulse_client
+
+test "factory_builder_encodes_and_decodes_cleanly" {
+    let b: FactoryBuilder = FactoryBuilder.new(42u64, 7u64)
+    let n0: u64 = b.add_node(1u64, NODE_ENABLED)
+    let _ = b.add_slot(n0, 0u16, SLOT_INPUT, DOMAIN_ITEM, 1001u64, 0u32, 16u64, 64u64)
+    let _ = b.add_locked_slot(n0, 1u16, SLOT_OUTPUT, DOMAIN_CHEMICAL, 2002u64, 0u32, 0u64, 10_000u64)
+    let r0: u64 = b.add_rule(n0, 100u32, 0u32, RULE_ENABLED)
+    b.rule_input(n0, r0, 0u16, 1001u64, 0u32, 1u64)
+    b.rule_output(n0, r0, 1u16, 2002u64, 0u32, 100u64)
+    let p0: u64 = b.add_port(1u64, 0i32, 10i32, 64i32, -5i32, 5u8, PORT_SEND, DOMAIN_CHEMICAL, 500u64)
+    b.set_port_timing(p0, 4u32, 1u32, 3i32)
+    b.set_port_slot_mask(p0, 1u64 << 1u64)
+    b.set_port_filter(p0, FILTER_WHITELIST, [2002u64])
+
+    let enc: Option<Vec<u8>> = encode_factory_upsert(b)
+    assert enc is .Some(_)
+    if enc is .Some(bytes) {
+        assert wire.get_u16_le(bytes.view_of(), 0u64) == PROTO_VERSION
+        assert wire.get_u64_le(bytes.view_of(), 4u64) == 42u64
+        assert wire.get_u64_le(bytes.view_of(), 12u64) == 7u64
+        assert wire.get_u16_le(bytes.view_of(), 20u64) == 1u16
+        assert wire.get_u16_le(bytes.view_of(), 24u64) == 1u16
+    }
+}
