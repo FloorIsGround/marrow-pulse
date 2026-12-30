@@ -14,7 +14,7 @@ It lets tech, automation, and farm mods keep unattended machines and factories p
 
 ## Installing on a Server
 
-Download `pulse-0.1.0.marrow` from the [Releases](https://github.com/FloorIsGround/marrow-pulse/releases) page (or build directly from `mod/`) and add it to your server modpack. Clients do **not** need to install Pulse.
+Download `pulse-0.1.1.marrow` from the [Releases](https://github.com/FloorIsGround/marrow-pulse/releases) page (or build directly from `mod/`) and add it to your server modpack. Clients do **not** need to install Pulse.
 
 ## Integrating Pulse in a Mod (Optional Dependency)
 

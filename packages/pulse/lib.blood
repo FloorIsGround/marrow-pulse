@@ -14,15 +14,28 @@ priv fn is_supported_service(service: u64) -> bool {
         || service == marrow.service_hash(LEGACY_SIM_HOST_SERVICE_V2)
 }
 
+priv const CLOCK_ATTACH_RETRY_TICKS: u64 = 20u64
+/// Periodic persistence cadence (20 ticks = 1s, fresher than Marrow's ~2s disk coalescer).
+/// `OP_WORLD_CLOCK` (`op6`), `OP_ISLAND_UPSERT` (`op7`), `OP_ISLAND_SETTLE` (`op8`), and
+/// `on_shutdown()` always flush immediately when dirty so `/save-all` and `/stop` remain
+/// exact to the single tick.
+priv const CLOCK_SAVE_INTERVAL_TICKS: u64 = 20u64
+
 priv struct HostRuntimeState {
     priv engine: SimHostEngine
     priv epoch_seeded: bool
+    priv attach_failed_once: bool
+    priv last_attach_try_tick: u64
+    priv save_retry: bool
 }
 
 priv fn make_boxed_state() -> std.Box<HostRuntimeState> {
     std.Box.new<HostRuntimeState>(HostRuntimeState {
         engine: SimHostEngine.new(1u32),
         epoch_seeded: false,
+        attach_failed_once: false,
+        last_attach_try_tick: 0u64,
+        save_retry: false,
     })
 }
 
@@ -46,6 +59,9 @@ priv fn persist_world_clock(mut rt: HostRuntimeState) needs { marrow.Save } {
         if marrow.Save.save_blob(pulse_core.WORLD_CLOCK_BLOB_KEY, buf) {
             rt.engine.clock_dirty = false
             rt.engine.last_saved_world_tick = rt.engine.world_clock.world_sim_tick
+            rt.save_retry = false
+        } else {
+            rt.save_retry = true
         }
     }
 }
@@ -77,27 +93,41 @@ priv fn read_or_create_world_clock(rt: HostRuntimeState) -> Option<(pulse_core.W
 }
 
 priv fn load_or_init_world_clock(mut rt: HostRuntimeState) needs { marrow.Core, marrow.Save } {
+    rt.attach_failed_once = false
     if read_or_create_world_clock(rt) is .Some((clk, is_new)) {
         rt.engine.load_world_clock(clk)
         if is_new {
             persist_world_clock(mut rt)
         }
     } else {
-        // Save files not mounted or transient read failure: reset per-world ephemeral state
-        // and leave `world_clock_loaded = false` so callers see `CLOCK_FLAG_PERSISTED_LOADED == 0`.
-        rt.engine.world_clock_loaded = false
-        rt.engine.clock_dirty = false
+        // Save files not mounted, transient read failure, or corrupt blob: wipe all prior
+        // world partitions so World A state can never leak into World B, and mark unloaded.
+        rt.engine.reset_world_ephemeral()
+        rt.attach_failed_once = true
+        rt.last_attach_try_tick = marrow.Core.tick()
     }
 }
 
 priv fn ensure_world_clock_attached(mut rt: HostRuntimeState) needs { marrow.Core, marrow.Save } {
-    if !rt.engine.world_clock_loaded {
-        if read_or_create_world_clock(rt) is .Some((clk, is_new)) {
-            rt.engine.attach_world_clock(clk)
-            if is_new {
-                persist_world_clock(mut rt)
-            }
+    if rt.engine.world_clock_loaded {
+        return
+    }
+    let now_host: u64 = marrow.Core.tick()
+    if rt.attach_failed_once
+        && now_host >= rt.last_attach_try_tick
+        && now_host - rt.last_attach_try_tick < CLOCK_ATTACH_RETRY_TICKS
+    {
+        return
+    }
+    if read_or_create_world_clock(rt) is .Some((clk, is_new)) {
+        rt.attach_failed_once = false
+        rt.engine.attach_world_clock(clk)
+        if is_new {
+            persist_world_clock(mut rt)
         }
+    } else {
+        rt.attach_failed_once = true
+        rt.last_attach_try_tick = now_host
     }
 }
 
@@ -155,11 +185,15 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     ensure_world_clock_attached(mut sl[0u64])
     let sample: HostClockSample = sample_host_clock(sl[0u64].engine.tick_flags)
     sl[0u64].engine.sync_clock(sample, .ServerTickHook)
-    // Keep the runtime's 32-byte Save blob current on every running tick advance; Marrow coalesces
-    // disk writes (~2s) and flushes atomically on world save, disconnect, and clean shutdown
-    // without requiring `.WorldWrite` or `.WorldSave`.
+    // Persist periodically (every 20 running ticks = 1s); `OP_WORLD_CLOCK` (op6),
+    // `OP_ISLAND_SETTLE` (op8), and `on_shutdown()` flush immediately when dirty so
+    // `/save-all` and `/stop` remain exact to the single tick without 20 Hz save churn.
     if sl[0u64].engine.clock_dirty {
-        persist_world_clock(mut sl[0u64])
+        let cur: u64 = sl[0u64].engine.world_clock.world_sim_tick
+        let saved: u64 = sl[0u64].engine.last_saved_world_tick
+        if sl[0u64].save_retry || cur < saved || cur - saved >= CLOCK_SAVE_INTERVAL_TICKS {
+            persist_world_clock(mut sl[0u64])
+        }
     }
 }
 
@@ -183,7 +217,9 @@ pub fn on_service_call(
     }
     sl[0u64].engine.sync_clock(sample, .ServiceCall)
     let resp: Vec<u8> = sl[0u64].engine.handle_call(caller_slot, op, req)
-    if (op == OP_ISLAND_SETTLE || op == OP_WORLD_CLOCK) && sl[0u64].engine.clock_dirty {
+    if (op == OP_ISLAND_UPSERT || op == OP_ISLAND_SETTLE || op == OP_WORLD_CLOCK)
+        && sl[0u64].engine.clock_dirty
+    {
         persist_world_clock(mut sl[0u64])
     }
     resp

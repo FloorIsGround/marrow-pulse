@@ -67,7 +67,7 @@ shutil.copyfile(host_dir / "LICENSE", dst / "LICENSE")
 """Mod {
     id: "pulse"
     name: "Pulse"
-    version: "0.1.0"
+    version: "0.1.1"
     description: "Optional server-only demand-driven simulation host for Marrow: durable world clock, exact offscreen automation islands, and per-caller isolated wake scheduling without chunk loaders or client pack changes."
     license: "MIT"
     authors: ["FloorIsGround"]

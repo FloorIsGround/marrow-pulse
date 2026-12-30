@@ -562,3 +562,51 @@ test "v2 scale: 10-hour (720,000 tick) dormant factory collapses in O(constraint
     }
     assert total_delivered == 200u64 * 250_000u64
 }
+
+test "v2 audit: max_offscreen_ticks cap holds across incremental max_events settles" {
+    // 1-tick-per-event island (Buffer 0/1000 fed by renewable Producer 10/t, uncapped Consumer -> forces stepping)
+    let isl: AutomationIsland = build_contention_island()
+    let clk: WorldSimClock = WorldSimClock { world_epoch: 7u64, world_sim_tick: 1_010u64, settlement_seq: 1u64 }
+    let total_sim: u64 = 0u64
+    let saw_incomplete: bool = false
+    let rounds: u64 = 0u64
+    while isl.last_settled_world_tick < 1_010u64 {
+        let r: IslandSettleResult = isl.settle(clk, 7u64, 50u64, 2u32)
+        total_sim += r.simulated_ticks
+        if !r.completed {
+            saw_incomplete = true
+        }
+        rounds += 1u64
+        assert rounds < 100u64
+        if r.completed { break }
+    }
+    assert saw_incomplete
+    assert total_sim == 50u64
+    assert isl.last_settled_world_tick == 1_010u64
+}
+
+test "v2 audit: anchored tick-0 fresh world vs unanchored legacy tick-0 and epoch mismatch" {
+    // 1. Fresh-world anchored at tick 0 settles [0, 100].
+    let fresh: AutomationIsland = build_charger_island()
+    fresh.set_anchor(99u64, 0u64)
+    let clk: WorldSimClock = WorldSimClock { world_epoch: 99u64, world_sim_tick: 100u64, settlement_seq: 1u64 }
+    let r1: IslandSettleResult = fresh.settle(clk, 0u64, 0u64, 0u32)
+    assert r1.completed && r1.simulated_ticks == 100u64
+    assert fresh.last_settled_world_tick == 100u64
+
+    // 2. Unanchored legacy save at tick 0 grants 0 ticks.
+    let legacy: AutomationIsland = build_charger_island()
+    legacy.last_settled_world_tick = 0u64
+    legacy.anchored = false
+    let r2: IslandSettleResult = legacy.settle(clk, 99u64, 0u64, 0u32)
+    assert r2.completed && r2.simulated_ticks == 0u64
+    assert legacy.last_settled_world_tick == 100u64
+
+    // 3. Mismatched world_epoch grants 0 ticks and re-anchors to current epoch.
+    let stale: AutomationIsland = build_charger_island()
+    stale.set_anchor(42u64, 10u64)
+    let r3: IslandSettleResult = stale.settle(clk, 0u64, 0u64, 0u32)
+    assert r3.completed && r3.simulated_ticks == 0u64
+    assert stale.world_epoch == 99u64
+    assert stale.last_settled_world_tick == 100u64
+}

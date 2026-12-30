@@ -1,7 +1,7 @@
 Library {
     id: "pulse-core"
     name: "Pulse Core"
-    version: "0.1.0"
+    version: "0.1.1"
     description: "Pure-Blood demand-driven automation simulation for Pulse: durable world clock, exact event-horizon automation islands, simulated-tick ledger, sleep/wake min-heap, O(1) unloaded catch-up, chunk heat accounting, and governor IPC codecs."
     license: "MIT"
     authors: ["FloorIsGround"]

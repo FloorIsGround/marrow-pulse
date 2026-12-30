@@ -178,7 +178,9 @@ priv struct NodeMargins {
 pub struct AutomationIsland {
     pub island_id: u64
     pub topology_rev: u64
+    pub world_epoch: u64
     pub last_settled_world_tick: u64
+    pub anchored: bool
     pub offscreen_eligible: bool
     pub nodes: Vec<IslandNode>
     pub edges: Vec<IslandEdge>
@@ -198,7 +200,9 @@ pub fn AutomationIsland.new(
     AutomationIsland {
         island_id,
         topology_rev,
+        world_epoch: 0u64,
         last_settled_world_tick,
+        anchored: last_settled_world_tick > 0u64,
         offscreen_eligible,
         nodes: Vec.new<IslandNode>(),
         edges: Vec.new<IslandEdge>(),
@@ -208,6 +212,14 @@ pub fn AutomationIsland.new(
         consumer_taken: Vec.new<u64>(),
         snap_before: Vec.new<NodeSnapshot>(),
     }
+}
+
+/// Stamps an explicit durable world-clock anchor `(world_epoch, tick)` onto this island,
+/// enabling exact `[0, T]` settlement on fresh worlds while rejecting cross-epoch replay.
+pub fn AutomationIsland.set_anchor(mut isl: AutomationIsland, world_epoch: u64, world_tick: u64) {
+    isl.world_epoch = world_epoch
+    isl.last_settled_world_tick = world_tick
+    isl.anchored = true
 }
 
 /// Helper constructors for common node archetypes.
@@ -314,6 +326,7 @@ pub fn AutomationIsland.upsert_node(mut isl: AutomationIsland, move node: Island
     }
     if existing is .Some(idx) {
         isl.nodes[idx] = move node
+        isl.margins.clear()
         return
     }
     let idx: u64 = isl.nodes.len()
@@ -344,21 +357,46 @@ priv fn edge_less(a: IslandEdge, b: IslandEdge) -> bool {
     }
 }
 
-/// Resolves edge indices, sorts edges deterministically by `(from_id, to_id, domain)` for
-/// reproducible contention arbitration, and precomputes conservative per-node event-horizon margins.
-pub fn AutomationIsland.finalize_topology(mut isl: AutomationIsland) {
-    // Insertion sort edges deterministically by (from_id, to_id, domain).
-    let en: u64 = isl.edges.len()
-    let i: u64 = 1u64
-    while i < en {
-        let key: IslandEdge = isl.edges[i]
-        let j: u64 = i
-        while j > 0u64 && edge_less(key, isl.edges[j - 1u64]) {
-            isl.edges[j] = isl.edges[j - 1u64]
-            j -= 1u64
+priv fn sift_down_edge(mut edges: Vec<IslandEdge>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_idx: u64 = root
+        if edge_less(edges[swap_idx], edges[child]) {
+            swap_idx = child
         }
-        isl.edges[j] = key
-        i += 1u64
+        if child + 1u64 < end && edge_less(edges[swap_idx], edges[child + 1u64]) {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: IslandEdge = edges[root]
+        edges[root] = edges[swap_idx]
+        edges[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+/// Resolves edge indices, sorts edges deterministically by `(from_id, to_id, domain)` in
+/// O(E log E) time for reproducible contention arbitration, and precomputes conservative
+/// per-node event-horizon margins.
+pub fn AutomationIsland.finalize_topology(mut isl: AutomationIsland) {
+    let en: u64 = isl.edges.len()
+    if en > 1u64 {
+        let start: u64 = en / 2u64
+        while start > 0u64 {
+            start -= 1u64
+            sift_down_edge(mut isl.edges, start, en)
+        }
+        let end: u64 = en
+        while end > 1u64 {
+            end -= 1u64
+            let tmp: IslandEdge = isl.edges[0u64]
+            isl.edges[0u64] = isl.edges[end]
+            isl.edges[end] = tmp
+            sift_down_edge(mut isl.edges, 0u64, end)
+        }
     }
 
     isl.resolved_edges.clear()
@@ -793,7 +831,9 @@ pub fn AutomationIsland.advance_exact(
 
         let any_completed: bool = isl.step_one_tick()
         simulated += 1u64
-        events += 1u32
+        if events < 0xFFFF_FFFFu32 {
+            events += 1u32
+        }
 
         // Check if entire island reached zero-flow steady state (f(S) == S).
         let changed: bool = for i in 0u64..nn {
@@ -858,7 +898,8 @@ pub fn AutomationIsland.advance_exact(
 }
 
 /// Demand-driven bounded settlement against `clock` enforcing zero retroactive credit.
-/// Updates `isl.last_settled_world_tick` atomically by `result.simulated_ticks`.
+/// Updates `isl.last_settled_world_tick` atomically and clamps excess ticks beyond
+/// `max_offscreen_ticks` upfront so incremental `max_events` calls cannot bypass the cap.
 pub fn AutomationIsland.settle(
     mut isl: AutomationIsland,
     clock: WorldSimClock,
@@ -866,15 +907,15 @@ pub fn AutomationIsland.settle(
     max_offscreen_ticks: u64,
     max_events: u32,
 ) -> IslandSettleResult {
-    let delta: u64 = compute_bounded_offscreen_delta(
-        clock,
-        saved_world_epoch,
-        isl.last_settled_world_tick,
-        isl.offscreen_eligible,
-        max_offscreen_ticks,
-    )
-    if delta == 0u64 {
-        if clock.world_sim_tick > isl.last_settled_world_tick {
+    let eff_epoch: u64 = if saved_world_epoch != 0u64 { saved_world_epoch } else { isl.world_epoch }
+    let epoch_mismatch: bool = eff_epoch != 0u64 && eff_epoch != clock.world_epoch
+    let unanchored_zero: bool = isl.last_settled_world_tick == 0u64 && !isl.anchored
+    if !isl.offscreen_eligible || epoch_mismatch || unanchored_zero || clock.world_sim_tick <= isl.last_settled_world_tick {
+        if epoch_mismatch {
+            isl.world_epoch = clock.world_epoch
+            isl.last_settled_world_tick = clock.world_sim_tick
+            isl.anchored = true
+        } else if clock.world_sim_tick > isl.last_settled_world_tick {
             isl.last_settled_world_tick = clock.world_sim_tick
         }
         return IslandSettleResult {
@@ -884,6 +925,17 @@ pub fn AutomationIsland.settle(
             stalled: false,
         }
     }
+
+    let raw: u64 = clock.world_sim_tick - isl.last_settled_world_tick
+    let delta: u64 = if max_offscreen_ticks > 0u64 && raw > max_offscreen_ticks {
+        // Discard excess ticks beyond `max_offscreen_ticks` immediately so repeated partial
+        // `max_events` calls never exceed the configured window cap.
+        isl.last_settled_world_tick = clock.world_sim_tick - max_offscreen_ticks
+        max_offscreen_ticks
+    } else {
+        raw
+    }
+
     let res: IslandSettleResult = isl.advance_exact(delta, max_events)
     if res.completed {
         isl.last_settled_world_tick = clock.world_sim_tick

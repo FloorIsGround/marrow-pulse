@@ -875,3 +875,234 @@ test "sim_host_routes_pulse_and_legacy_service_aliases" {
         on_shutdown()
     }
 }
+
+test "audit_cross_world_reset_and_epoch_mismatch_zero_credit" {
+    let eng: SimHostEngine = SimHostEngine.new(101u32)
+    eng.sync_clock(running_sample(1u64), .ServerTickHook)
+    eng.sync_clock(running_sample(2u64), .ServerTickHook)
+
+    let n1: IslandNode = island_producer(1u64, DOMAIN_ENERGY, 10_000u64, false, 0u64, 2_000u64, 100u64)
+    let n2: IslandNode = island_buffer(2u64, DOMAIN_ENERGY, 0u64, 10_000u64, 100u64)
+    let e1: IslandEdge = IslandEdge { from_id: 1u64, to_id: 2u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 100u64, from_port_gen: 0u64, to_port_gen: 0u64 }
+    let up: Vec<u8> = make_island_upsert_req(77u64, 1u64, true, [n1, n2], [e1])
+    let r_up: Vec<u8> = eng.handle_call(1u32, OP_ISLAND_UPSERT, up.view_of())
+    assert wire.get_u16_le(r_up.view_of(), 2u64) == STATUS_OK
+
+    // Case A: attach_world_clock loads a DIFFERENT persisted epoch (e.g. 99999 vs ephemeral 101):
+    // settling island 77 must grant 0 bogus retroactive ticks!
+    eng.attach_world_clock(WorldSimClock { world_epoch: 99_999u64, world_sim_tick: 50_000u64, settlement_seq: 5u64 })
+    let sreq: Vec<u8> = make_island_settle_req(0u16, 77u64, 0u64, 0u32, 1u64)
+    let sresp: Vec<u8> = eng.handle_call(1u32, OP_ISLAND_SETTLE, sreq.view_of())
+    let .Some(sh) = decode_island_settle_resp_hdr(sresp.view_of()) else { assert false; return }
+    assert sh.status == STATUS_OK
+    assert sh.simulated_ticks == 0u64
+    assert sh.settled_world_tick == 50_000u64
+    assert sh.settlement_seq == 5u64
+
+    // Case B: reset_world_ephemeral (called when on_world_load fails) must wipe partitions so World A never leaks.
+    eng.reset_world_ephemeral()
+    assert eng.caller_count() == 0u64
+    assert eng.sim_tick == 0u64
+    let after: Vec<u8> = eng.handle_call(1u32, OP_ISLAND_SETTLE, sreq.view_of())
+    let .Some(sh2) = decode_island_settle_resp_hdr(after.view_of()) else { assert false; return }
+    assert sh2.status == STATUS_NOT_FOUND
+}
+
+test "audit_pretick_none_probe_does_not_swallow_running_tick" {
+    let eng: SimHostEngine = SimHostEngine.new(202u32)
+    eng.load_world_clock(WorldSimClock { world_epoch: 55u64, world_sim_tick: 10u64, settlement_seq: 1u64 })
+    // Pre-tick service call sees host_tick=11 with runs_normally=false (e.g. server_tick_state() == .None).
+    eng.sync_clock(HostClockSample { host_tick: 11u64, runs_normally: false, frozen_flag: false, sprinting_flag: false }, .ServiceCall)
+    assert eng.sim_tick == 0u64
+    assert eng.world_clock.world_sim_tick == 10u64
+
+    // Real ServerTick on the SAME host_tick=11 with runs_normally=true must still advance once!
+    eng.sync_clock(running_sample(11u64), .ServerTickHook)
+    assert eng.sim_tick == 1u64
+    assert eng.world_clock.world_sim_tick == 11u64
+
+    // Another service call on the same host_tick=11 must NOT double-advance!
+    eng.sync_clock(running_sample(11u64), .ServiceCall)
+    assert eng.sim_tick == 1u64
+    assert eng.world_clock.world_sim_tick == 11u64
+}
+
+test "audit_fresh_world_tick0_island_settle_and_noop_seq_stability" {
+    let eng: SimHostEngine = SimHostEngine.new(303u32)
+    eng.load_world_clock(WorldSimClock.new(777u64))
+    assert eng.world_clock.world_sim_tick == 0u64
+
+    let n1: IslandNode = island_producer(1u64, DOMAIN_ENERGY, 10_000u64, false, 0u64, 5_000u64, 100u64)
+    let n2: IslandNode = island_buffer(2u64, DOMAIN_ENERGY, 0u64, 10_000u64, 100u64)
+    let e1: IslandEdge = IslandEdge { from_id: 1u64, to_id: 2u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 100u64, from_port_gen: 0u64, to_port_gen: 0u64 }
+    let up: Vec<u8> = make_island_upsert_req(1u64, 1u64, true, [n1, n2], [e1])
+    let r_up: Vec<u8> = eng.handle_call(2u32, OP_ISLAND_UPSERT, up.view_of())
+    assert wire.get_u16_le(r_up.view_of(), 2u64) == STATUS_OK
+
+    for t in 1u64..21u64 {
+        eng.sync_clock(running_sample(t), .ServerTickHook)
+    }
+    let sreq: Vec<u8> = make_island_settle_req(0u16, 1u64, 0u64, 0u32, 1u64)
+    let r1: Vec<u8> = eng.handle_call(2u32, OP_ISLAND_SETTLE, sreq.view_of())
+    let .Some(h1) = decode_island_settle_resp_hdr(r1.view_of()) else { assert false; return }
+    assert h1.status == STATUS_OK && h1.simulated_ticks == 20u64 && h1.settlement_seq == 1u64
+
+    // Immediate second settle at the same tick is a no-op and must NOT bump settlement_seq!
+    let r2: Vec<u8> = eng.handle_call(2u32, OP_ISLAND_SETTLE, sreq.view_of())
+    let .Some(h2) = decode_island_settle_resp_hdr(r2.view_of()) else { assert false; return }
+    assert h2.status == STATUS_OK && h2.simulated_ticks == 0u64 && h2.settlement_seq == 1u64
+}
+
+test "audit_wire_validation_caps_isolation_swap_remove_and_parked_wake" {
+    let eng: SimHostEngine = SimHostEngine.new(404u32)
+    eng.load_world_clock(WorldSimClock { world_epoch: 88u64, world_sim_tick: 5u64, settlement_seq: 0u64 })
+    eng.sync_clock(running_sample(1u64), .ServerTickHook)
+
+    // 1. STATUS_BAD_VERSION, STATUS_BAD_LENGTH, STATUS_UNKNOWN_OP
+    let bad_ver: [u8; 4] = [2u8, 0u8, 0u8, 0u8]
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_PING_STATUS, bad_ver).view_of(), 2u64) == STATUS_BAD_VERSION
+    let bad_len: [u8; 2] = [1u8, 0u8]
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_PING_STATUS, bad_len).view_of(), 2u64) == STATUS_BAD_LENGTH
+    assert wire.get_u16_le(eng.handle_call(1u32, 99u16, make_empty_req().view_of()).view_of(), 2u64) == STATUS_UNKNOWN_OP
+
+    // 2. Combined OP_ISLAND_UPSERT > 256 KiB -> STATUS_OVER_LIMIT (2048 nodes * 96 + 4096 edges * 48 > 262144)
+    let over_hdr: [u8; 24] = [0u8; 24]
+    wire.put_u16_le(mut over_hdr, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut over_hdr, 20u64, 2_048u16)
+    wire.put_u16_le(mut over_hdr, 22u64, 4_096u16)
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_UPSERT, over_hdr).view_of(), 2u64) == STATUS_OVER_LIMIT
+
+    // 3. Topology validation: duplicate node ID, self-loop, missing endpoint, invalid stored > capacity
+    let b1: IslandNode = island_buffer(1u64, DOMAIN_ENERGY, 0u64, 100u64, 10u64)
+    let b1_dup: IslandNode = island_buffer(1u64, DOMAIN_ENERGY, 0u64, 100u64, 10u64)
+    let dup_req: Vec<u8> = make_island_upsert_req(10u64, 1u64, true, [b1, b1_dup], [])
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_UPSERT, dup_req.view_of()).view_of(), 2u64) == STATUS_BAD_LENGTH
+
+    let b2: IslandNode = island_buffer(1u64, DOMAIN_ENERGY, 0u64, 100u64, 10u64)
+    let self_e: IslandEdge = IslandEdge { from_id: 1u64, to_id: 1u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 10u64, from_port_gen: 0u64, to_port_gen: 0u64 }
+    let self_req: Vec<u8> = make_island_upsert_req(10u64, 1u64, true, [b2], [self_e])
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_UPSERT, self_req.view_of()).view_of(), 2u64) == STATUS_BAD_LENGTH
+
+    let b3: IslandNode = island_buffer(1u64, DOMAIN_ENERGY, 0u64, 100u64, 10u64)
+    let miss_e: IslandEdge = IslandEdge { from_id: 1u64, to_id: 999u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 10u64, from_port_gen: 0u64, to_port_gen: 0u64 }
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_UPSERT, make_island_upsert_req(10u64, 1u64, true, [b3], [miss_e]).view_of()).view_of(), 2u64) == STATUS_BAD_LENGTH
+
+    let b4a: IslandNode = island_buffer(1u64, DOMAIN_ENERGY, 0u64, 100u64, 10u64)
+    let b4b: IslandNode = island_buffer(2u64, DOMAIN_ENERGY, 0u64, 100u64, 10u64)
+    let de: IslandEdge = IslandEdge { from_id: 1u64, to_id: 2u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 10u64, from_port_gen: 0u64, to_port_gen: 0u64 }
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_UPSERT, make_island_upsert_req(10u64, 1u64, true, [b4a, b4b], [de, de]).view_of()).view_of(), 2u64) == STATUS_BAD_LENGTH
+
+    let bad_node: IslandNode = island_buffer(1u64, DOMAIN_ENERGY, 0u64, 100u64, 10u64)
+    bad_node.stored = 500u64
+    let bad_node_req: Vec<u8> = make_island_upsert_req(10u64, 1u64, true, [bad_node], [])
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_UPSERT, bad_node_req.view_of()).view_of(), 2u64) == STATUS_BAD_LENGTH
+
+    // 4. Multi-caller same island_id isolation + non-last OP_ISLAND_REMOVE swap-remove + OP_RESET_CALLER isolation
+    let n_a1: IslandNode = island_buffer(1u64, DOMAIN_ENERGY, 10u64, 100u64, 10u64)
+    let n_a2: IslandNode = island_buffer(1u64, DOMAIN_ENERGY, 20u64, 100u64, 10u64)
+    let n_b1: IslandNode = island_buffer(1u64, DOMAIN_ENERGY, 30u64, 100u64, 10u64)
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_UPSERT, make_island_upsert_req(50u64, 1u64, true, [n_a1], []).view_of()).view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_UPSERT, make_island_upsert_req(51u64, 1u64, true, [n_a2], []).view_of()).view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(eng.handle_call(2u32, OP_ISLAND_UPSERT, make_island_upsert_req(50u64, 1u64, true, [n_b1], []).view_of()).view_of(), 2u64) == STATUS_OK
+
+    // Swap-remove non-last island 50 on caller 1; island 51 on caller 1 and island 50 on caller 2 must remain intact!
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_REMOVE, make_island_remove_req(50u64).view_of()).view_of(), 2u64) == STATUS_OK
+    let s1_50: Vec<u8> = eng.handle_call(1u32, OP_ISLAND_SETTLE, make_island_settle_req(0u16, 50u64, 0u64, 0u32, 0u64).view_of())
+    assert wire.get_u16_le(s1_50.view_of(), 2u64) == STATUS_NOT_FOUND
+    let s1_51: Vec<u8> = eng.handle_call(1u32, OP_ISLAND_SETTLE, make_island_settle_req(0u16, 51u64, 0u64, 0u32, 0u64).view_of())
+    assert wire.get_u16_le(s1_51.view_of(), 2u64) == STATUS_OK
+    let s2_50: Vec<u8> = eng.handle_call(2u32, OP_ISLAND_SETTLE, make_island_settle_req(0u16, 50u64, 0u64, 0u32, 0u64).view_of())
+    assert wire.get_u16_le(s2_50.view_of(), 2u64) == STATUS_OK
+
+    // Reset caller 1 must not touch caller 2's island 50.
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_RESET_CALLER, make_empty_req().view_of()).view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(eng.handle_call(1u32, OP_ISLAND_SETTLE, make_island_settle_req(0u16, 51u64, 0u64, 0u32, 0u64).view_of()).view_of(), 2u64) == STATUS_NOT_FOUND
+    assert wire.get_u16_le(eng.handle_call(2u32, OP_ISLAND_SETTLE, make_island_settle_req(0u16, 50u64, 0u64, 0u32, 0u64).view_of()).view_of(), 2u64) == STATUS_OK
+
+    // 5. ACTION_WAKE_NOW wakes a parked oneshot after chunk reloads (or unparks cleanly).
+    let ck: ChunkKey = ChunkKey { dim: 0i32, cx: 4i32, cz: 4i32 }
+    let vis_un: [ChunkVisRecord; 1] = [ChunkVisRecord { chunk: ck, vis: .Unloaded }]
+    assert wire.get_u16_le(eng.handle_call(3u32, OP_BATCH_CHUNK_VIS, make_chunk_vis_req(vis_un).view_of()).view_of(), 2u64) == STATUS_OK
+    let arm: [UpsertRecord; 1] = [UpsertRecord { node_id: 700u64, chunk: ck, wake_tick: 2u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 }]
+    assert wire.get_u16_le(eng.handle_call(3u32, OP_BATCH_UPSERT, make_upsert_req(arm).view_of()).view_of(), 2u64) == STATUS_OK
+    eng.sync_clock(running_sample(2u64), .ServerTickHook)
+    // Drain with flags=0 parks node 700 in unloaded chunk.
+    let d_park: Vec<u8> = eng.handle_call(3u32, OP_DRAIN_DUE, make_drain_req(0u16, 16u32, 16u32).view_of())
+    assert wire.get_u16_le(d_park.view_of(), 4u64) == 0u16
+    // Issue ACTION_WAKE_NOW BEFORE reloading chunk so it exercises the parked-oneshot unpark branch,
+    // then reload chunk and verify the unparked node drains cleanly!
+    let wake_rec: [UpsertRecord; 1] = [UpsertRecord { node_id: 700u64, chunk: ck, wake_tick: 0u64, action: ACTION_WAKE_NOW, flags: 0u8 }]
+    assert wire.get_u16_le(eng.handle_call(3u32, OP_BATCH_UPSERT, make_upsert_req(wake_rec).view_of()).view_of(), 2u64) == STATUS_OK
+    let vis_lo: [ChunkVisRecord; 1] = [ChunkVisRecord { chunk: ck, vis: .LoadedObserved }]
+    assert wire.get_u16_le(eng.handle_call(3u32, OP_BATCH_CHUNK_VIS, make_chunk_vis_req(vis_lo).view_of()).view_of(), 2u64) == STATUS_OK
+    let d_wake: Vec<u8> = eng.handle_call(3u32, OP_DRAIN_DUE, make_drain_req(0u16, 16u32, 16u32).view_of())
+    assert wire.get_u16_le(d_wake.view_of(), 4u64) == 1u16
+}
+
+test "coalesced_world_clock_save_flushes_on_interval_op6_op8_and_shutdown" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let svc_hash: u64 = marrow.service_hash(PULSE_SERVICE_V1)
+    provide { marrow.SimHost(s) } {
+        on_init()
+        on_world_load()
+        // Tick 0 saved on fresh world creation.
+        let buf: [u8; 32] = [0u8; 32]
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut buf) == 32i64
+        let .Some(c0) = decode_world_clock(buf) else { assert false; return }
+        assert c0.world_sim_tick == 0u64
+
+        // 19 running ticks: coalesced (disk blob stays at 0).
+        for _ in 0u64..19u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut buf) == 32i64
+        let .Some(c19) = decode_world_clock(buf) else { assert false; return }
+        assert c19.world_sim_tick == 0u64
+
+        // Tick 20 hits CLOCK_SAVE_INTERVAL_TICKS -> flushes exact tick 20!
+        marrow.sim_advance_frame(s)
+        on_server_tick()
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut buf) == 32i64
+        let .Some(c20) = decode_world_clock(buf) else { assert false; return }
+        assert c20.world_sim_tick == 20u64
+
+        // 5 more ticks -> tick 25: OP_WORLD_CLOCK (op6) flushes exact tick 25!
+        for _ in 0u64..5u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        let w25: Vec<u8> = on_service_call(4u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(r25) = decode_world_clock_resp(w25.view_of()) else { assert false; return }
+        assert r25.world_sim_tick == 25u64
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut buf) == 32i64
+        let .Some(c25) = decode_world_clock(buf) else { assert false; return }
+        assert c25.world_sim_tick == 25u64
+
+        // Upsert island at tick 25, advance 3 ticks -> tick 28: OP_ISLAND_SETTLE (op8) flushes exact tick 28 + seq!
+        let n1: IslandNode = island_producer(1u64, DOMAIN_ENERGY, 1_000u64, false, 0u64, 500u64, 10u64)
+        let up: Vec<u8> = make_island_upsert_req(9u64, 1u64, true, [n1], [])
+        let _ = on_service_call(4u32, 0u64, svc_hash, OP_ISLAND_UPSERT, up.view_of())
+        for _ in 0u64..3u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        let st: Vec<u8> = on_service_call(4u32, 0u64, svc_hash, OP_ISLAND_SETTLE, make_island_settle_req(0u16, 9u64, 10u64, 100u32, 1u64).view_of())
+        let .Some(sh) = decode_island_settle_resp_hdr(st.view_of()) else { assert false; return }
+        assert sh.status == STATUS_OK && sh.simulated_ticks == 3u64 && sh.settlement_seq == 1u64
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut buf) == 32i64
+        let .Some(c28) = decode_world_clock(buf) else { assert false; return }
+        assert c28.world_sim_tick == 28u64 && c28.settlement_seq == 1u64
+
+        // 4 more ticks -> tick 32: on_shutdown() flushes exact tick 32!
+        for _ in 0u64..4u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        on_shutdown()
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut buf) == 32i64
+        let .Some(c32) = decode_world_clock(buf) else { assert false; return }
+        assert c32.world_sim_tick == 32u64 && c32.settlement_seq == 1u64
+    }
+}

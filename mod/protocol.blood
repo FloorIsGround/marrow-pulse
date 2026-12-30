@@ -117,6 +117,7 @@ pub const ISLAND_SETTLED_NODE_BYTES: u64 = 40u64
 pub const ISLAND_REMOVE_REQ_BYTES: u64 = 12u64
 
 /// Wire caps matching Marrow's `256 KiB` `SERVICE_MAX_IO_BYTES`.
+pub const SERVICE_MAX_IO_BYTES: u64 = 262_144u64
 pub const MAX_DRAIN_WIRE_ITEMS: u64 = 10_922u64
 pub const MAX_BATCH_UPSERT_RECS: u64 = 8_191u64
 pub const MAX_BATCH_CHUNK_VIS_RECS: u64 = 16_383u64
@@ -302,7 +303,10 @@ pub fn encode_world_clock_resp(
 
 @budget(max_heap_allocs: 0)
 pub fn decode_world_clock_resp(src: [u8]) -> Option<WorldClockResponse> {
-    if src.len() != WORLD_CLOCK_RESP_BYTES || wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+    if src.len() != WORLD_CLOCK_RESP_BYTES
+        || wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION
+        || wire.get_u16_le(src, 6u64) != 0u16
+    {
         return .None
     }
     .Some(WorldClockResponse {
@@ -481,7 +485,7 @@ pub fn encode_due_item(mut dst: [u8], off: u64, item: DueItem) -> bool {
 
 @budget(max_heap_allocs: 0)
 pub fn decode_due_item(src: [u8], off: u64) -> Option<DueItem> {
-    if off > src.len() || src.len() - off < DRAIN_ITEM_BYTES {
+    if off > src.len() || src.len() - off < DRAIN_ITEM_BYTES || wire.get_u32_le(src, off + 20u64) != 0u32 {
         return .None
     }
     .Some(DueItem {
@@ -528,27 +532,49 @@ pub fn decode_island_node_wire(src: [u8], off: u64) -> Option<IslandNode> {
     let .Some(kind) = node_kind_from_u8(src[off + 8u64]) else {
         return .None
     }
+    let flags: u8 = src[off + 9u64]
+    let valid_flags: u8 = NODE_FLAG_ENABLED | NODE_FLAG_RENEWABLE_SOURCE
+    if (flags & valid_flags) != flags {
+        return .None
+    }
     for p in 10u64..16u64 {
         if src[off + p] != 0u8 {
             return .None
         }
     }
+    let stored: u64 = wire.get_u64_le(src, off + 24u64)
+    let capacity: u64 = wire.get_u64_le(src, off + 32u64)
+    let secondary_stored: u64 = wire.get_u64_le(src, off + 40u64)
+    let secondary_capacity: u64 = wire.get_u64_le(src, off + 48u64)
+    let energy_stored: u64 = wire.get_u64_le(src, off + 56u64)
+    let energy_capacity: u64 = wire.get_u64_le(src, off + 64u64)
     let cycle_ticks: u32 = wire.get_u32_le(src, off + 80u64)
     let progress_ticks: u32 = wire.get_u32_le(src, off + 84u64)
-    if kind == .Processor && cycle_ticks > 0u32 && progress_ticks >= cycle_ticks {
+    if kind != .Producer && stored > capacity {
         return .None
+    }
+    if secondary_stored > secondary_capacity || energy_stored > energy_capacity {
+        return .None
+    }
+    if kind == .Processor {
+        if cycle_ticks == 0u32 && progress_ticks != 0u32 {
+            return .None
+        }
+        if cycle_ticks > 0u32 && progress_ticks >= cycle_ticks {
+            return .None
+        }
     }
     .Some(IslandNode {
         id: wire.get_u64_le(src, off + 0u64),
         kind,
-        flags: src[off + 9u64],
+        flags,
         domain: wire.get_u64_le(src, off + 16u64),
-        stored: wire.get_u64_le(src, off + 24u64),
-        capacity: wire.get_u64_le(src, off + 32u64),
-        secondary_stored: wire.get_u64_le(src, off + 40u64),
-        secondary_capacity: wire.get_u64_le(src, off + 48u64),
-        energy_stored: wire.get_u64_le(src, off + 56u64),
-        energy_capacity: wire.get_u64_le(src, off + 64u64),
+        stored,
+        capacity,
+        secondary_stored,
+        secondary_capacity,
+        energy_stored,
+        energy_capacity,
         rate_per_tick: wire.get_u64_le(src, off + 72u64),
         cycle_ticks,
         progress_ticks,
@@ -616,8 +642,12 @@ pub fn decode_island_settle_req(src: [u8]) -> (u16, IslandSettleRequest) {
     if wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
         return (STATUS_BAD_VERSION, empty)
     }
+    let flags: u16 = wire.get_u16_le(src, 2u64)
+    if (flags & SETTLE_FLAG_RESPECT_FREEZE) != flags {
+        return (STATUS_BAD_LENGTH, empty)
+    }
     (STATUS_OK, IslandSettleRequest {
-        flags: wire.get_u16_le(src, 2u64),
+        flags,
         island_id: wire.get_u64_le(src, 4u64),
         max_offscreen_ticks: wire.get_u64_le(src, 12u64),
         max_events: wire.get_u32_le(src, 20u64),
@@ -645,12 +675,20 @@ pub fn encode_island_settle_resp_hdr(mut dst: [u8], h: IslandSettleRespHdr) -> b
 
 @budget(max_heap_allocs: 0)
 pub fn decode_island_settle_resp_hdr(src: [u8]) -> Option<IslandSettleRespHdr> {
-    if src.len() < ISLAND_SETTLE_RESP_HDR_BYTES || wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+    if src.len() < ISLAND_SETTLE_RESP_HDR_BYTES
+        || wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION
+        || wire.get_u32_le(src, 36u64) != 0u32
+    {
+        return .None
+    }
+    let node_count: u16 = wire.get_u16_le(src, 4u64)
+    let expected: u64 = ISLAND_SETTLE_RESP_HDR_BYTES + node_count.to_u64() * ISLAND_SETTLED_NODE_BYTES
+    if src.len() != expected {
         return .None
     }
     .Some(IslandSettleRespHdr {
         status: wire.get_u16_le(src, 2u64),
-        node_count: wire.get_u16_le(src, 4u64),
+        node_count,
         settle_flags: src[6u64],
         tick_flags: src[7u64],
         settled_world_tick: wire.get_u64_le(src, 8u64),
