@@ -58,7 +58,7 @@ shutil.copyfile(van_dir / "LICENSE", dst / "LICENSE")
 """Mod {
     id: "pulse-vanilla"
     name: "Pulse Vanilla Bridge"
-    version: "0.3.0"
+    version: "0.3.1"
     description: "Optional server-only bridge connecting vanilla Chests, Barrels, Hoppers, Furnaces, Blast Furnaces, and Smokers into Pulse's cross-mod unloaded automation islands."
     license: "MIT"
     authors: ["FloorIsGround"]
