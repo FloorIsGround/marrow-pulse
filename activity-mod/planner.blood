@@ -438,7 +438,10 @@ pub struct PendingChunkJob {
     pub start_tick: u64
     pub end_tick: u64
     pub elapsed_ticks: u64
+    pub retries: u8
 }
+
+priv const QUEUE_TOMBSTONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 /// Deduplicated FIFO catch-up queue preventing chunk-load lag spikes when players teleport.
 pub struct ActivityQueue {
@@ -475,7 +478,7 @@ pub fn ActivityQueue.enqueue(mut q: ActivityQueue, job: PendingChunkJob, max_cat
         job.elapsed_ticks
     }
     if q.queued_idx.get_view(job.key) is .Some(idx) {
-        if idx >= q.head && idx < q.jobs.len() {
+        if idx != QUEUE_TOMBSTONE && idx >= q.head && idx < q.jobs.len() {
             // Saturating merge clamped to `max_catchup_ticks` (`0` = uncapped).
             let prev: u64 = q.jobs[idx].elapsed_ticks
             let sum: u64 = if prev > 0xFFFF_FFFF_FFFF_FFFFu64 - clamped_in {
@@ -489,6 +492,7 @@ pub fn ActivityQueue.enqueue(mut q: ActivityQueue, job: PendingChunkJob, max_cat
             } else {
                 sum
             }
+            q.jobs[idx].retries = 0u8
             return
         }
     }
@@ -498,6 +502,7 @@ pub fn ActivityQueue.enqueue(mut q: ActivityQueue, job: PendingChunkJob, max_cat
         start_tick: job.start_tick,
         end_tick: job.end_tick,
         elapsed_ticks: clamped_in,
+        retries: job.retries,
     })
     q.queued_idx.insert(job.key, idx)
 }
@@ -508,9 +513,10 @@ pub fn ActivityQueue.pop_next(mut q: ActivityQueue) -> Option<PendingChunkJob> {
     }
     let job: PendingChunkJob = q.jobs[q.head]
     q.head += 1u64
-    let _ = q.queued_idx.remove(job.key)
+    q.queued_idx.insert(job.key, QUEUE_TOMBSTONE)
     if q.head >= q.jobs.len() {
         q.jobs.clear()
+        q.queued_idx.clear()
         q.head = 0u64
     } else if q.head >= 256u64 && q.head * 2u64 >= q.jobs.len() {
         // Compact consumed prefix cleanly.

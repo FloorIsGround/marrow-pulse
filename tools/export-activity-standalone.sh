@@ -56,7 +56,7 @@ shutil.copyfile(act_dir / "LICENSE", dst / "LICENSE")
 """Mod {
     id: "pulse-activity"
     name: "Pulse Activity"
-    version: "0.3.0"
+    version: "0.3.2"
     description: "Optional server-only unloaded world-tick catch-up for Pulse: Binomial/Negative-Binomial crops, saplings, tall plants, copper, modded random-tick blocks, animal aging/breeding, zombie curing, farmer villagers, and passive auto-farms without chunk loaders or client pack changes."
     license: "MIT"
     authors: ["FloorIsGround"]

@@ -29,8 +29,8 @@ test "pulse_activity_config_classifier_queue_and_commands" {
     // Queue merges duplicate chunk reloads cleanly and respects `max_catchup_ticks`.
     let q: ActivityQueue = ActivityQueue.new()
     let ck: ActivityChunkKey = ActivityChunkKey { dim: 0i32, cx: 4i32, cz: -2i32 }
-    q.enqueue(PendingChunkJob { key: ck, start_tick: 100u64, end_tick: 1_100u64, elapsed_ticks: 1_000u64 }, 2_000u64)
-    q.enqueue(PendingChunkJob { key: ck, start_tick: 1_100u64, end_tick: 2_600u64, elapsed_ticks: 1_500u64 }, 2_000u64)
+    q.enqueue(PendingChunkJob { key: ck, start_tick: 100u64, end_tick: 1_100u64, elapsed_ticks: 1_000u64, retries: 0u8 }, 2_000u64)
+    q.enqueue(PendingChunkJob { key: ck, start_tick: 1_100u64, end_tick: 2_600u64, elapsed_ticks: 1_500u64, retries: 0u8 }, 2_000u64)
     assert q.pending_count() == 1u64
     let j: PendingChunkJob = q.pop_next().get()?
     assert j.elapsed_ticks == 2_000u64 && j.end_tick == 2_600u64
@@ -152,6 +152,19 @@ test "pulse_activity_simhost_unload_reload_animal_aging_and_freeze" {
         // Breeding cow cooldown drained to 0 (6000 -> 0)!
         assert marrow.WorldRead.entity_details(baby_id).get()?.age == -14_000i32
         assert marrow.WorldRead.entity_details(breed_id).get()?.age == 0i32
+
+        // Ticket-level unload WITHOUT `on_chunk_unload` (mirror loses column via `is_loaded = false`),
+        // followed by reload WITHOUT `on_chunk_load` (`is_loaded = true`): observer sweep catches it!
+        // Sync SimHost's separate `entity_age_ticks` store to match `EntityDetails.age` (-14,000).
+        marrow.sim_set_entity_age_ticks(s, baby_id, -14_000i32)
+        marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, false)
+        for _ in 0u64..4_000u64 {
+            on_server_tick()
+        }
+        marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+        on_server_tick()
+        on_server_tick()
+        assert marrow.WorldRead.entity_details(baby_id).get()?.age == -10_000i32
 
         on_world_save()
         on_shutdown()

@@ -296,6 +296,10 @@ pub struct FactoryGraph {
     priv resolved_edges: Vec<ResolvedFactoryEdge>
     priv resolved_filters: Vec<Vec<u64>>
     priv slot_margins: Vec<Vec<SlotMargin>>
+    /// Worst-case margins across ALL enabled edges & rules (including `cycle_ticks > 1`
+    /// and ignition rules) for exact macro-period (`P = lcm`) horizon jumping.
+    priv macro_margins: Vec<Vec<SlotMargin>>
+    priv macro_forbid_drift: Vec<Vec<bool>>
     priv slot_snaps: Vec<Vec<SlotSnap>>
     priv rule_prog_snaps: Vec<Vec<u32>>
     priv rule_stepped: Vec<Vec<bool>>
@@ -317,6 +321,8 @@ pub fn FactoryGraph.new() -> FactoryGraph {
         resolved_edges: Vec.new<ResolvedFactoryEdge>(),
         resolved_filters: Vec.new<Vec<u64>>(),
         slot_margins: Vec.new<Vec<SlotMargin>>(),
+        macro_margins: Vec.new<Vec<SlotMargin>>(),
+        macro_forbid_drift: Vec.new<Vec<bool>>(),
         slot_snaps: Vec.new<Vec<SlotSnap>>(),
         rule_prog_snaps: Vec.new<Vec<u32>>(),
         rule_stepped: Vec.new<Vec<bool>>(),
@@ -522,6 +528,8 @@ pub fn FactoryGraph.finalize_topology(mut g: FactoryGraph) {
     g.resolved_edges.clear()
     g.resolved_filters.clear()
     g.slot_margins.clear()
+    g.macro_margins.clear()
+    g.macro_forbid_drift.clear()
     g.slot_snaps.clear()
     g.rule_prog_snaps.clear()
     g.rule_stepped.clear()
@@ -535,9 +543,13 @@ pub fn FactoryGraph.finalize_topology(mut g: FactoryGraph) {
     for i in 0u64..nn {
         let ns: u64 = g.nodes[i].slots.len()
         let ms: Vec<SlotMargin> = Vec.with_capacity<SlotMargin>(ns)
+        let mm: Vec<SlotMargin> = Vec.with_capacity<SlotMargin>(ns)
+        let mf: Vec<bool> = Vec.with_capacity<bool>(ns)
         let ss: Vec<SlotSnap> = Vec.with_capacity<SlotSnap>(ns)
         for si in 0u64..ns {
             ms.push(SlotMargin { max_in: 0u64, max_out: 0u64 })
+            mm.push(SlotMargin { max_in: 0u64, max_out: 0u64 })
+            mf.push(false)
             ss.push(SlotSnap {
                 resource_key: g.nodes[i].slots[si].resource_key,
                 meta_id: g.nodes[i].slots[si].meta_id,
@@ -545,6 +557,8 @@ pub fn FactoryGraph.finalize_topology(mut g: FactoryGraph) {
             })
         }
         g.slot_margins.push(move ms)
+        g.macro_margins.push(move mm)
+        g.macro_forbid_drift.push(move mf)
         g.slot_snaps.push(move ss)
 
         let nr: u64 = g.nodes[i].rules.len()
@@ -627,17 +641,19 @@ pub fn FactoryGraph.finalize_topology(mut g: FactoryGraph) {
             let sl: FactorySlot = g.nodes[re.from_idx].slots[si]
             if sl.domain == re.domain && edge_allows_src_slot(re.src_slot_mask, si, sl.role) {
                 g.slot_margins[re.from_idx][si].max_out = sat_add_f(g.slot_margins[re.from_idx][si].max_out, er)
+                g.macro_margins[re.from_idx][si].max_out = sat_add_f(g.macro_margins[re.from_idx][si].max_out, er)
             }
         }
         for di in 0u64..g.nodes[re.to_idx].slots.len() {
             let sl: FactorySlot = g.nodes[re.to_idx].slots[di]
             if sl.domain == re.domain && edge_allows_dst_slot(re.dst_slot_mask, di, sl.role) {
                 g.slot_margins[re.to_idx][di].max_in = sat_add_f(g.slot_margins[re.to_idx][di].max_in, er)
+                g.macro_margins[re.to_idx][di].max_in = sat_add_f(g.macro_margins[re.to_idx][di].max_in, er)
             }
         }
     }
 
-    // Fold recipe rule worst-case 1-tick margins into slots.
+    // Fold recipe rule worst-case 1-tick & macro-period margins into slots.
     for ni in 0u64..nn {
         if (g.nodes[ni].flags & FNODE_FLAG_ENABLED) == 0u8
             || (g.nodes[ni].flags & FNODE_FLAG_EXTERNAL_BOUNDARY) != 0u8
@@ -655,6 +671,7 @@ pub fn FactoryGraph.finalize_topology(mut g: FactoryGraph) {
                 let si: u64 = t.slot_idx.to_u64()
                 if si < ns {
                     g.slot_margins[ni][si].max_out = sat_add_f(g.slot_margins[ni][si].max_out, t.amount)
+                    g.macro_margins[ni][si].max_out = sat_add_f(g.macro_margins[ni][si].max_out, t.amount)
                 }
             }
             for k in 0u64..g.nodes[ni].rules[ri].tick_outputs.len() {
@@ -662,26 +679,53 @@ pub fn FactoryGraph.finalize_topology(mut g: FactoryGraph) {
                 let si: u64 = t.slot_idx.to_u64()
                 if si < ns {
                     g.slot_margins[ni][si].max_in = sat_add_f(g.slot_margins[ni][si].max_in, t.amount)
+                    g.macro_margins[ni][si].max_in = sat_add_f(g.macro_margins[ni][si].max_in, t.amount)
                 }
             }
-            // Only continuous 1-tick non-ignition rules consume/produce `inputs`/`outputs`
-            // during a linear interior jump; multi-tick completions and `WHEN_OUTPUT_EMPTY`
-            // rules are stopped explicitly before firing in `compute_factory_safe_horizon`.
-            if g.nodes[ni].rules[ri].cycle_ticks <= 1u32
-                && (rflags & RULE_FLAG_WHEN_OUTPUT_EMPTY) == 0u8
-            {
-                for k in 0u64..g.nodes[ni].rules[ri].inputs.len() {
-                    let t: RecipeTerm = g.nodes[ni].rules[ri].inputs[k]
-                    let si: u64 = t.slot_idx.to_u64()
-                    if si < ns {
+            // Fold ALL enabled rule inputs/outputs into `macro_margins` (for P-tick macro jumps),
+            // and forbid drift on slots checked by `RULE_FLAG_WHEN_OUTPUT_EMPTY`.
+            let is_woe: bool = (rflags & RULE_FLAG_WHEN_OUTPUT_EMPTY) != 0u8
+            let is_cont1: bool = g.nodes[ni].rules[ri].cycle_ticks <= 1u32 && !is_woe
+            for k in 0u64..g.nodes[ni].rules[ri].inputs.len() {
+                let t: RecipeTerm = g.nodes[ni].rules[ri].inputs[k]
+                let si: u64 = t.slot_idx.to_u64()
+                if si < ns {
+                    g.macro_margins[ni][si].max_out = sat_add_f(g.macro_margins[ni][si].max_out, t.amount)
+                    if is_cont1 {
                         g.slot_margins[ni][si].max_out = sat_add_f(g.slot_margins[ni][si].max_out, t.amount)
                     }
                 }
-                for k in 0u64..g.nodes[ni].rules[ri].outputs.len() {
-                    let t: RecipeTerm = g.nodes[ni].rules[ri].outputs[k]
+            }
+            for k in 0u64..g.nodes[ni].rules[ri].outputs.len() {
+                let t: RecipeTerm = g.nodes[ni].rules[ri].outputs[k]
+                let si: u64 = t.slot_idx.to_u64()
+                if si < ns {
+                    g.macro_margins[ni][si].max_in = sat_add_f(g.macro_margins[ni][si].max_in, t.amount)
+                    if is_woe {
+                        g.macro_forbid_drift[ni][si] = true
+                    }
+                    if is_cont1 {
+                        g.slot_margins[ni][si].max_in = sat_add_f(g.slot_margins[ni][si].max_in, t.amount)
+                    }
+                }
+            }
+            // If this enabled rule checks `RULE_FLAG_REQUIRE_NEXT_READY`, `step_one_tick_internal`
+            // probes `rules[ri + 1]`'s `inputs` and `outputs` even when `rules[ri + 1]` is disabled!
+            // Fold them into `macro_margins` so macro-period jumps never cross the probe threshold.
+            if (rflags & RULE_FLAG_REQUIRE_NEXT_READY) != 0u8 && ri + 1u64 < g.nodes[ni].rules.len() {
+                let next_ri: u64 = ri + 1u64
+                for k in 0u64..g.nodes[ni].rules[next_ri].inputs.len() {
+                    let t: RecipeTerm = g.nodes[ni].rules[next_ri].inputs[k]
                     let si: u64 = t.slot_idx.to_u64()
                     if si < ns {
-                        g.slot_margins[ni][si].max_in = sat_add_f(g.slot_margins[ni][si].max_in, t.amount)
+                        g.macro_margins[ni][si].max_out = sat_add_f(g.macro_margins[ni][si].max_out, t.amount)
+                    }
+                }
+                for k in 0u64..g.nodes[ni].rules[next_ri].outputs.len() {
+                    let t: RecipeTerm = g.nodes[ni].rules[next_ri].outputs[k]
+                    let si: u64 = t.slot_idx.to_u64()
+                    if si < ns {
+                        g.macro_margins[ni][si].max_in = sat_add_f(g.macro_margins[ni][si].max_in, t.amount)
                     }
                 }
             }
@@ -1640,6 +1684,249 @@ priv fn compute_factory_safe_horizon(g: FactoryGraph, max_jump: u64) -> u64 {
     h
 }
 
+priv const MAX_MACRO_PERIOD: u64 = 1_600u64
+
+@budget(max_heap_allocs: 0)
+priv fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a: u64 = a_in
+    let b: u64 = b_in
+    while b != 0u64 {
+        let t: u64 = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lcm_bounded(a: u64, b: u64, limit: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    let g: u64 = gcd_u64(a, b)
+    let q: u64 = a / g
+    if q > limit / b {
+        return 0u64
+    }
+    q * b
+}
+
+/// Computes the exact macro-period `P = lcm` of enabled periodic edge intervals and
+/// enabled multi-tick recipe cycles (`2 <= P <= MAX_MACRO_PERIOD`), or `0` if none / too large.
+priv fn compute_macro_period(g: FactoryGraph) -> u64 {
+    let p: u64 = 1u64
+    for ei in 0u64..g.resolved_edges.len() {
+        let iv: u64 = g.resolved_edges[ei].interval_ticks.to_u64()
+        if iv > 1u64 {
+            p = lcm_bounded(p, iv, MAX_MACRO_PERIOD)
+            if p == 0u64 { return 0u64 }
+        }
+    }
+    for ni in 0u64..g.nodes.len() {
+        if (g.nodes[ni].flags & FNODE_FLAG_ENABLED) == 0u8
+            || (g.nodes[ni].flags & FNODE_FLAG_EXTERNAL_BOUNDARY) != 0u8
+        {
+            continue
+        }
+        for ri in 0u64..g.nodes[ni].rules.len() {
+            if (g.nodes[ni].rules[ri].flags & RULE_FLAG_ENABLED) == 0u8 {
+                continue
+            }
+            let ct: u64 = g.nodes[ni].rules[ri].cycle_ticks.to_u64()
+            if ct > 1u64 {
+                p = lcm_bounded(p, ct, MAX_MACRO_PERIOD)
+                if p == 0u64 { return 0u64 }
+            }
+        }
+    }
+    if p <= 1u64 { 0u64 } else { p }
+}
+
+/// Executes one exact `period`-tick probe cycle (`B0 -> B1`) and, if every phase,
+/// round-robin cursor, and recipe progress repeats identically and every drifting slot
+/// (`B1 != B0`) stays strictly inside its unclamped `[macro_out, cap - macro_in]` interior
+/// across all `period` ticks, jumps `k` additional `period`-tick cycles in O(1) --
+/// mathematically guaranteed 100% bit-for-bit identical to running `step_one_tick()` `(1 + k) * period` times.
+priv fn try_macro_period_jump(
+    mut g: FactoryGraph,
+    period: u64,
+    delta_ticks: u64,
+    mut simulated: u64,
+    mut events: u32,
+) -> bool {
+    let nn: u64 = g.nodes.len()
+    let ne: u64 = g.resolved_edges.len()
+
+    // Snapshot B0 state and initialize per-slot min/max/key-changed trackers.
+    let min_amt: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(nn)
+    let max_amt: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(nn)
+    let key_dirty: Vec<Vec<bool>> = Vec.with_capacity<Vec<bool>>(nn)
+    for ni in 0u64..nn {
+        let ns: u64 = g.nodes[ni].slots.len()
+        let lo_v: Vec<u64> = Vec.with_capacity<u64>(ns)
+        let hi_v: Vec<u64> = Vec.with_capacity<u64>(ns)
+        let kd_v: Vec<bool> = Vec.with_capacity<bool>(ns)
+        for si in 0u64..ns {
+            let sl: FactorySlot = g.nodes[ni].slots[si]
+            g.slot_snaps[ni][si] = SlotSnap {
+                resource_key: sl.resource_key,
+                meta_id: sl.meta_id,
+                amount: sl.amount,
+            }
+            lo_v.push(sl.amount)
+            hi_v.push(sl.amount)
+            kd_v.push(false)
+        }
+        min_amt.push(move lo_v)
+        max_amt.push(move hi_v)
+        key_dirty.push(move kd_v)
+        for ri in 0u64..g.nodes[ni].rules.len() {
+            g.rule_prog_snaps[ni][ri] = g.nodes[ni].rules[ri].progress_ticks
+        }
+        g.rr_snaps[ni] = g.nodes[ni].rr_offset
+    }
+    for ei in 0u64..ne {
+        g.edge_phase_snaps[ei] = g.resolved_edges[ei].phase_ticks
+    }
+
+    // Run exactly `period` ticks, tracking min/max slot trajectories and exact cycle transfers.
+    let cycle_xfers: Map<EdgeResKey, u64> = Map.new<EdgeResKey, u64>()
+    for _ in 0u64..period {
+        let _ = step_one_tick_internal(mut g)
+        simulated += 1u64
+        if events < 0xFFFF_FFFFu32 {
+            events += 1u32
+        }
+        for ni in 0u64..nn {
+            for si in 0u64..g.nodes[ni].slots.len() {
+                let sl: FactorySlot = g.nodes[ni].slots[si]
+                let sb: SlotSnap = g.slot_snaps[ni][si]
+                if sl.amount < min_amt[ni][si] { min_amt[ni][si] = sl.amount }
+                if sl.amount > max_amt[ni][si] { max_amt[ni][si] = sl.amount }
+                if sl.resource_key != sb.resource_key || sl.meta_id != sb.meta_id {
+                    key_dirty[ni][si] = true
+                }
+            }
+        }
+        for ti in 0u64..g.tick_transfers.len() {
+            let (ek, mv): (EdgeResKey, u64) = g.tick_transfers[ti]
+            if mv > 0u64 {
+                let prev: u64 = match cycle_xfers.get_view(ek) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                cycle_xfers.insert(ek, sat_add_u64_full(prev, mv))
+            }
+        }
+    }
+
+    // Reset quiescence flags after executing a full period.
+    for ei in 0u64..ne {
+        g.edge_fired_since_change[ei] = false
+    }
+
+    // Verify exact phase, round-robin, and rule-progress periodicity (`B1 == B0`).
+    for ei in 0u64..ne {
+        if g.resolved_edges[ei].phase_ticks != g.edge_phase_snaps[ei] {
+            return false
+        }
+    }
+    for ni in 0u64..nn {
+        if g.nodes[ni].rr_offset != g.rr_snaps[ni] {
+            return false
+        }
+        for ri in 0u64..g.nodes[ni].rules.len() {
+            if g.nodes[ni].rules[ri].progress_ticks != g.rule_prog_snaps[ni][ri] {
+                return false
+            }
+        }
+    }
+
+    // Compute maximum exact safe cycle count `k` across all slots.
+    let rem_after: u64 = delta_ticks - simulated
+    let k_max: u64 = rem_after / period
+    if k_max == 0u64 {
+        return false
+    }
+
+    for ni in 0u64..nn {
+        for si in 0u64..g.nodes[ni].slots.len() {
+            let sl: FactorySlot = g.nodes[ni].slots[si]
+            let sb: SlotSnap = g.slot_snaps[ni][si]
+            if sl.resource_key != sb.resource_key || sl.meta_id != sb.meta_id {
+                return false
+            }
+            if sl.amount == sb.amount {
+                // Zero net drift over the cycle (`B1 == B0`): repeats verbatim on every jumped cycle!
+                continue
+            }
+            // Non-zero drift: must never change resource key, must not be a `WHEN_OUTPUT_EMPTY` target,
+            // and must stay strictly inside `[m_out + 1, cap - m_in - 1]` throughout every tick of cycle 0..k
+            // (strict `>= m_out + 1` prevents any drifting slot -- even ENERGY/HEAT or locked slots --
+            // from touching 0 at tick boundary or mid-tick and flipping Pass 1 vs Pass 2 slot selection
+            // in `execute_one_edge`).
+            if key_dirty[ni][si] || g.macro_forbid_drift[ni][si] {
+                return false
+            }
+            let m_out: u64 = g.macro_margins[ni][si].max_out
+            let m_in: u64 = g.macro_margins[ni][si].max_in
+            if m_out >= MAX_FACTORY_RESOURCE || m_in >= MAX_FACTORY_RESOURCE {
+                return false
+            }
+            let floor_need: u64 = m_out + 1u64
+            let ceil_margin: u64 = m_in + 1u64
+            let lo: u64 = min_amt[ni][si]
+            let hi: u64 = max_amt[ni][si]
+            if lo < floor_need || sl.capacity < hi || sl.capacity - hi < ceil_margin {
+                return false
+            }
+            if sl.amount > sb.amount {
+                let inc: u64 = sl.amount - sb.amount
+                let headroom: u64 = (sl.capacity - ceil_margin) - hi
+                let ks: u64 = headroom / inc
+                if ks < k_max { k_max = ks }
+            } else {
+                let dec: u64 = sb.amount - sl.amount
+                let headroom: u64 = lo - floor_need
+                let ks: u64 = headroom / dec
+                if ks < k_max { k_max = ks }
+            }
+            if k_max == 0u64 {
+                return false
+            }
+        }
+    }
+
+    // Apply exact `k_max` whole macro-periods in O(1)!
+    for ni in 0u64..nn {
+        for si in 0u64..g.nodes[ni].slots.len() {
+            let cur: u64 = g.nodes[ni].slots[si].amount
+            let prev: u64 = g.slot_snaps[ni][si].amount
+            if cur > prev {
+                g.nodes[ni].slots[si].amount = cur + k_max * (cur - prev)
+            } else if cur < prev {
+                g.nodes[ni].slots[si].amount = cur - k_max * (prev - cur)
+            }
+        }
+    }
+    cycle_xfers.for_each { ek, mv =>
+        if mv > 0u64 {
+            let add_total: u64 = if k_max > 0xFFFF_FFFF_FFFF_FFFFu64 / mv {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            } else {
+                k_max * mv
+            }
+            let prev_t: u64 = match g.transfer_totals.get_view(ek) {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            g.transfer_totals.insert(ek, sat_add_u64_full(prev_t, add_total))
+        }
+    }
+    simulated += k_max * period
+    true
+}
+
 /// Advances the `FactoryGraph` by `delta_ticks` using exact event-horizon jumping,
 /// bounded by `max_events` (`0` = uncapped). Guaranteed 100% bit-for-bit identical
 /// to running `step_one_tick()` `result.simulated_ticks` times.
@@ -1664,6 +1951,9 @@ pub fn FactoryGraph.advance_exact(
     let events: u32 = 0u32
     let nn: u64 = g.nodes.len()
     let ne: u64 = g.resolved_edges.len()
+    let macro_period: u64 = compute_macro_period(g)
+    let non_linear_streak: u32 = 0u32
+    let next_macro_try: u64 = 0u64
 
     while simulated < delta_ticks {
         if max_events > 0u32 && events >= max_events {
@@ -1673,6 +1963,24 @@ pub fn FactoryGraph.advance_exact(
                 events_executed: events,
                 completed: false,
                 stalled: false,
+            }
+        }
+
+        // Trigger exact macro-period jump once single-tick jumping stalls on periodic/cyclic regimes.
+        let rem_pre: u64 = delta_ticks - simulated
+        if macro_period > 1u64
+            && non_linear_streak >= 32u32
+            && simulated >= next_macro_try
+            && rem_pre >= macro_period * 4u64
+            && (max_events == 0u32 || events.to_u64() + macro_period <= max_events.to_u64())
+        {
+            if try_macro_period_jump(mut g, macro_period, delta_ticks, mut simulated, mut events) {
+                non_linear_streak = 0u32
+                continue
+            } else {
+                non_linear_streak = 0u32
+                next_macro_try = simulated + macro_period
+                continue
             }
         }
 
@@ -1795,14 +2103,17 @@ pub fn FactoryGraph.advance_exact(
         }
 
         if rem == 0u64 || step_f.any_discrete_event || step_f.any_periodic_fired || step_f.any_rr_changed {
+            non_linear_streak += 1u32
             continue
         }
 
         // Strict-interior linear horizon jump.
         let h: u64 = compute_factory_safe_horizon(g, rem)
         if h == 0u64 {
+            non_linear_streak += 1u32
             continue
         }
+        non_linear_streak = 0u32
 
         // Apply linear slot deltas (`S(1 + h) = S1 + h * (S1 - S0)`).
         for ni in 0u64..nn {

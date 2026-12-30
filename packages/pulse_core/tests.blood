@@ -1669,3 +1669,344 @@ test "activity_binomial_negative_binomial_crops_entities_villagers_farms_and_led
     assert dec.take_elapsed_on_load(k2, 7_500u64) == 5_000u64
     assert dec.keys.len() == 0u64
 }
+
+priv fn build_periodic_test_graph() -> FactoryGraph {
+    let g: FactoryGraph = FactoryGraph.new()
+    let iron_ore: u64 = 0x1111_0001u64
+    let iron_ingot: u64 = 0x1111_0002u64
+
+    let n1: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n1.slots.push(factory_slot(0u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ITEM, iron_ore, 0u32, 500u64, 500u64))
+    n1.slots.push(factory_slot(1u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, 100_000u64))
+    let rgen: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED)
+    rgen.tick_outputs.push(RecipeTerm { slot_idx: 1u16, resource_key: RES_KEY_ENERGY, meta_id: 0u32, amount: 40u64 })
+    n1.rules.push(move rgen)
+    g.upsert_node(move n1)
+
+    let n2: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    n2.slots.push(factory_slot(0u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ITEM, iron_ore, 0u32, 0u64, 64u64))
+    n2.slots.push(factory_slot(1u16, SLOT_ROLE_ENERGY, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, 100_000u64))
+    n2.slots.push(factory_slot(2u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ITEM, iron_ingot, 0u32, 0u64, 64u64))
+    let rsm: RecipeRule = RecipeRule.new(200u32, 0u32, RULE_FLAG_ENABLED)
+    rsm.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: iron_ore, meta_id: 0u32, amount: 1u64 })
+    rsm.tick_inputs.push(RecipeTerm { slot_idx: 1u16, resource_key: RES_KEY_ENERGY, meta_id: 0u32, amount: 20u64 })
+    rsm.outputs.push(RecipeTerm { slot_idx: 2u16, resource_key: iron_ingot, meta_id: 0u32, amount: 1u64 })
+    n2.rules.push(move rsm)
+    g.upsert_node(move n2)
+
+    let n3: FactoryNode = FactoryNode.new(3u64, FNODE_FLAG_ENABLED)
+    n3.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, iron_ingot, 0u32, 0u64, 10_000u64))
+    g.upsert_node(move n3)
+
+    // Hopper-speed item edge (iv=8), Powah energy edge (iv=1), XNet output edge (iv=10)
+    let e1: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 1u64)
+    e1.interval_ticks = 8u32
+    g.add_edge(move e1)
+    g.add_edge(factory_edge(1u64, 2u64, TYPED_DOMAIN_ENERGY, 40u64))
+    let e3: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_ITEM, 8u64)
+    e3.interval_ticks = 10u32
+    g.add_edge(move e3)
+    g
+}
+
+test "macro_period_exact_jump_matches_tick_by_tick_on_periodic_pipes" {
+    let delta: u64 = 25_000u64
+    let g_fast: FactoryGraph = build_periodic_test_graph()
+    let res: IslandSettleResult = g_fast.advance_exact(delta, 65_536u32)
+    assert res.completed && res.simulated_ticks == delta
+    // Must complete in far fewer than 1,500 events instead of 25,000!
+    assert res.events_executed < 1_500u32
+
+    let g_ref: FactoryGraph = build_periodic_test_graph()
+    for _ in 0u64..delta {
+        g_ref.step_one_tick()
+    }
+    g_ref.sync_edge_phases()
+
+    // Verify 100% bit-for-bit parity across every node, slot, rule progress, and edge phase!
+    assert g_fast.nodes.len() == g_ref.nodes.len()
+    for ni in 0u64..g_fast.nodes.len() {
+        for si in 0u64..g_fast.nodes[ni].slots.len() {
+            assert g_fast.nodes[ni].slots[si] == g_ref.nodes[ni].slots[si]
+        }
+        for ri in 0u64..g_fast.nodes[ni].rules.len() {
+            assert g_fast.nodes[ni].rules[ri].progress_ticks == g_ref.nodes[ni].rules[ri].progress_ticks
+        }
+    }
+    for ei in 0u64..g_fast.edges.len() {
+        assert g_fast.edges[ei].phase_ticks == g_ref.edges[ei].phase_ticks
+    }
+    assert g_fast.nodes[2u64].slots[0u64].amount == 124u64
+}
+
+priv fn build_helium_p0_zero_boundary_graph() -> FactoryGraph {
+    let g: FactoryGraph = FactoryGraph.new()
+    // S -> T (E1: iv=34, ph=32, rate=6, dst_mask=0), T -> K (E2: iv=34, ph=33, rate=5, src_mask=1<<1)
+    // X -> Y (E3: iv=2, ph=0, rate=1) drives non_linear_streak to 32 by t=32.
+    let s: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    s.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 1_000u64, 2_000u64))
+    g.upsert_node(move s)
+
+    let t: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    t.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, 100u64))
+    t.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 10u64, 15u64))
+    g.upsert_node(move t)
+
+    let k: FactoryNode = FactoryNode.new(3u64, FNODE_FLAG_ENABLED)
+    k.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 1_000u64, 2_000u64))
+    g.upsert_node(move k)
+
+    let x: FactoryNode = FactoryNode.new(4u64, FNODE_FLAG_ENABLED)
+    x.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 1_000u64, 2_000u64))
+    g.upsert_node(move x)
+
+    let y: FactoryNode = FactoryNode.new(5u64, FNODE_FLAG_ENABLED)
+    y.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 1_000u64, 2_000u64))
+    g.upsert_node(move y)
+
+    let e1: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ENERGY, 6u64)
+    e1.interval_ticks = 34u32
+    e1.phase_ticks = 32u32
+    g.add_edge(move e1)
+
+    let e2: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_ENERGY, 5u64)
+    e2.interval_ticks = 34u32
+    e2.phase_ticks = 33u32
+    e2.src_slot_mask = 2u64 // Slot 1 only
+    g.add_edge(move e2)
+
+    let e3: FactoryEdge = factory_edge(4u64, 5u64, TYPED_DOMAIN_ENERGY, 1u64)
+    e3.interval_ticks = 2u32
+    e3.phase_ticks = 0u32
+    g.add_edge(move e3)
+    g
+}
+
+priv fn build_helium_p0_mid_tick_zero_graph() -> FactoryGraph {
+    let g: FactoryGraph = FactoryGraph.new()
+    let iron: u64 = 0x5555_0001u64
+
+    let s: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    s.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, iron, 0u32, 1_000u64, 2_000u64))
+    g.upsert_node(move s)
+
+    let s2: FactoryNode = FactoryNode.new(6u64, FNODE_FLAG_ENABLED)
+    s2.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, iron, 0u32, 1_000u64, 2_000u64))
+    g.upsert_node(move s2)
+
+    let t: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    t.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, iron, 0u32, 5u64, 100u64))
+    t.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, iron, 0u32, 10u64, 15u64))
+    g.upsert_node(move t)
+
+    let k: FactoryNode = FactoryNode.new(3u64, FNODE_FLAG_ENABLED)
+    k.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, iron, 0u32, 1_000u64, 2_000u64))
+    g.upsert_node(move k)
+
+    let x: FactoryNode = FactoryNode.new(4u64, FNODE_FLAG_ENABLED)
+    x.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 1_000u64, 2_000u64))
+    g.upsert_node(move x)
+
+    let y: FactoryNode = FactoryNode.new(5u64, FNODE_FLAG_ENABLED)
+    y.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 1_000u64, 2_000u64))
+    g.upsert_node(move y)
+
+    // E_out (prio 10, iv=34, ph=32, rate=5, src=Slot 0) drains 5->0 mid-tick
+    let e_out: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_ITEM, 5u64)
+    e_out.priority = 10i32
+    e_out.interval_ticks = 34u32
+    e_out.phase_ticks = 32u32
+    e_out.src_slot_mask = 1u64
+    g.add_edge(move e_out)
+
+    // E_in (prio 5, iv=34, ph=32, rate=6, dst=any) flips Pass 1 vs Pass 2 depending on whether Slot 0 == 0
+    let e_in: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 6u64)
+    e_in.priority = 5i32
+    e_in.interval_ticks = 34u32
+    e_in.phase_ticks = 32u32
+    g.add_edge(move e_in)
+
+    // E_in2 (prio 1, iv=34, ph=32, rate=5, dst=Slot 0) refills Slot 0
+    let e_in2: FactoryEdge = factory_edge(6u64, 2u64, TYPED_DOMAIN_ITEM, 5u64)
+    e_in2.priority = 1i32
+    e_in2.interval_ticks = 34u32
+    e_in2.phase_ticks = 32u32
+    e_in2.dst_slot_mask = 1u64
+    g.add_edge(move e_in2)
+
+    // E_out2 (prio 5, iv=34, ph=33, rate=5, src=Slot 1) drains Slot 1
+    let e_out2: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_ITEM, 5u64)
+    e_out2.priority = 5i32
+    e_out2.interval_ticks = 34u32
+    e_out2.phase_ticks = 33u32
+    e_out2.src_slot_mask = 2u64
+    g.add_edge(move e_out2)
+
+    let e3: FactoryEdge = factory_edge(4u64, 5u64, TYPED_DOMAIN_ENERGY, 1u64)
+    e3.interval_ticks = 2u32
+    e3.phase_ticks = 0u32
+    g.add_edge(move e3)
+    g
+}
+
+test "macro_period_jump_rejects_zero_boundary_and_mid_tick_pass1_pass2_flips" {
+    let delta: u64 = 200u64
+    let g1_fast: FactoryGraph = build_helium_p0_zero_boundary_graph()
+    let r1: IslandSettleResult = g1_fast.advance_exact(delta, 65_536u32)
+    assert r1.completed && r1.simulated_ticks == delta
+    let g1_ref: FactoryGraph = build_helium_p0_zero_boundary_graph()
+    for _ in 0u64..delta { g1_ref.step_one_tick() }
+    g1_ref.sync_edge_phases()
+    for ni in 0u64..g1_fast.nodes.len() {
+        for si in 0u64..g1_fast.nodes[ni].slots.len() {
+            assert g1_fast.nodes[ni].slots[si] == g1_ref.nodes[ni].slots[si]
+        }
+    }
+
+    let g2_fast: FactoryGraph = build_helium_p0_mid_tick_zero_graph()
+    let r2: IslandSettleResult = g2_fast.advance_exact(delta, 65_536u32)
+    assert r2.completed && r2.simulated_ticks == delta
+    let g2_ref: FactoryGraph = build_helium_p0_mid_tick_zero_graph()
+    for _ in 0u64..delta { g2_ref.step_one_tick() }
+    g2_ref.sync_edge_phases()
+    for ni in 0u64..g2_fast.nodes.len() {
+        for si in 0u64..g2_fast.nodes[ni].slots.len() {
+            assert g2_fast.nodes[ni].slots[si] == g2_ref.nodes[ni].slots[si]
+        }
+    }
+}
+
+priv fn build_helium_p0_disabled_rnr_graph() -> FactoryGraph {
+    let g: FactoryGraph = FactoryGraph.new()
+    let n1: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n1.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 8_888u64, 0u32, 40u64, 100u64))
+    n1.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 9_999u64, 0u32, 0u64, 1_000u64))
+    let r0: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED | RULE_FLAG_REQUIRE_NEXT_READY)
+    r0.outputs.push(RecipeTerm { slot_idx: 1u16, resource_key: 9_999u64, meta_id: 0u32, amount: 1u64 })
+    let r1: RecipeRule = RecipeRule.new(1u32, 0u32, 0u8) // disabled probe rule
+    r1.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: 8_888u64, meta_id: 0u32, amount: 5u64 })
+    n1.rules.push(move r0)
+    n1.rules.push(move r1)
+    g.upsert_node(move n1)
+
+    let n2: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    n2.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 8_888u64, 0u32, 0u64, 1_000u64))
+    g.upsert_node(move n2)
+
+    let e: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 1u64)
+    e.interval_ticks = 2u32
+    e.phase_ticks = 0u32
+    g.add_edge(move e)
+    g
+}
+
+test "macro_period_jump_respects_disabled_require_next_ready_and_remove_caller_compacts_cleanly" {
+    let delta: u64 = 100u64
+    let g_fast: FactoryGraph = build_helium_p0_disabled_rnr_graph()
+    let r: IslandSettleResult = g_fast.advance_exact(delta, 65_536u32)
+    assert r.completed && r.simulated_ticks == delta
+    let g_ref: FactoryGraph = build_helium_p0_disabled_rnr_graph()
+    for _ in 0u64..delta { g_ref.step_one_tick() }
+    g_ref.sync_edge_phases()
+    for ni in 0u64..g_fast.nodes.len() {
+        for si in 0u64..g_fast.nodes[ni].slots.len() {
+            assert g_fast.nodes[ni].slots[si] == g_ref.nodes[ni].slots[si]
+        }
+    }
+    assert g_fast.nodes[0u64].slots[1u64].amount == 70u64
+
+    // Also verify `remove_caller` removes ALL 300 entries of caller 1 interleaved with caller 2
+    // without skipping any entry across compaction.
+    let sg: SharedFactoryGraph = SharedFactoryGraph.new()
+    for i in 0u64..300u64 {
+        let n_a: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+        n_a.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 10u64, 100u64))
+        let va: Vec<FactoryNode> = Vec.new<FactoryNode>()
+        va.push(move n_a)
+        let (sa, _, _): (u16, u16, u64) = sg.upsert_subgraph(
+            FactorySubgraph.new(1u32, 1u64 + i, 1u64, 0x1111u64, 10u64, true, move va, Vec.new<FactoryEdge>(), Vec.new<FactoryBoundaryPort>()),
+            10u64,
+        )
+        assert sa == STITCH_OK
+        if i % 10u64 == 0u64 {
+            let n_b: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+            n_b.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 20u64, 100u64))
+            let vb: Vec<FactoryNode> = Vec.new<FactoryNode>()
+            vb.push(move n_b)
+            let (sb, _, _): (u16, u16, u64) = sg.upsert_subgraph(
+                FactorySubgraph.new(2u32, 1u64 + i, 1u64, 0x1111u64, 10u64, true, move vb, Vec.new<FactoryEdge>(), Vec.new<FactoryBoundaryPort>()),
+                10u64,
+            )
+            assert sb == STITCH_OK
+        }
+    }
+    assert sg.subgraph_count() == 330u64
+    sg.remove_caller(1u32)
+    assert sg.subgraph_count() == 30u64
+    // Every caller-1 entry is gone and every caller-2 entry is still reachable!
+    for i in 0u64..300u64 {
+        let o1: FactorySettleOutcome = sg.settle_subgraph(1u32, 1u64 + i, 0x1111u64, 20u64, SubgraphSettleOpts {
+            expected_topology_rev: 0u64, max_offscreen_ticks: 0u64, max_events: 100u32, claim_only: true, detach: false,
+        })
+        assert o1.status == STITCH_NOT_FOUND
+        if i % 10u64 == 0u64 {
+            let o2: FactorySettleOutcome = sg.settle_subgraph(2u32, 1u64 + i, 0x1111u64, 20u64, SubgraphSettleOpts {
+                expected_topology_rev: 0u64, max_offscreen_ticks: 0u64, max_events: 100u32, claim_only: true, detach: false,
+            })
+            assert o2.status == STITCH_OK && o2.nodes[0u64].slots[0u64].amount == 20u64
+        }
+    }
+}
+
+priv fn build_helium_ceil_zero_amt_output_graph() -> FactoryGraph {
+    let g: FactoryGraph = FactoryGraph.new()
+    let k_res: u64 = 0x7777_0001u64
+    let m_res: u64 = 0x7777_0002u64
+    let n1: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n1.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, k_res, 0u32, 80u64, 100u64))
+    n1.slots.push(factory_slot(1u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ITEM, m_res, 0u32, 0u64, 1_000u64))
+
+    let r0: RecipeRule = RecipeRule.new(2u32, 0u32, RULE_FLAG_ENABLED)
+    r0.outputs.push(RecipeTerm { slot_idx: 0u16, resource_key: k_res, meta_id: 0u32, amount: 1u64 })
+    let r1: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED | RULE_FLAG_REQUIRE_NEXT_READY)
+    r1.outputs.push(RecipeTerm { slot_idx: 1u16, resource_key: m_res, meta_id: 0u32, amount: 1u64 })
+    let r2: RecipeRule = RecipeRule.new(1u32, 0u32, 0u8) // disabled probe with amount == 0 output
+    r2.outputs.push(RecipeTerm { slot_idx: 0u16, resource_key: k_res, meta_id: 0u32, amount: 0u64 })
+    let r3: RecipeRule = RecipeRule.new(2u32, 0u32, RULE_FLAG_ENABLED)
+    r3.inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: k_res, meta_id: 0u32, amount: 2u64 })
+    n1.rules.push(move r0)
+    n1.rules.push(move r1)
+    n1.rules.push(move r2)
+    n1.rules.push(move r3)
+    g.upsert_node(move n1)
+
+    let n2: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    n2.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, k_res, 0u32, 1_000u64, 1_000u64))
+    g.upsert_node(move n2)
+
+    let e: FactoryEdge = factory_edge(2u64, 1u64, TYPED_DOMAIN_ITEM, 1u64)
+    e.dst_slot_mask = 1u64
+    g.add_edge(move e)
+    g
+}
+
+test "macro_period_jump_symmetric_ceiling_margin_blocks_zero_amount_output_cap_flip" {
+    let delta: u64 = 40u64
+    let g_fast: FactoryGraph = build_helium_ceil_zero_amt_output_graph()
+    let r: IslandSettleResult = g_fast.advance_exact(delta, 65_536u32)
+    assert r.completed && r.simulated_ticks == delta
+    let g_ref: FactoryGraph = build_helium_ceil_zero_amt_output_graph()
+    for _ in 0u64..delta { g_ref.step_one_tick() }
+    g_ref.sync_edge_phases()
+    for ni in 0u64..g_fast.nodes.len() {
+        for si in 0u64..g_fast.nodes[ni].slots.len() {
+            assert g_fast.nodes[ni].slots[si] == g_ref.nodes[ni].slots[si]
+        }
+        for ri in 0u64..g_fast.nodes[ni].rules.len() {
+            assert g_fast.nodes[ni].rules[ri].progress_ticks == g_ref.nodes[ni].rules[ri].progress_ticks
+        }
+    }
+    for ei in 0u64..g_fast.edges.len() {
+        assert g_fast.edges[ei].phase_ticks == g_ref.edges[ei].phase_ticks
+    }
+}

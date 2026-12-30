@@ -4,15 +4,15 @@
 
 It lets tech, automation, logistics, vanilla storage/smelting, and vanilla + modded crops/animals/villagers/auto-farms keep progressing accurately while chunks are unloaded — **interoperably across independent mods**, **without chunk loaders**, **without forcing chunks**, and **without changing client modpacks** (`side: .Server`, `deps: []`, `required_pack_hash` invariant).
 
-## Highlights (`v0.3.0`)
+## Highlights (`v0.3.2`)
 
 - **Core `pulse` Host (`side: .Server`, `deps: []`, `caps: [.WorldRead, .Save]`):** Minimal, strictly read-only simulation host with zero `.WorldWrite` privileges and zero client pack impact:
   - **Durable World Simulation Clock (`OP_WORLD_CLOCK`, op 6):** Persists `(world_epoch, world_sim_tick, settlement_seq)` across saves/restarts (`+0` offline or under `/tick freeze`).
-  - **Multi-Domain Cross-Mod Factory Graphs (`ops 13–15`):** Unified resource model aligned 1:1 with Marrow `PORT_DOMAIN_*` (`Item`, `Fluid`, `Energy`, `Chemical`, `Heat`, `Internal`), supporting mixed multi-slot inventories, multi-input/output recipes, priority/round-robin/filtered/periodic pipes, staggered-join pre-settlement, and bit-for-bit O(1) event-horizon jumping.
+  - **Multi-Domain Cross-Mod Factory Graphs (`ops 13–15`):** Unified resource model aligned 1:1 with Marrow `PORT_DOMAIN_*` (`Item`, `Fluid`, `Energy`, `Chemical`, `Heat`, `Internal`), supporting mixed multi-slot inventories, multi-input/output recipes, priority/round-robin/filtered/periodic pipes, staggered-join pre-settlement, **bit-for-bit O(1) single-tick & macro-period event-horizon jumping** (up to 72× faster on periodic pipes over 24h+), O(1) subgraph detach, and O(N) same-tick mass-park.
   - **Wireless Cross-Dimensional Channels & Half-Loaded Live Streaming (`OP_FACTORY_LIVE_TAP`, op 16):** Connect unloaded factories across distance/dimensions via `PORT_FACE_CHANNEL` and stream conserved resources into loaded bases without loading remote chunks.
   - **Legacy Compatibility (`ops 1–12`):** Retains full backwards compatibility for `pulse.sim.v1` / `pulse.sim.v2`, `blood_marrow.sim_sched_host.v1` / `.v2`, and virtual `marrow-sim-host`.
-- **NEW: Optional `pulse-activity` World-Tick Catch-Up Mod (`side: .Server`, `deps: []`, `caps: [.WorldRead, .WorldWrite, .Save]`):**
-  - *Unloaded Activity*-style O(1) Binomial / Negative-Binomial catch-up on chunk reload for vanilla crops (with real 3×3 farmland moisture & crowding), tall plants (sugar cane, cactus, bamboo, kelp with `kelp_plant` stems), saplings, oxidizing copper (preserving `waterlogged=true` grates), animal aging & breeding cooldowns (`AgeLocked` safe), egg/scute drop timers, curing zombie villagers, farmer villagers (collector-conserved harvesting/replanting/bread crafting), and verified observer+piston+hopper auto-farms.
+- **Optional `pulse-activity` World-Tick Catch-Up Mod (`side: .Server`, `deps: []`, `caps: [.WorldRead, .WorldWrite, .Save]`):**
+  - *Unloaded Activity*-style O(1) Binomial / Negative-Binomial catch-up on chunk reload for vanilla crops (with real 3×3 farmland moisture & crowding), tall plants (sugar cane, cactus, bamboo, kelp with `kelp_plant` stems), saplings, oxidizing copper (preserving `waterlogged=true` grates), animal aging & breeding cooldowns (`AgeLocked` safe), egg/scute drop timers, curing zombie villagers, farmer villagers (collector-conserved harvesting/replanting/bread crafting), and verified observer+piston+hopper auto-farms — with 3-state `WorldRead.is_loaded` transition observation (detecting ticket-level unloads/reloads even when `ChunkMap` retains chunks without firing `ChunkUnload`) and mirror-drain retries.
   - Hosts the `pulse.activity.v1` service (`OP_PING`, `OP_REGISTER_CROP`, `OP_REGISTER_RT_BLOCK`) so modded crops and random-tick blocks opt in with 1–2 lines and zero chunk/save boilerplate.
   - Syncs automatically to Pulse's `OP_WORLD_CLOCK` when `pulse` is installed (or persists its own `PACT` v2 monotonic clock standalone), with admin controls via `/pulseact` (`/pact`).
 - **Unified Zero-Dependency `pulse-client` Kit (`deps: []`, `caps: []`):**
@@ -23,9 +23,9 @@ It lets tech, automation, logistics, vanilla storage/smelting, and vanilla + mod
 ## Installing on a Server
 
 Download the `.marrow` server artifacts you want from [Releases](https://github.com/FloorIsGround/marrow-pulse/releases):
-- `pulse-0.3.0.marrow` — Core simulation host (factories, wireless channels, live taps, world clock)
-- `pulse-activity-0.3.0.marrow` — Optional unloaded world-tick catch-up (vanilla + registered modded crops/blocks/animals/villagers/farms)
-- `pulse-vanilla-0.3.0.marrow` — Optional vanilla chest/hopper/furnace factory bridge
+- `pulse-0.3.2.marrow` — Core simulation host (factories, wireless channels, live taps, world clock)
+- `pulse-activity-0.3.2.marrow` — Optional unloaded world-tick catch-up (vanilla + registered modded crops/blocks/animals/villagers/farms)
+- `pulse-vanilla-0.3.1.marrow` — Optional vanilla chest/hopper/furnace factory bridge
 - `pulse-client-0.3.0.marrow` — Zero-dependency client Kit for mod developers
 
 Clients do **not** need to install any Pulse package (`required_pack_hash == 0x0000000000000000`).

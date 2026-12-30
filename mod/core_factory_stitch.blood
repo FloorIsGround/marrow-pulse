@@ -165,6 +165,8 @@ pub struct FactorySubgraph {
     pub nodes: Vec<FactoryNode>
     pub edges: Vec<FactoryEdge>
     pub ports: Vec<FactoryBoundaryPort>
+    priv alive: bool
+    priv peers_synced: bool
     priv port_last_tap_tick: Vec<u64>
     priv port_tapped_at_tick: Vec<u64>
     priv node_idx_map: Map<u64, u64>
@@ -203,6 +205,8 @@ pub fn FactorySubgraph.new(
         nodes: move nodes,
         edges: move edges,
         ports: move ports,
+        alive: true,
+        peers_synced: offscreen_eligible,
         port_last_tap_tick: move ltt,
         port_tapped_at_tick: move tat,
         node_idx_map: Map.new<u64, u64>(),
@@ -228,29 +232,100 @@ pub struct FactorySettleOutcome {
 /// and many-to-many wireless / cross-dimensional logical channels.
 pub struct SharedFactoryGraph {
     pub subgraphs: Vec<FactorySubgraph>
+    priv live_count: u64
     priv subgraph_idx: Map<(u32, u64), u64>
     priv port_index: Map<SimPortKey, FactoryPortOwner>
-    priv channel_index: Map<SimPortKey, Vec<FactoryPortOwner>>
+    priv channel_idx: Map<SimPortKey, u64>
+    priv channel_lists: Vec<Vec<FactoryPortOwner>>
+    priv free_channel_lists: Vec<u64>
 }
 
 pub fn SharedFactoryGraph.new() -> SharedFactoryGraph {
     SharedFactoryGraph {
         subgraphs: Vec.new<FactorySubgraph>(),
+        live_count: 0u64,
         subgraph_idx: Map.new<(u32, u64), u64>(),
         port_index: Map.new<SimPortKey, FactoryPortOwner>(),
-        channel_index: Map.new<SimPortKey, Vec<FactoryPortOwner>>(),
+        channel_idx: Map.new<SimPortKey, u64>(),
+        channel_lists: Vec.new<Vec<FactoryPortOwner>>(),
+        free_channel_lists: Vec.new<u64>(),
     }
 }
 
 pub fn SharedFactoryGraph.clear(mut g: SharedFactoryGraph) {
     g.subgraphs.clear()
+    g.live_count = 0u64
     g.subgraph_idx.clear()
     g.port_index.clear()
-    g.channel_index.clear()
+    g.channel_idx.clear()
+    g.channel_lists.clear()
+    g.free_channel_lists.clear()
+}
+
+priv fn fgraph_find_subgraph(g: SharedFactoryGraph, caller_slot: u32, subgraph_id: u64) -> Option<u64> {
+    if g.subgraph_idx.get_view((caller_slot, subgraph_id)) is .Some(idx) {
+        if idx < g.subgraphs.len() && g.subgraphs[idx].alive {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn fgraph_find_port(g: SharedFactoryGraph, pk: SimPortKey) -> Option<FactoryPortOwner> {
+    if g.port_index.get_view(pk) is .Some(po) {
+        return .Some(FactoryPortOwner {
+            caller_slot: po.caller_slot,
+            subgraph_id: po.subgraph_id,
+            port_idx: po.port_idx,
+        })
+    }
+    .None
+}
+
+priv fn owner_lt(a: FactoryPortOwner, b: FactoryPortOwner) -> bool {
+    a.caller_slot < b.caller_slot
+        || (a.caller_slot == b.caller_slot && a.subgraph_id < b.subgraph_id)
+        || (a.caller_slot == b.caller_slot && a.subgraph_id == b.subgraph_id && a.port_idx < b.port_idx)
+}
+
+priv fn fgraph_compact_subgraphs_if_needed(mut g: SharedFactoryGraph) {
+    if g.live_count == 0u64 {
+        if !g.subgraphs.is_empty() {
+            g.subgraphs.clear()
+        }
+        return
+    }
+    if g.subgraphs.len() <= g.live_count * 2u64 + 256u64 {
+        return
+    }
+    // Rebuild a dense `subgraphs` Vec by draining from the back so no `v[i] = move x` occurs.
+    let old: Vec<FactorySubgraph> = move g.subgraphs
+    let fresh: Vec<FactorySubgraph> = Vec.with_capacity<FactorySubgraph>(g.live_count)
+    let rev: Vec<FactorySubgraph> = Vec.with_capacity<FactorySubgraph>(g.live_count)
+    while !old.is_empty() {
+        let popped: Option<FactorySubgraph> = try { old.pop()? }
+        if popped is .Some(sg) {
+            if sg.alive {
+                rev.push(move sg)
+            }
+        }
+    }
+    g.subgraph_idx.clear()
+    while !rev.is_empty() {
+        let popped: Option<FactorySubgraph> = try { rev.pop()? }
+        if popped is .Some(sg) {
+            let cs: u32 = sg.caller_slot
+            let sid: u64 = sg.subgraph_id
+            let new_idx: u64 = fresh.len()
+            fresh.push(move sg)
+            g.subgraph_idx.insert((cs, sid), new_idx)
+        }
+    }
+    g.subgraphs = move fresh
 }
 
 pub fn SharedFactoryGraph.subgraph_count(g: SharedFactoryGraph) -> u64 {
-    g.subgraphs.len()
+    g.live_count
 }
 
 priv fn fport_key_of(p: FactoryBoundaryPort) -> SimPortKey {
@@ -495,7 +570,7 @@ priv fn validate_factory_subgraph(
         seen_ports.insert(pk, true)
         // Physical faces have at most one owner; logical channels (`PORT_FACE_CHANNEL`) are many-to-many.
         if p_face <= 5u8 {
-            if existing.port_index.get_view(pk) is .Some(po) {
+            if fgraph_find_port(existing, pk) is .Some(po) {
                 if po.caller_slot != sg.caller_slot || po.subgraph_id != sg.subgraph_id {
                     return STITCH_CONFLICT
                 }
@@ -549,43 +624,24 @@ priv fn fsubgraph_pair_stitches(
 }
 
 priv fn fgraph_collect_peer_owners(g: SharedFactoryGraph, p: FactoryBoundaryPort) -> Vec<FactoryPortOwner> {
-    let out: Vec<FactoryPortOwner> = Vec.new<FactoryPortOwner>()
     if p.face == PORT_FACE_CHANNEL {
         let pk: SimPortKey = fport_key_of(p)
-        if g.channel_index.get_view(pk) is .Some(list) {
-            for i in 0u64..list.len() {
-                out.push(list[i])
+        if g.channel_idx.get_view(pk) is .Some(ci) {
+            // `g.channel_lists[ci]` is maintained strictly sorted in-place on insert/remove!
+            let n: u64 = g.channel_lists[ci].len()
+            let out: Vec<FactoryPortOwner> = Vec.with_capacity<FactoryPortOwner>(n)
+            for i in 0u64..n {
+                out.push(g.channel_lists[ci][i])
             }
+            return out
         }
-    } else if fport_opposite_key(p) is .Some(opp) {
-        if g.port_index.get_view(opp) is .Some(po) {
-            out.push(FactoryPortOwner {
-                caller_slot: po.caller_slot,
-                subgraph_id: po.subgraph_id,
-                port_idx: po.port_idx,
-            })
-        }
+        return Vec.new<FactoryPortOwner>()
     }
-    // Deterministic sort by `(caller_slot, subgraph_id, port_idx)`.
-    let n: u64 = out.len()
-    let i: u64 = 1u64
-    while i < n {
-        let cur: FactoryPortOwner = out[i]
-        let j: u64 = i
-        while j > 0u64 {
-            let prev: FactoryPortOwner = out[j - 1u64]
-            let gt: bool = prev.caller_slot > cur.caller_slot
-                || (prev.caller_slot == cur.caller_slot && prev.subgraph_id > cur.subgraph_id)
-                || (prev.caller_slot == cur.caller_slot && prev.subgraph_id == cur.subgraph_id && prev.port_idx > cur.port_idx)
-            if gt {
-                out[j] = prev
-                j -= 1u64
-            } else {
-                break
-            }
+    let out: Vec<FactoryPortOwner> = Vec.new<FactoryPortOwner>()
+    if fport_opposite_key(p) is .Some(opp) {
+        if fgraph_find_port(g, opp) is .Some(po) {
+            out.push(po)
         }
-        out[j] = cur
-        i += 1u64
     }
     out
 }
@@ -605,20 +661,42 @@ priv fn fgraph_collect_component(g: SharedFactoryGraph, start_idx: u64) -> Vec<u
 
         let n_ports: u64 = g.subgraphs[cur].ports.len()
         for pi in 0u64..n_ports {
-            let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, g.subgraphs[cur].ports[pi])
-            for k in 0u64..peers.len() {
-                let po: FactoryPortOwner = peers[k]
-                if g.subgraph_idx.get_view((po.caller_slot, po.subgraph_id)) is .Some(peer_idx) {
-                    if peer_idx != cur && !visited.contains(peer_idx) {
-                        let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(
-                            g.subgraphs[cur],
-                            pi,
-                            g.subgraphs[peer_idx],
-                            po.port_idx,
-                        )
-                        if ab || ba {
-                            visited.insert(peer_idx, true)
-                            queue.push(peer_idx)
+            if g.subgraphs[cur].ports[pi].face == PORT_FACE_CHANNEL {
+                let pk: SimPortKey = fport_key_of(g.subgraphs[cur].ports[pi])
+                if g.channel_idx.get_view(pk) is .Some(ci) {
+                    let n_ch: u64 = g.channel_lists[ci].len()
+                    for k in 0u64..n_ch {
+                        let po: FactoryPortOwner = g.channel_lists[ci][k]
+                        if fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) is .Some(peer_idx) {
+                            if peer_idx != cur && !visited.contains(peer_idx) {
+                                let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(
+                                    g.subgraphs[cur],
+                                    pi,
+                                    g.subgraphs[peer_idx],
+                                    po.port_idx,
+                                )
+                                if ab || ba {
+                                    visited.insert(peer_idx, true)
+                                    queue.push(peer_idx)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if fport_opposite_key(g.subgraphs[cur].ports[pi]) is .Some(opp) {
+                if fgraph_find_port(g, opp) is .Some(po) {
+                    if fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) is .Some(peer_idx) {
+                        if peer_idx != cur && !visited.contains(peer_idx) {
+                            let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(
+                                g.subgraphs[cur],
+                                pi,
+                                g.subgraphs[peer_idx],
+                                po.port_idx,
+                            )
+                            if ab || ba {
+                                visited.insert(peer_idx, true)
+                                queue.push(peer_idx)
+                            }
                         }
                     }
                 }
@@ -699,6 +777,7 @@ priv fn fgraph_settle_component_to(
             let idx: u64 = comp[ci]
             g.subgraphs[idx].world_epoch = world_epoch
             g.subgraphs[idx].last_settled_world_tick = target_world_tick
+            g.subgraphs[idx].peers_synced = g.subgraphs[idx].offscreen_eligible
             g.subgraphs[idx].pending_simulated_ticks = 0u64
             g.subgraphs[idx].pending_deltas.clear()
             g.subgraphs[idx].pending_peer_links = 0u16
@@ -718,11 +797,13 @@ priv fn fgraph_settle_component_to(
         )
     }
 
+    // Use max anchor across participating subgraphs (matching `stitch.blood`) so already-settled
+    // peers can never be double-advanced even if a direct API caller bypasses uniform pre-settlement.
     let anchor: u64 = g.subgraphs[comp[0u64]].last_settled_world_tick
     let all_eligible: bool = true
     for ci in 0u64..comp.len() {
         let idx: u64 = comp[ci]
-        if g.subgraphs[idx].last_settled_world_tick < anchor {
+        if g.subgraphs[idx].last_settled_world_tick > anchor {
             anchor = g.subgraphs[idx].last_settled_world_tick
         }
         if !g.subgraphs[idx].offscreen_eligible {
@@ -742,6 +823,21 @@ priv fn fgraph_settle_component_to(
         if !all_eligible || skipped_ticks > 0u64 {
             for ci in 0u64..comp.len() {
                 g.subgraphs[comp[ci]].last_settled_world_tick = target_world_tick
+                g.subgraphs[comp[ci]].peers_synced = all_eligible
+            }
+        } else {
+            // Verify whether all subgraphs in `comp` are uniform at `anchor == target_world_tick`.
+            let uniform: bool = for ci in 0u64..comp.len() {
+                if g.subgraphs[comp[ci]].last_settled_world_tick != anchor {
+                    break false
+                }
+            } else {
+                true
+            }
+            if uniform {
+                for ci in 0u64..comp.len() {
+                    g.subgraphs[comp[ci]].peers_synced = true
+                }
             }
         }
         return (
@@ -804,7 +900,7 @@ priv fn fgraph_settle_component_to(
             let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, g.subgraphs[idx].ports[pi])
             for pk_i in 0u64..peers.len() {
                 let po: FactoryPortOwner = peers[pk_i]
-                let .Some(peer_idx) = g.subgraph_idx.get_view((po.caller_slot, po.subgraph_id)) else { continue }
+                let .Some(peer_idx) = fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) else { continue }
                 if peer_idx == idx {
                     continue
                 }
@@ -905,6 +1001,7 @@ priv fn fgraph_settle_component_to(
             }
         }
         g.subgraphs[idx].last_settled_world_tick = new_settled_tick
+        g.subgraphs[idx].peers_synced = true
         g.subgraphs[idx].pending_simulated_ticks = sat_add_u64_full(
             g.subgraphs[idx].pending_simulated_ticks,
             res.simulated_ticks,
@@ -943,12 +1040,29 @@ priv fn fgraph_index_ports(mut g: SharedFactoryGraph, idx: u64) {
             port_idx: pi,
         }
         if g.subgraphs[idx].ports[pi].face == PORT_FACE_CHANNEL {
-            let list: Vec<FactoryPortOwner> = match g.channel_index.remove(pk) {
-                .Some(existing) => move existing,
-                .None => Vec.new<FactoryPortOwner>(),
+            if g.channel_idx.get_view(pk) is .Some(ci) {
+                // Maintain `g.channel_lists[ci]` strictly sorted by `(caller_slot, subgraph_id, port_idx)`.
+                let pos: u64 = g.channel_lists[ci].len()
+                g.channel_lists[ci].push(owner)
+                while pos > 0u64 && owner_lt(owner, g.channel_lists[ci][pos - 1u64]) {
+                    g.channel_lists[ci][pos] = g.channel_lists[ci][pos - 1u64]
+                    pos -= 1u64
+                }
+                g.channel_lists[ci][pos] = owner
+            } else {
+                let recycled: Option<u64> = try { g.free_channel_lists.pop()? }
+                if recycled is .Some(ci) {
+                    g.channel_lists[ci].clear()
+                    g.channel_lists[ci].push(owner)
+                    g.channel_idx.insert(pk, ci)
+                } else {
+                    let ci: u64 = g.channel_lists.len()
+                    let list: Vec<FactoryPortOwner> = Vec.with_capacity<FactoryPortOwner>(4u64)
+                    list.push(owner)
+                    g.channel_lists.push(move list)
+                    g.channel_idx.insert(pk, ci)
+                }
             }
-            list.push(owner)
-            g.channel_index.insert(pk, move list)
         } else {
             g.port_index.insert(pk, owner)
         }
@@ -961,16 +1075,25 @@ priv fn fgraph_unindex_ports(mut g: SharedFactoryGraph, idx: u64) {
     for pi in 0u64..g.subgraphs[idx].ports.len() {
         let pk: SimPortKey = fport_key_of(g.subgraphs[idx].ports[pi])
         if g.subgraphs[idx].ports[pi].face == PORT_FACE_CHANNEL {
-            if g.channel_index.remove(pk) is .Some(list) {
-                let kept: Vec<FactoryPortOwner> = Vec.with_capacity<FactoryPortOwner>(list.len())
-                for k in 0u64..list.len() {
-                    let po: FactoryPortOwner = list[k]
+            if g.channel_idx.get_view(pk) is .Some(ci) {
+                let n: u64 = g.channel_lists[ci].len()
+                let write_i: u64 = 0u64
+                for k in 0u64..n {
+                    let po: FactoryPortOwner = g.channel_lists[ci][k]
                     if po.caller_slot != cs || po.subgraph_id != sid || po.port_idx != pi {
-                        kept.push(po)
+                        if write_i != k {
+                            g.channel_lists[ci][write_i] = po
+                        }
+                        write_i += 1u64
                     }
                 }
-                if !kept.is_empty() {
-                    g.channel_index.insert(pk, move kept)
+                while g.channel_lists[ci].len() > write_i {
+                    let popped_opt: Option<FactoryPortOwner> = try { g.channel_lists[ci].pop()? }
+                    if popped_opt is .None { break }
+                }
+                if g.channel_lists[ci].is_empty() {
+                    let _: Option<u64> = g.channel_idx.remove(pk)
+                    g.free_channel_lists.push(ci)
                 }
             }
         } else {
@@ -979,21 +1102,36 @@ priv fn fgraph_unindex_ports(mut g: SharedFactoryGraph, idx: u64) {
     }
 }
 
-priv fn fgraph_remove_at(mut g: SharedFactoryGraph, idx: u64) {
+priv fn fgraph_remove_at_no_compact(mut g: SharedFactoryGraph, idx: u64) {
+    if idx >= g.subgraphs.len() || !g.subgraphs[idx].alive {
+        return
+    }
     let cs: u32 = g.subgraphs[idx].caller_slot
     let sid: u64 = g.subgraphs[idx].subgraph_id
     fgraph_unindex_ports(mut g, idx)
     let _: Option<u64> = g.subgraph_idx.remove((cs, sid))
-    let last: u64 = g.subgraphs.len() - 1u64
-    let popped: Option<FactorySubgraph> = try { g.subgraphs.pop()? }
-    if idx != last {
-        if popped is .Some(moved) {
-            let m_cs: u32 = moved.caller_slot
-            let m_sid: u64 = moved.subgraph_id
-            g.subgraphs[idx] = move moved
-            g.subgraph_idx.insert((m_cs, m_sid), idx)
-        }
+    // Mark slot dead and release inner buffers in-place (avoids O(M) `Vec` index-overwrite
+    // of heap-owning structs), then pop trailing dead slots.
+    g.subgraphs[idx].alive = false
+    g.subgraphs[idx].nodes.clear()
+    g.subgraphs[idx].edges.clear()
+    g.subgraphs[idx].ports.clear()
+    g.subgraphs[idx].pending_deltas.clear()
+    g.subgraphs[idx].port_last_tap_tick.clear()
+    g.subgraphs[idx].port_tapped_at_tick.clear()
+    g.subgraphs[idx].node_idx_map.clear()
+    if g.live_count > 0u64 {
+        g.live_count -= 1u64
     }
+    while !g.subgraphs.is_empty() && !g.subgraphs[g.subgraphs.len() - 1u64].alive {
+        let popped_dead: Option<FactorySubgraph> = try { g.subgraphs.pop()? }
+        if popped_dead is .None { break }
+    }
+}
+
+priv fn fgraph_remove_at(mut g: SharedFactoryGraph, idx: u64) {
+    fgraph_remove_at_no_compact(mut g, idx)
+    fgraph_compact_subgraphs_if_needed(mut g)
 }
 
 /// Inserts a new `FactorySubgraph` into the shared world port graph.
@@ -1006,7 +1144,7 @@ pub fn SharedFactoryGraph.upsert_subgraph(
     now_world_tick: u64,
 ) -> (u16, u16, u64) {
     let sub: FactorySubgraph = move sg
-    if g.subgraph_idx.contains((sub.caller_slot, sub.subgraph_id)) {
+    if fgraph_find_subgraph(g, sub.caller_slot, sub.subgraph_id) is .Some(_) {
         return (STITCH_CONFLICT, 0u16, 0u64)
     }
     let node_map: Map<u64, u64> = Map.new<u64, u64>()
@@ -1043,6 +1181,10 @@ pub fn SharedFactoryGraph.upsert_subgraph(
     }
 
     // Pre-settle any existing peer components touched by `sub.ports` BEFORE linking.
+    // Fast path: when a peer's component is already uniformly synced at `(sub.world_epoch, now_world_tick)`
+    // and `sub` itself joins at `now_world_tick` & `offscreen_eligible`, skip O(N) component BFS!
+    let sub_uniform_now: bool = sub.offscreen_eligible && sub.last_settled_world_tick == now_world_tick
+    sub.peers_synced = sub_uniform_now
     let pre_settled_ticks: u64 = 0u64
     let peer_links: u16 = 0u16
     let pre_done: Map<u64, bool> = Map.new<u64, bool>()
@@ -1050,12 +1192,20 @@ pub fn SharedFactoryGraph.upsert_subgraph(
         let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, sub.ports[pi])
         for pk_i in 0u64..peers.len() {
             let po: FactoryPortOwner = peers[pk_i]
-            let .Some(peer_idx) = g.subgraph_idx.get_view((po.caller_slot, po.subgraph_id)) else { continue }
+            let .Some(peer_idx) = fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) else { continue }
             let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(sub, pi, g.subgraphs[peer_idx], po.port_idx)
             if !ab && !ba {
                 continue
             }
             if peer_links < 0xFFFFu16 { peer_links += 1u16 }
+            if sub_uniform_now
+                && g.subgraphs[peer_idx].peers_synced
+                && g.subgraphs[peer_idx].offscreen_eligible
+                && g.subgraphs[peer_idx].world_epoch == sub.world_epoch
+                && g.subgraphs[peer_idx].last_settled_world_tick == now_world_tick
+            {
+                continue
+            }
             if !pre_done.contains(peer_idx) {
                 let comp: Vec<u64> = fgraph_collect_component(g, peer_idx)
                 for ci in 0u64..comp.len() { pre_done.insert(comp[ci], true) }
@@ -1078,6 +1228,34 @@ pub fn SharedFactoryGraph.upsert_subgraph(
                     // Refuse to link onto an unsettled peer component so retroactive credit can never occur.
                     return (STITCH_CONFLICT, 0u16, pre_settled_ticks)
                 }
+                let comp_synced_now: bool = sub_uniform_now
+                    && for ci in 0u64..comp.len() {
+                        let c_sg = g.subgraphs[comp[ci]]
+                        if !c_sg.offscreen_eligible
+                            || c_sg.world_epoch != sub.world_epoch
+                            || c_sg.last_settled_world_tick != now_world_tick
+                        {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                if !comp_synced_now {
+                    sub.peers_synced = false
+                    for ci in 0u64..comp.len() {
+                        g.subgraphs[comp[ci]].peers_synced = false
+                    }
+                }
+            } else {
+                // Already pre-settled via an earlier port; ensure `sub.peers_synced` stays false
+                // if this peer isn't uniform at `(sub.world_epoch, now_world_tick)`.
+                if !g.subgraphs[peer_idx].peers_synced
+                    || !g.subgraphs[peer_idx].offscreen_eligible
+                    || g.subgraphs[peer_idx].world_epoch != sub.world_epoch
+                    || g.subgraphs[peer_idx].last_settled_world_tick != now_world_tick
+                {
+                    sub.peers_synced = false
+                }
             }
         }
     }
@@ -1086,6 +1264,7 @@ pub fn SharedFactoryGraph.upsert_subgraph(
     let sid: u64 = sub.subgraph_id
     let new_idx: u64 = g.subgraphs.len()
     g.subgraphs.push(move sub)
+    g.live_count += 1u64
     g.subgraph_idx.insert((cs, sid), new_idx)
     fgraph_index_ports(mut g, new_idx)
 
@@ -1103,7 +1282,7 @@ pub fn SharedFactoryGraph.settle_subgraph(
     target_world_tick: u64,
     opts: SubgraphSettleOpts,
 ) -> FactorySettleOutcome {
-    let .Some(idx) = g.subgraph_idx.get_view((caller_slot, subgraph_id)) else {
+    let .Some(idx) = fgraph_find_subgraph(g, caller_slot, subgraph_id) else {
         return fstitch_error(STITCH_NOT_FOUND)
     }
     if opts.expected_topology_rev != 0u64 && g.subgraphs[idx].topology_rev != opts.expected_topology_rev {
@@ -1213,7 +1392,7 @@ pub fn SharedFactoryGraph.remove_subgraph(
     now_world_tick: u64,
     settle_peers: bool,
 ) -> bool {
-    let .Some(idx) = g.subgraph_idx.get_view((caller_slot, subgraph_id)) else {
+    let .Some(idx) = fgraph_find_subgraph(g, caller_slot, subgraph_id) else {
         return false
     }
     if settle_peers {
@@ -1235,14 +1414,16 @@ pub fn SharedFactoryGraph.remove_subgraph(
 
 /// Removes all factory subgraphs owned by `caller_slot` (used by `OP_RESET_CALLER`).
 pub fn SharedFactoryGraph.remove_caller(mut g: SharedFactoryGraph, caller_slot: u32) {
+    // Single-pass removal without mid-loop compaction so indices <= i never shift,
+    // followed by one compaction check after all matching slots are freed.
     let i: u64 = 0u64
     while i < g.subgraphs.len() {
-        if g.subgraphs[i].caller_slot == caller_slot {
-            fgraph_remove_at(mut g, i)
-        } else {
-            i += 1u64
+        if g.subgraphs[i].alive && g.subgraphs[i].caller_slot == caller_slot {
+            fgraph_remove_at_no_compact(mut g, i)
         }
+        i += 1u64
     }
+    fgraph_compact_subgraphs_if_needed(mut g)
 }
 
 priv fn sat_mul_factory(a: u64, b: u64) -> u64 {
@@ -1317,7 +1498,7 @@ pub fn SharedFactoryGraph.live_tap(
     let eligible_peers: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
     for pi in 0u64..peers.len() {
         let po: FactoryPortOwner = peers[pi]
-        let .Some(peer_idx) = g.subgraph_idx.get_view((po.caller_slot, po.subgraph_id)) else { continue }
+        let .Some(peer_idx) = fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) else { continue }
         if po.port_idx >= g.subgraphs[peer_idx].ports.len() { continue }
         let p_dir: u8 = g.subgraphs[peer_idx].ports[po.port_idx].dir_mask
         let dir_ok: bool = if req.tap_mode == TAP_MODE_EXTRACT {
