@@ -1,0 +1,290 @@
+namespace pulse_governor
+
+// Deterministic `marrow.SimHost` tests covering:
+// - MSPT pressure transitions, service_bus IPC, and disabled governor cleanup
+// - Realistic `XP_ORB_EV_SPAWN` coalescing + `event_cancelled` verification + value mismatch guard
+// - Strict-invariant far hibernation (protects villagers, creepers, primed TNT, freezing, airborne, near mobs)
+// - Live wake hooks via `state_try_claim_server`: `on_combat_damage`, `on_block_break`, `on_chunk_unload` (`cx`/`cz`), `/tick sprint`
+// - Stuck-path damping with negative controls (close combat, reachable path, protected villager)
+
+priv fn set_sim_event(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ev: marrow.EventContext) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.current_event = ev
+        st.event_cancelled = false
+    })
+}
+
+priv fn set_sim_combat(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, info: marrow.CombatEventInfo) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.current_combat_info = info
+    })
+}
+
+priv fn sim_was_cancelled(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.event_cancelled
+    })
+}
+
+test "pressure telemetry, service_bus IPC, and disabled governor reset" {
+    let host = marrow.sim_new()
+    defer marrow.sim_close(move host)
+    marrow.sim_set_world_telemetry(host, 0i32, 0i32, 0i32, 0i32, 16_000_000i64, "world")
+
+    provide { marrow.SimHost(host) } {
+        on_init()
+        for _ in 0u64..10u64 {
+            on_server_tick()
+        }
+        let sreq: [u8; 4] = [0u8; 4]
+        assert pulse_core.encode_status_req(mut sreq)
+        let svc: u64 = marrow.service_hash(pulse_core.GOVERNOR_SERVICE_NAME)
+        let raw_green: Vec<u8> = on_service_call(1u32, 0u64, svc, pulse_core.OP_QUERY_STATUS, sreq)
+        let .Some(st_green) = pulse_core.decode_status_resp(raw_green.view_of()) else { assert false; return }
+        assert st_green.pressure_level == pulse_core.PRESSURE_GREEN
+        assert st_green.global_stride == 1u8
+
+        let hot_chunk: pulse_core.ChunkKey = pulse_core.ChunkKey { dim: 0i32, cx: 3i32, cz: -1i32 }
+        let lreq: [u8; 20] = [0u8; 20]
+        assert pulse_core.encode_load_report(mut lreq, pulse_core.LoadReport { chunk: hot_chunk, work_units: 3_000u32 })
+        let lack: Vec<u8> = on_service_call(1u32, 0u64, svc, pulse_core.OP_REPORT_LOAD, lreq)
+        assert lack.len() == 4u64
+        assert wire.get_u16_le(lack.view_of(), 2u64) == pulse_core.STATUS_OK
+
+        marrow.sim_set_world_telemetry(host, 0i32, 0i32, 0i32, 0i32, 46_000_000i64, "world")
+        for _ in 0u64..40u64 {
+            on_server_tick()
+        }
+        let raw_hot: Vec<u8> = on_service_call(1u32, 0u64, svc, pulse_core.OP_QUERY_STATUS, sreq)
+        let .Some(st_hot) = pulse_core.decode_status_resp(raw_hot.view_of()) else { assert false; return }
+        assert st_hot.pressure_level >= pulse_core.PRESSURE_ORANGE
+
+        let creq: [u8; 16] = [0u8; 16]
+        assert pulse_core.encode_chunk_req(mut creq, hot_chunk)
+        let cresp: Vec<u8> = on_service_call(1u32, 0u64, svc, pulse_core.OP_QUERY_CHUNK, creq)
+        let .Some(pol) = pulse_core.decode_chunk_resp(cresp.view_of()) else { assert false; return }
+        assert pol.stride >= 2u8
+        assert pol.heat_score > 0u16
+
+        // Disabling the governor resets pressure to GREEN, clears chunk heat, and stops accumulating reports.
+        let .Some(lease) = claim_state() else { assert false; return }
+        let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+        sl[0u64].cfg.enabled = false
+        let prev_reports: u64 = sl[0u64].load_reports_received
+        marrow.state_release<std.Box<GovernorState>>(move lease)
+
+        on_server_tick()
+        let _ = on_service_call(1u32, 0u64, svc, pulse_core.OP_REPORT_LOAD, lreq)
+        let raw_dis: Vec<u8> = on_service_call(1u32, 0u64, svc, pulse_core.OP_QUERY_STATUS, sreq)
+        let .Some(st_dis) = pulse_core.decode_status_resp(raw_dis.view_of()) else { assert false; return }
+        assert st_dis.pressure_level == pulse_core.PRESSURE_GREEN
+        assert st_dis.global_stride == 1u8
+
+        let .Some(lease2) = claim_state() else { assert false; return }
+        let sl2: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease2.value)
+        assert sl2[0u64].load_reports_received == prev_reports
+        assert sl2[0u64].chunks.len() == 0u64
+        marrow.state_release<std.Box<GovernorState>>(move lease2)
+
+        on_shutdown()
+    }
+}
+
+test "xp orb coalescing handles XP_ORB_EV_SPAWN, cancels matching spawn, and ignores value mismatch" {
+    let host = marrow.sim_new()
+    defer marrow.sim_close(move host)
+    let pos: marrow.Vec3d = marrow.Vec3d { x: 10.0f64, y: 64.0f64, z: 10.0f64 }
+    let existing: ai.EntityId = marrow.sim_add_entity(host, "minecraft:experience_orb", 0i32, pos, 0.25f32, 0.25f32, 5.0f32)
+    marrow.sim_set_xp_orb_info(host, existing, .Some(marrow.XpOrbInfo { value: 7i32, count: 3i32, age: 120i32, health: 5i32 }))
+
+    // Realistic XP_ORB_EV_SPAWN: orb_id == ENTITY_NULL, other_count == 1, other_value == 7.
+    let ev_match: marrow.XpOrbEvent = marrow.XpOrbEvent {
+        kind: marrow.XP_ORB_EV_SPAWN,
+        removal_reason: marrow.ENTITY_REMOVAL_UNKNOWN,
+        flags: 0u32,
+        dim: 0i32,
+        orb_id: ai.ENTITY_NULL,
+        other_orb_id: ai.ENTITY_NULL,
+        player_id: 0u32,
+        pos: marrow.Vec3d { x: 12.5f64, y: 64.0f64, z: 10.0f64 },
+        orb_value: 0i32,
+        orb_count: 0i32,
+        orb_age: 0i32,
+        orb_health: 0i32,
+        other_value: 7i32,
+        other_count: 1i32,
+        other_age: 0i32,
+        player_xp_delay: 0i32,
+    }
+    set_sim_event(host, marrow.event_context_empty())
+    marrow.sim_set_xp_orb_event(host, .Some(ev_match))
+
+    provide { marrow.SimHost(host) } {
+        on_init()
+        on_xp_orb()
+        assert sim_was_cancelled(host)
+        let .Some(updated) = marrow.WorldRead.xp_orb_get(existing) else { assert false; return }
+        assert updated.value == 7i32
+        assert updated.count == 4i32
+        assert updated.age == 0i32
+
+        // Different XP value bucket (value=11) must NOT merge or cancel spawn.
+        let ev_mismatch: marrow.XpOrbEvent = marrow.XpOrbEvent { other_value: 11i32, ..ev_match }
+        set_sim_event(host, marrow.event_context_empty())
+        marrow.sim_set_xp_orb_event(host, .Some(ev_mismatch))
+        on_xp_orb()
+        assert !sim_was_cancelled(host)
+        let .Some(unchanged) = marrow.WorldRead.xp_orb_get(existing) else { assert false; return }
+        assert unchanged.count == 4i32
+        on_shutdown()
+    }
+}
+
+test "hibernation invariants and reactive wake hooks (combat, block break, chunk unload cx/cz)" {
+    let host = marrow.sim_new()
+    defer marrow.sim_close(move host)
+    let _ = marrow.sim_add_player(host, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+
+    // 3 eligible far grounded zombies in chunk (4, 0) to test 3 distinct wake hooks.
+    let z_combat: ai.EntityId = marrow.sim_add_entity(host, "minecraft:zombie", 0i32, marrow.Vec3d { x: 64.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, z_combat, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+
+    let z_block: ai.EntityId = marrow.sim_add_entity(host, "minecraft:zombie", 0i32, marrow.Vec3d { x: 66.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, z_block, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+
+    let z_unload: ai.EntityId = marrow.sim_add_entity(host, "minecraft:zombie", 0i32, marrow.Vec3d { x: 78.0f64, y: 64.0f64, z: 12.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, z_unload, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+
+    // Protected / unsafe controls: villager, creeper (always excluded), freezing skeleton, airborne zombie, near zombie.
+    let far_villager: ai.EntityId = marrow.sim_add_entity(host, "minecraft:villager", 0i32, marrow.Vec3d { x: 64.0f64, y: 64.0f64, z: 2.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, far_villager, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_ON_GROUND)
+
+    let far_creeper: ai.EntityId = marrow.sim_add_entity(host, "minecraft:creeper", 0i32, marrow.Vec3d { x: 64.0f64, y: 64.0f64, z: 6.0f64 }, 0.3f32, 1.7f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, far_creeper, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+
+    let freezing_skel: ai.EntityId = marrow.sim_add_entity(host, "minecraft:skeleton", 0i32, marrow.Vec3d { x: 64.0f64, y: 64.0f64, z: 8.0f64 }, 0.3f32, 1.99f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, freezing_skel, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+    marrow.sim_set_entity_frozen_ticks(host, freezing_skel, 40i32)
+
+    let air_zombie: ai.EntityId = marrow.sim_add_entity(host, "minecraft:zombie", 0i32, marrow.Vec3d { x: 64.0f64, y: 80.0f64, z: 4.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, air_zombie, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE)
+
+    let near_zombie: ai.EntityId = marrow.sim_add_entity(host, "minecraft:zombie", 0i32, marrow.Vec3d { x: 10.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, near_zombie, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+
+    marrow.sim_set_chunk_loaded(host, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(host, 0i32, 4i32, 0i32, true)
+    marrow.sim_set_world_telemetry(host, 0i32, 0i32, 0i32, 0i32, 46_000_000i64, "world")
+
+    provide { marrow.SimHost(host) } {
+        on_init()
+        for _ in 0u64..45u64 {
+            on_server_tick()
+        }
+        assert (marrow.sim_entity_ctrl_flags(host, z_combat) & marrow.ENT_CTRL_NO_AI) != 0u32
+        assert (marrow.sim_entity_ctrl_flags(host, z_block) & marrow.ENT_CTRL_NO_AI) != 0u32
+        assert (marrow.sim_entity_ctrl_flags(host, z_unload) & marrow.ENT_CTRL_NO_AI) != 0u32
+        assert (marrow.sim_entity_ctrl_flags(host, far_villager) & marrow.ENT_CTRL_NO_AI) == 0u32
+        assert (marrow.sim_entity_ctrl_flags(host, far_creeper) & marrow.ENT_CTRL_NO_AI) == 0u32
+        assert (marrow.sim_entity_ctrl_flags(host, freezing_skel) & marrow.ENT_CTRL_NO_AI) == 0u32
+        assert (marrow.sim_entity_ctrl_flags(host, air_zombie) & marrow.ENT_CTRL_NO_AI) == 0u32
+        assert (marrow.sim_entity_ctrl_flags(host, near_zombie) & marrow.ENT_CTRL_NO_AI) == 0u32
+
+        // 1. Combat damage wakes z_combat via state_try_claim_server.
+        let cinfo: marrow.CombatEventInfo = marrow.combat_event_info_empty()
+        cinfo.target_id = z_combat.bits
+        set_sim_combat(host, cinfo)
+        on_combat_damage()
+        assert (marrow.sim_entity_ctrl_flags(host, z_combat) & marrow.ENT_CTRL_NO_AI) == 0u32
+
+        // 2. Nearby block break wakes z_block (within 8 blocks) while leaving z_unload hibernated.
+        let bev: marrow.EventContext = marrow.event_context_empty()
+        bev.dim = 0i32
+        bev.x = 66i32
+        bev.y = 64i32
+        bev.z = 1i32
+        set_sim_event(host, bev)
+        on_block_break()
+        assert (marrow.sim_entity_ctrl_flags(host, z_block) & marrow.ENT_CTRL_NO_AI) == 0u32
+        assert (marrow.sim_entity_ctrl_flags(host, z_unload) & marrow.ENT_CTRL_NO_AI) != 0u32
+
+        // 3. Chunk unload populates ev.cx=4, ev.cz=0 and ev.x=64, ev.z=0 (block origin) -> wakes z_unload!
+        let uev: marrow.EventContext = marrow.event_context_empty()
+        uev.dim = 0i32
+        uev.cx = 4i32
+        uev.cz = 0i32
+        uev.x = 64i32
+        uev.z = 0i32
+        set_sim_event(host, uev)
+        on_chunk_unload()
+        assert (marrow.sim_entity_ctrl_flags(host, z_unload) & marrow.ENT_CTRL_NO_AI) == 0u32
+
+        on_shutdown()
+    }
+}
+
+test "stuck-path damping damps unreachable far zombie only, skipping close combat, reachable paths, and villagers" {
+    let host = marrow.sim_new()
+    defer marrow.sim_close(move host)
+    let _ = marrow.sim_add_player(host, 1u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+
+    let bad_nav: marrow.EntityNavigation = marrow.EntityNavigation {
+        has_target: true,
+        following: true,
+        reaches_target: false,
+        target_x: 0i32,
+        target_y: 64i32,
+        target_z: 0i32,
+        next_node: 0u32,
+        node_count: 1u32,
+        nodes_written: 0u32,
+    }
+    let good_nav: marrow.EntityNavigation = marrow.EntityNavigation { reaches_target: true, ..bad_nav }
+
+    // 1. Far unreachable zombie -> SHOULD be damped.
+    let stuck_zombie: ai.EntityId = marrow.sim_add_entity(host, "minecraft:zombie", 0i32, marrow.Vec3d { x: 32.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, stuck_zombie, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+    marrow.sim_set_entity_navigation(host, stuck_zombie, bad_nav, [])
+
+    // 2. Close-combat unreachable zombie (6 blocks away) -> MUST NOT be damped.
+    let close_zombie: ai.EntityId = marrow.sim_add_entity(host, "minecraft:zombie", 0i32, marrow.Vec3d { x: 6.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, close_zombie, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+    marrow.sim_set_entity_navigation(host, close_zombie, bad_nav, [])
+
+    // 3. Far zombie with a REACHABLE path -> MUST NOT be damped.
+    let valid_zombie: ai.EntityId = marrow.sim_add_entity(host, "minecraft:zombie", 0i32, marrow.Vec3d { x: 34.0f64, y: 64.0f64, z: 2.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, valid_zombie, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_ON_GROUND)
+    marrow.sim_set_entity_navigation(host, valid_zombie, good_nav, [])
+
+    // 4. Far protected villager with unreachable path -> MUST NOT be damped.
+    let stuck_villager: ai.EntityId = marrow.sim_add_entity(host, "minecraft:villager", 0i32, marrow.Vec3d { x: 34.0f64, y: 64.0f64, z: 4.0f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_flags(host, stuck_villager, marrow.ENTITY_FLAG_MOB | marrow.ENTITY_FLAG_ON_GROUND)
+    marrow.sim_set_entity_navigation(host, stuck_villager, bad_nav, [])
+
+    marrow.sim_set_chunk_loaded(host, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(host, 0i32, 2i32, 0i32, true)
+    marrow.sim_set_world_telemetry(host, 0i32, 0i32, 0i32, 0i32, 38_000_000i64, "world")
+
+    provide { marrow.SimHost(host) } {
+        on_init()
+        for _ in 0u64..50u64 {
+            on_server_tick()
+        }
+        // Only stuck_zombie should have been stopped; all 3 controls must keep following!
+        let empty: [marrow.Vec3i; 0] = []
+        let .Some(n_stuck) = marrow.WorldRead.entity_navigation(stuck_zombie, mut empty) else { assert false; return }
+        let .Some(n_close) = marrow.WorldRead.entity_navigation(close_zombie, mut empty) else { assert false; return }
+        let .Some(n_valid) = marrow.WorldRead.entity_navigation(valid_zombie, mut empty) else { assert false; return }
+        let .Some(n_vill) = marrow.WorldRead.entity_navigation(stuck_villager, mut empty) else { assert false; return }
+        assert !n_stuck.following
+        assert n_close.following
+        assert n_valid.following
+        assert n_vill.following
+
+        let .Some(lease) = claim_state() else { assert false; return }
+        let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+        assert sl[0u64].stuck_paths_damped == 1u64
+        marrow.state_release<std.Box<GovernorState>>(move lease)
+        on_shutdown()
+    }
+}

@@ -1,0 +1,877 @@
+namespace pulse
+
+// Comprehensive deterministic unit and SimHost tests for `marrow-sim-host`
+// (`blood_marrow.sim_sched_host.v1`, proto v1).
+
+priv fn make_empty_req() -> Vec<u8> {
+    let req: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let _ = encode_hdr(mut req.view_of_mut(), 0u16)
+    req
+}
+
+priv fn make_upsert_req(recs: [UpsertRecord]) -> Vec<u8> {
+    let total: u64 = HDR_BYTES + recs.len() * UPSERT_REC_BYTES
+    let req: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0u64..total {
+        req.push(0u8)
+    }
+    let _ = encode_hdr(mut req.view_of_mut(), recs.len().to_u16())
+    for i in 0u64..recs.len() {
+        let _ = encode_upsert_record(mut req.view_of_mut(), HDR_BYTES + i * UPSERT_REC_BYTES, recs[i])
+    }
+    req
+}
+
+priv fn make_chunk_vis_req(recs: [ChunkVisRecord]) -> Vec<u8> {
+    let total: u64 = HDR_BYTES + recs.len() * CHUNK_VIS_REC_BYTES
+    let req: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0u64..total {
+        req.push(0u8)
+    }
+    let _ = encode_hdr(mut req.view_of_mut(), recs.len().to_u16())
+    for i in 0u64..recs.len() {
+        let _ = encode_chunk_vis_record(mut req.view_of_mut(), HDR_BYTES + i * CHUNK_VIS_REC_BYTES, recs[i])
+    }
+    req
+}
+
+priv fn make_drain_req(flags: u16, max_steps: u32, min_steps: u32) -> Vec<u8> {
+    let req: Vec<u8> = Vec.with_capacity<u8>(DRAIN_REQ_BYTES)
+    for _ in 0u64..DRAIN_REQ_BYTES {
+        req.push(0u8)
+    }
+    let _ = encode_drain_req(mut req.view_of_mut(), DrainRequest { flags, max_steps, min_steps })
+    req
+}
+
+priv fn running_sample(host_tick: u64) -> HostClockSample {
+    HostClockSample { host_tick, runs_normally: true, frozen_flag: false, sprinting_flag: false }
+}
+
+priv fn frozen_sample(host_tick: u64) -> HostClockSample {
+    HostClockSample { host_tick, runs_normally: false, frozen_flag: true, sprinting_flag: false }
+}
+
+priv fn step_sample(host_tick: u64) -> HostClockSample {
+    HostClockSample { host_tick, runs_normally: true, frozen_flag: false, sprinting_flag: false }
+}
+
+test "oneshot_exact_order_no_early_and_no_second_delivery" {
+    let eng: SimHostEngine = SimHostEngine.new(42u32)
+    eng.sync_clock(running_sample(1u64), .ServerTickHook)
+    assert eng.sim_tick == 1u64
+
+    let r_reset: Vec<u8> = eng.handle_call(7u32, OP_RESET_CALLER, make_empty_req().view_of())
+    assert r_reset.len() == HDR_BYTES
+    assert wire.get_u16_le(r_reset.view_of(), 2u64) == STATUS_OK
+
+    let ck: ChunkKey = ChunkKey { dim: 0i32, cx: 1i32, cz: -2i32 }
+    // Schedule out-of-order: already-due (0 and 1), tie at 3 (id 20 before id 10), and later at 5.
+    let recs: [UpsertRecord; 5] = [
+        UpsertRecord { node_id: 20u64, chunk: ck, wake_tick: 3u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 10u64, chunk: ck, wake_tick: 3u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 99u64, chunk: ck, wake_tick: 5u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 5u64, chunk: ck, wake_tick: 1u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 8u64, chunk: ck, wake_tick: 0u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+    ]
+    let r_up: Vec<u8> = eng.handle_call(7u32, OP_BATCH_UPSERT, make_upsert_req(recs).view_of())
+    assert r_up.len() == BATCH_ACK_BYTES
+    assert wire.get_u16_le(r_up.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u32_le(r_up.view_of(), 4u64) == 5u32
+
+    // Tick 1: only already-due (wake_tick 0 -> id 8, then wake_tick 1 -> id 5) fire.
+    let d1: Vec<u8> = eng.handle_call(7u32, OP_DRAIN_DUE, make_drain_req(DRAIN_FLAG_ZERO_UNLOADED_CATCHUP, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d1.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(d1.view_of(), 4u64) == 2u16
+    assert wire.get_u64_le(d1.view_of(), 8u64) == 1u64
+    let .Some(i0) = decode_due_item(d1.view_of(), DRAIN_RESP_HDR_BYTES) else { assert false; return }
+    let .Some(i1) = decode_due_item(d1.view_of(), DRAIN_RESP_HDR_BYTES + DRAIN_ITEM_BYTES) else { assert false; return }
+    assert i0.node_id == 8u64
+    assert i1.node_id == 5u64
+    assert (i0.item_flags & (ITEM_FLAG_LOADED | ITEM_FLAG_OBSERVED | ITEM_FLAG_WOKE_FROM_SLEEP)) == 7u8
+
+    // Second drain on tick 1: zero duplicate deliveries.
+    let d1b: Vec<u8> = eng.handle_call(7u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d1b.view_of(), 4u64) == 0u16
+
+    // Tick 2: no early delivery (next due is tick 3).
+    eng.sync_clock(running_sample(2u64), .ServerTickHook)
+    let d2: Vec<u8> = eng.handle_call(7u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d2.view_of(), 4u64) == 0u16
+
+    // Tick 3: tie-break strictly ascending node_id (10 before 20).
+    eng.sync_clock(running_sample(3u64), .ServerTickHook)
+    let d3: Vec<u8> = eng.handle_call(7u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d3.view_of(), 4u64) == 2u16
+    let .Some(t0) = decode_due_item(d3.view_of(), DRAIN_RESP_HDR_BYTES) else { assert false; return }
+    let .Some(t1) = decode_due_item(d3.view_of(), DRAIN_RESP_HDR_BYTES + DRAIN_ITEM_BYTES) else { assert false; return }
+    assert t0.node_id == 10u64
+    assert t1.node_id == 20u64
+
+    // Tick 4: nothing due and previously delivered ids never re-fire.
+    eng.sync_clock(running_sample(4u64), .ServerTickHook)
+    let d4: Vec<u8> = eng.handle_call(7u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d4.view_of(), 4u64) == 0u16
+
+    // Tick 5: id 99 fires once.
+    eng.sync_clock(running_sample(5u64), .ServerTickHook)
+    let d5: Vec<u8> = eng.handle_call(7u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d5.view_of(), 4u64) == 1u16
+    let .Some(f0) = decode_due_item(d5.view_of(), DRAIN_RESP_HDR_BYTES) else { assert false; return }
+    assert f0.node_id == 99u64
+
+    // Tick 6: completely quiet without explicit rearm.
+    eng.sync_clock(running_sample(6u64), .ServerTickHook)
+    let d6: Vec<u8> = eng.handle_call(7u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d6.view_of(), 4u64) == 0u16
+}
+
+test "action1_reschedule_and_idempotent_cancel" {
+    let eng: SimHostEngine = SimHostEngine.new(9u32)
+    eng.sync_clock(running_sample(1u64), .ServerTickHook)
+    let _ = eng.handle_call(3u32, OP_RESET_CALLER, make_empty_req().view_of())
+    let ck: ChunkKey = ChunkKey { dim: 0i32, cx: 0i32, cz: 0i32 }
+
+    // Arm id 1 for tick 10, id 2 for tick 4, id 3 for tick 5.
+    let init: [UpsertRecord; 3] = [
+        UpsertRecord { node_id: 1u64, chunk: ck, wake_tick: 10u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 2u64, chunk: ck, wake_tick: 4u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 3u64, chunk: ck, wake_tick: 5u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+    ]
+    let _ = eng.handle_call(3u32, OP_BATCH_UPSERT, make_upsert_req(init).view_of())
+
+    // Reschedule id 1 earlier (tick 3), id 2 later (tick 8), cancel id 3 twice + absent id 999.
+    let mods: [UpsertRecord; 5] = [
+        UpsertRecord { node_id: 1u64, chunk: ck, wake_tick: 3u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 2u64, chunk: ck, wake_tick: 8u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 3u64, chunk: ck, wake_tick: 0u64, action: ACTION_CANCEL, flags: 0u8 },
+        UpsertRecord { node_id: 3u64, chunk: ck, wake_tick: 0u64, action: ACTION_CANCEL, flags: 0u8 },
+        UpsertRecord { node_id: 999u64, chunk: ck, wake_tick: 0u64, action: ACTION_CANCEL, flags: 0u8 },
+    ]
+    let ack: Vec<u8> = eng.handle_call(3u32, OP_BATCH_UPSERT, make_upsert_req(mods).view_of())
+    assert wire.get_u16_le(ack.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u32_le(ack.view_of(), 4u64) == 5u32
+
+    let fired_1: u64 = 0u64
+    let fired_2: u64 = 0u64
+    let fired_3: u64 = 0u64
+    for t in 2u64..12u64 {
+        eng.sync_clock(running_sample(t), .ServerTickHook)
+        let d: Vec<u8> = eng.handle_call(3u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+        let n: u64 = wire.get_u16_le(d.view_of(), 4u64).to_u64()
+        for i in 0u64..n {
+            let .Some(it) = decode_due_item(d.view_of(), DRAIN_RESP_HDR_BYTES + i * DRAIN_ITEM_BYTES) else { assert false; return }
+            if it.node_id == 1u64 {
+                assert t == 3u64
+                fired_1 += 1u64
+            } else if it.node_id == 2u64 {
+                assert t == 8u64
+                fired_2 += 1u64
+            } else if it.node_id == 3u64 {
+                fired_3 += 1u64
+            }
+        }
+    }
+    assert fired_1 == 1u64
+    assert fired_2 == 1u64
+    assert fired_3 == 0u64
+}
+
+test "caller_slot_isolation_and_reset" {
+    let eng: SimHostEngine = SimHostEngine.new(11u32)
+    eng.sync_clock(running_sample(1u64), .ServerTickHook)
+    let _ = eng.handle_call(1u32, OP_RESET_CALLER, make_empty_req().view_of())
+    let _ = eng.handle_call(2u32, OP_RESET_CALLER, make_empty_req().view_of())
+
+    let ck: ChunkKey = ChunkKey { dim: 0i32, cx: 4i32, cz: 4i32 }
+    // Both callers arm the SAME node_id = 42 for tick 5.
+    let r1: [UpsertRecord; 1] = [UpsertRecord { node_id: 42u64, chunk: ck, wake_tick: 5u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 }]
+    let _ = eng.handle_call(1u32, OP_BATCH_UPSERT, make_upsert_req(r1).view_of())
+    let _ = eng.handle_call(2u32, OP_BATCH_UPSERT, make_upsert_req(r1).view_of())
+
+    // Caller 1 cancels 42 and resets; Caller 2 must be completely unaffected.
+    let c1: [UpsertRecord; 1] = [UpsertRecord { node_id: 42u64, chunk: ck, wake_tick: 0u64, action: ACTION_CANCEL, flags: 0u8 }]
+    let _ = eng.handle_call(1u32, OP_BATCH_UPSERT, make_upsert_req(c1).view_of())
+    let _ = eng.handle_call(1u32, OP_RESET_CALLER, make_empty_req().view_of())
+
+    for t in 2u64..6u64 {
+        eng.sync_clock(running_sample(t), .ServerTickHook)
+    }
+    let d1: Vec<u8> = eng.handle_call(1u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    let d2: Vec<u8> = eng.handle_call(2u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d1.view_of(), 4u64) == 0u16
+    assert wire.get_u16_le(d2.view_of(), 4u64) == 1u16
+    let .Some(it) = decode_due_item(d2.view_of(), DRAIN_RESP_HDR_BYTES) else { assert false; return }
+    assert it.node_id == 42u64
+}
+
+test "hook_order_immunity_both_orders_identical" {
+    let eng_a: SimHostEngine = SimHostEngine.new(100u32)
+    let eng_b: SimHostEngine = SimHostEngine.new(100u32)
+    let ck: ChunkKey = ChunkKey { dim: 0i32, cx: 0i32, cz: 0i32 }
+
+    // Order A: provider on_server_tick runs BEFORE consumer on every tick.
+    // Order B: consumer runs BEFORE provider on_server_tick on every tick.
+    for host_t in 1u64..10u64 {
+        // Engine A: provider hook first, then consumer service call.
+        eng_a.sync_clock(running_sample(host_t), .ServerTickHook)
+        eng_a.sync_clock(running_sample(host_t), .ServiceCall)
+        let pa: Vec<u8> = eng_a.handle_call(5u32, OP_PING_STATUS, make_empty_req().view_of())
+
+        // Engine B: consumer service call first, then provider hook later on same tick.
+        eng_b.sync_clock(running_sample(host_t), .ServiceCall)
+        let pb: Vec<u8> = eng_b.handle_call(5u32, OP_PING_STATUS, make_empty_req().view_of())
+
+        let .Some(ra) = decode_ping_resp(pa.view_of()) else { assert false; return }
+        let .Some(rb) = decode_ping_resp(pb.view_of()) else { assert false; return }
+        assert ra.sim_tick == host_t
+        assert rb.sim_tick == host_t
+
+        if host_t == 1u64 {
+            let _ = eng_a.handle_call(5u32, OP_RESET_CALLER, make_empty_req().view_of())
+            let _ = eng_b.handle_call(5u32, OP_RESET_CALLER, make_empty_req().view_of())
+            let arm: [UpsertRecord; 1] = [UpsertRecord { node_id: 77u64, chunk: ck, wake_tick: ra.sim_tick + 4u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 }]
+            let _ = eng_a.handle_call(5u32, OP_BATCH_UPSERT, make_upsert_req(arm).view_of())
+            let _ = eng_b.handle_call(5u32, OP_BATCH_UPSERT, make_upsert_req(arm).view_of())
+        }
+
+        let da: Vec<u8> = eng_a.handle_call(5u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+        let db: Vec<u8> = eng_b.handle_call(5u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+        let ca: u16 = wire.get_u16_le(da.view_of(), 4u64)
+        let cb: u16 = wire.get_u16_le(db.view_of(), 4u64)
+        assert ca == cb
+        if host_t == 5u64 {
+            assert ca == 1u16
+        } else {
+            assert ca == 0u16
+        }
+
+        // Now provider hook runs after consumer on Engine B: must NOT advance sim_tick again.
+        eng_b.sync_clock(running_sample(host_t), .ServerTickHook)
+        assert eng_b.sim_tick == host_t
+    }
+}
+
+test "freeze_step_and_zero_unloaded_catchup" {
+    let eng: SimHostEngine = SimHostEngine.new(55u32)
+    eng.sync_clock(running_sample(1u64), .ServerTickHook)
+    let _ = eng.handle_call(4u32, OP_RESET_CALLER, make_empty_req().view_of())
+    let ck_loaded: ChunkKey = ChunkKey { dim: 0i32, cx: 1i32, cz: 1i32 }
+    let ck_unloaded: ChunkKey = ChunkKey { dim: 0i32, cx: 9i32, cz: 9i32 }
+
+    let recs: [UpsertRecord; 2] = [
+        UpsertRecord { node_id: 1u64, chunk: ck_loaded, wake_tick: 3u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 2u64, chunk: ck_unloaded, wake_tick: 2u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+    ]
+    let _ = eng.handle_call(4u32, OP_BATCH_UPSERT, make_upsert_req(recs).view_of())
+
+    // Optional op3 marks ck_unloaded as Unloaded; draining with flags=1 drops overdue id 2 (zero catch-up).
+    let vis_u: [ChunkVisRecord; 1] = [ChunkVisRecord { chunk: ck_unloaded, vis: .Unloaded }]
+    let _ = eng.handle_call(4u32, OP_BATCH_CHUNK_VIS, make_chunk_vis_req(vis_u).view_of())
+
+    // Running tick 2: id 2 is due but unloaded -> dropped; id 1 not due yet.
+    eng.sync_clock(running_sample(2u64), .ServerTickHook)
+    let d2: Vec<u8> = eng.handle_call(4u32, OP_DRAIN_DUE, make_drain_req(DRAIN_FLAG_ZERO_UNLOADED_CATCHUP, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d2.view_of(), 4u64) == 0u16
+
+    // Reload ck_unloaded: id 2 must NOT catch up.
+    let vis_l: [ChunkVisRecord; 1] = [ChunkVisRecord { chunk: ck_unloaded, vis: .LoadedObserved }]
+    let _ = eng.handle_call(4u32, OP_BATCH_CHUNK_VIS, make_chunk_vis_req(vis_l).view_of())
+
+    // Freeze for 5 host ticks (3..8): sim_tick stays at 2, zero deliveries, GOV_FLAG_FROZEN set.
+    for ht in 3u64..8u64 {
+        eng.sync_clock(frozen_sample(ht), .ServerTickHook)
+        assert eng.sim_tick == 2u64
+        let df: Vec<u8> = eng.handle_call(4u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+        assert wire.get_u16_le(df.view_of(), 4u64) == 0u16
+        assert (df[7u64] & GOV_FLAG_FROZEN) != 0u8
+        assert wire.get_u64_le(df.view_of(), 8u64) == 2u64
+    }
+
+    // `/tick step 1` at host tick 8: sim_tick advances 2 -> 3, id 1 fires, id 2 never catches up.
+    eng.sync_clock(step_sample(8u64), .ServerTickHook)
+    assert eng.sim_tick == 3u64
+    let ds: Vec<u8> = eng.handle_call(4u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(ds.view_of(), 4u64) == 1u16
+    assert (ds[7u64] & GOV_FLAG_FROZEN) == 0u8
+    let .Some(it) = decode_due_item(ds.view_of(), DRAIN_RESP_HDR_BYTES) else { assert false; return }
+    assert it.node_id == 1u64
+}
+
+test "bounded_drain_128_resync_detect_and_atomic_validation" {
+    let eng: SimHostEngine = SimHostEngine.new(777u32)
+    eng.sync_clock(running_sample(1u64), .ServerTickHook)
+
+    // Unbound caller calling OP_DRAIN_DUE immediately detects lost/uninitialized state via STATUS_NEEDS_RESYNC.
+    let resync: Vec<u8> = eng.handle_call(9u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert resync.len() == DRAIN_RESP_HDR_BYTES
+    assert wire.get_u16_le(resync.view_of(), 2u64) == STATUS_NEEDS_RESYNC
+    assert wire.get_u16_le(resync.view_of(), 4u64) == 0u16
+
+    // Ping exposes non-zero instance_epoch and all 4 feature bits.
+    let p: Vec<u8> = eng.handle_call(9u32, OP_PING_STATUS, make_empty_req().view_of())
+    let .Some(pr) = decode_ping_resp(p.view_of()) else { assert false; return }
+    assert pr.status == STATUS_OK
+    assert pr.instance_epoch == 777u32
+    assert pr.feature_flags == SIM_HOST_FEATURES
+
+    // Bind caller 9 via RESET.
+    let _ = eng.handle_call(9u32, OP_RESET_CALLER, make_empty_req().view_of())
+
+    // Malformed batch (second record has invalid action = 99) must fail atomically without mutating first record.
+    let ck: ChunkKey = ChunkKey { dim: 0i32, cx: 0i32, cz: 0i32 }
+    let bad: [UpsertRecord; 2] = [
+        UpsertRecord { node_id: 500u64, chunk: ck, wake_tick: 1u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 },
+        UpsertRecord { node_id: 501u64, chunk: ck, wake_tick: 1u64, action: 99u8, flags: 0u8 },
+    ]
+    let bad_resp: Vec<u8> = eng.handle_call(9u32, OP_BATCH_UPSERT, make_upsert_req(bad).view_of())
+    assert wire.get_u16_le(bad_resp.view_of(), 2u64) == STATUS_UNKNOWN_OP
+    let d_empty: Vec<u8> = eng.handle_call(9u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(d_empty.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(d_empty.view_of(), 4u64) == 0u16
+
+    // Schedule 200 due items in reverse ID order and drain in max_steps=128, min_steps=128 batches.
+    let batch: Vec<UpsertRecord> = Vec.with_capacity<UpsertRecord>(200u64)
+    for i in 0u64..200u64 {
+        let nid: u64 = 200u64 - i
+        batch.push(UpsertRecord { node_id: nid, chunk: ck, wake_tick: 1u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 })
+    }
+    let up_ok: Vec<u8> = eng.handle_call(9u32, OP_BATCH_UPSERT, make_upsert_req(batch.view_of()).view_of())
+    assert wire.get_u16_le(up_ok.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u32_le(up_ok.view_of(), 4u64) == 200u32
+
+    let b1: Vec<u8> = eng.handle_call(9u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(b1.view_of(), 4u64) == 128u16
+    for i in 0u64..128u64 {
+        let .Some(it) = decode_due_item(b1.view_of(), DRAIN_RESP_HDR_BYTES + i * DRAIN_ITEM_BYTES) else { assert false; return }
+        assert it.node_id == i + 1u64
+    }
+
+    let b2: Vec<u8> = eng.handle_call(9u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(b2.view_of(), 4u64) == 72u16
+    for i in 0u64..72u64 {
+        let .Some(it) = decode_due_item(b2.view_of(), DRAIN_RESP_HDR_BYTES + i * DRAIN_ITEM_BYTES) else { assert false; return }
+        assert it.node_id == 129u64 + i
+    }
+
+    let b3: Vec<u8> = eng.handle_call(9u32, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+    assert wire.get_u16_le(b3.view_of(), 4u64) == 0u16
+}
+
+test "simhost_full_lifecycle_and_freeze_step" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let svc_hash: u64 = marrow.service_hash(SIM_HOST_SERVICE_NAME)
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // Early probe in Init (host_tick == 0) does NOT consume tick 1.
+        let p0: Vec<u8> = on_service_call(12u32, 0u64, svc_hash, OP_PING_STATUS, make_empty_req().view_of())
+        let .Some(pr0) = decode_ping_resp(p0.view_of()) else { assert false; return }
+        assert pr0.status == STATUS_OK
+        assert pr0.instance_epoch != 0u32
+        assert pr0.sim_tick == 0u64
+
+        // Advance to server tick 1; consumer calls BEFORE on_server_tick (hook-order immunity).
+        marrow.sim_advance_frame(s)
+        let p1: Vec<u8> = on_service_call(12u32, 0u64, svc_hash, OP_PING_STATUS, make_empty_req().view_of())
+        let .Some(pr1) = decode_ping_resp(p1.view_of()) else { assert false; return }
+        assert pr1.sim_tick == 1u64
+        let _ = on_service_call(12u32, 0u64, svc_hash, OP_RESET_CALLER, make_empty_req().view_of())
+
+        let ck: ChunkKey = ChunkKey { dim: 0i32, cx: 0i32, cz: 0i32 }
+        let arm: [UpsertRecord; 1] = [UpsertRecord { node_id: 300u64, chunk: ck, wake_tick: 2u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 }]
+        let _ = on_service_call(12u32, 0u64, svc_hash, OP_BATCH_UPSERT, make_upsert_req(arm).view_of())
+
+        // Provider's own on_server_tick runs after consumer on tick 1: sim_tick stays 1.
+        on_server_tick()
+        let d1: Vec<u8> = on_service_call(12u32, 0u64, svc_hash, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+        assert wire.get_u16_le(d1.view_of(), 4u64) == 0u16
+        assert wire.get_u64_le(d1.view_of(), 8u64) == 1u64
+
+        // Freeze on host tick 2: no advance, no delivery.
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: false,
+            frozen: true,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        marrow.sim_advance_frame(s)
+        on_server_tick()
+        let df: Vec<u8> = on_service_call(12u32, 0u64, svc_hash, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+        assert wire.get_u16_le(df.view_of(), 4u64) == 0u16
+        assert (df[7u64] & GOV_FLAG_FROZEN) != 0u8
+        assert wire.get_u64_le(df.view_of(), 8u64) == 1u64
+
+        // `/tick step 1` on host tick 3: sim_tick advances 1 -> 2, node 300 fires once.
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: true,
+            frozen: true,
+            stepping: true,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        marrow.sim_advance_frame(s)
+        let ds: Vec<u8> = on_service_call(12u32, 0u64, svc_hash, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+        assert wire.get_u16_le(ds.view_of(), 4u64) == 1u16
+        assert wire.get_u64_le(ds.view_of(), 8u64) == 2u64
+        let .Some(it) = decode_due_item(ds.view_of(), DRAIN_RESP_HDR_BYTES) else { assert false; return }
+        assert it.node_id == 300u64
+
+        // Shutdown drops state; next call sees fresh unbound state (STATUS_NEEDS_RESYNC).
+        on_shutdown()
+        let after: Vec<u8> = on_service_call(12u32, 0u64, svc_hash, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+        assert wire.get_u16_le(after.view_of(), 2u64) == STATUS_NEEDS_RESYNC
+    }
+}
+
+
+priv fn make_island_upsert_req(
+    island_id: u64,
+    topology_rev: u64,
+    offscreen_eligible: bool,
+    nodes: [IslandNode],
+    edges: [IslandEdge],
+) -> Vec<u8> {
+    let total: u64 = ISLAND_UPSERT_HDR_BYTES
+        + nodes.len() * ISLAND_NODE_WIRE_BYTES
+        + edges.len() * ISLAND_EDGE_WIRE_BYTES
+    let req: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0u64..total {
+        req.push(0u8)
+    }
+    let flags: u16 = if offscreen_eligible { ISLAND_FLAG_OFFSCREEN_ELIGIBLE } else { 0u16 }
+    wire.put_u16_le(mut req.view_of_mut(), 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut req.view_of_mut(), 2u64, flags)
+    wire.put_u64_le(mut req.view_of_mut(), 4u64, island_id)
+    wire.put_u64_le(mut req.view_of_mut(), 12u64, topology_rev)
+    wire.put_u16_le(mut req.view_of_mut(), 20u64, nodes.len().to_u16())
+    wire.put_u16_le(mut req.view_of_mut(), 22u64, edges.len().to_u16())
+    let noff: u64 = ISLAND_UPSERT_HDR_BYTES
+    for i in 0u64..nodes.len() {
+        let _ = encode_island_node_wire(mut req.view_of_mut(), noff + i * ISLAND_NODE_WIRE_BYTES, nodes[i])
+    }
+    let eoff: u64 = noff + nodes.len() * ISLAND_NODE_WIRE_BYTES
+    for i in 0u64..edges.len() {
+        let _ = encode_island_edge_wire(mut req.view_of_mut(), eoff + i * ISLAND_EDGE_WIRE_BYTES, edges[i])
+    }
+    req
+}
+
+priv fn make_island_settle_req(
+    flags: u16,
+    island_id: u64,
+    max_offscreen_ticks: u64,
+    max_events: u32,
+    expected_topology_rev: u64,
+) -> Vec<u8> {
+    let req: Vec<u8> = Vec.with_capacity<u8>(ISLAND_SETTLE_REQ_BYTES)
+    for _ in 0u64..ISLAND_SETTLE_REQ_BYTES {
+        req.push(0u8)
+    }
+    let _ = encode_island_settle_req(
+        mut req.view_of_mut(),
+        IslandSettleRequest { flags, island_id, max_offscreen_ticks, max_events, expected_topology_rev },
+    )
+    req
+}
+
+priv fn make_island_remove_req(island_id: u64) -> Vec<u8> {
+    let req: Vec<u8> = Vec.with_capacity<u8>(ISLAND_REMOVE_REQ_BYTES)
+    for _ in 0u64..ISLAND_REMOVE_REQ_BYTES {
+        req.push(0u8)
+    }
+    let _ = encode_island_remove_req(mut req.view_of_mut(), island_id)
+    req
+}
+
+test "v2_backwards_compat_with_v1_consumer_handshake" {
+    let eng: SimHostEngine = SimHostEngine.new(5150u32)
+    eng.sync_clock(running_sample(1u64), .ServerTickHook)
+    let pong: Vec<u8> = eng.handle_call(1u32, OP_PING_STATUS, make_empty_req().view_of())
+    // Exact check used by charginggadgets/wake_client.blood:
+    assert pong.len() == 24u64
+    assert wire.get_u16_le(pong.view_of(), 0u64) == 1u16
+    assert wire.get_u16_le(pong.view_of(), 2u64) == 0u16
+    assert (wire.get_u16_le(pong.view_of(), 10u64) & 3u16) == 3u16
+    assert (wire.get_u16_le(pong.view_of(), 10u64) & (FEAT_PERSISTED_WORLD_CLOCK | FEAT_DECLARATIVE_ISLANDS))
+        == (FEAT_PERSISTED_WORLD_CLOCK | FEAT_DECLARATIVE_ISLANDS)
+}
+
+test "v2_world_clock_persistence_across_world_save_restart_and_freeze_step" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let svc_hash: u64 = marrow.service_hash(SIM_HOST_SERVICE_NAME)
+    provide { marrow.SimHost(s) } {
+        // Session 1: boot, load world, run 5 normal ticks, 3 frozen ticks, 1 step tick, save & shut down.
+        on_init()
+        on_world_load()
+        for _ in 0u64..5u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: false,
+            frozen: true,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        for _ in 0u64..3u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: true,
+            frozen: true,
+            stepping: true,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        marrow.sim_advance_frame(s)
+        on_server_tick()
+
+        let w1_raw: Vec<u8> = on_service_call(8u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(w1) = decode_world_clock_resp(w1_raw.view_of()) else { assert false; return }
+        assert w1.status == STATUS_OK
+        assert w1.world_epoch != 0u64
+        assert w1.world_sim_tick == 6u64
+        assert (w1.clock_flags & CLOCK_FLAG_PERSISTED_LOADED) != 0u8
+
+        on_shutdown()
+
+        // Session 2 (fresh restart on same SimHost save store): world_epoch & world_sim_tick MUST survive!
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: true,
+            frozen: false,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        on_init()
+        on_world_load()
+        marrow.sim_advance_frame(s)
+        on_server_tick()
+        marrow.sim_advance_frame(s)
+        on_server_tick()
+
+        let w2_raw: Vec<u8> = on_service_call(8u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(w2) = decode_world_clock_resp(w2_raw.view_of()) else { assert false; return }
+        assert w2.status == STATUS_OK
+        assert w2.world_epoch == w1.world_epoch
+        assert w2.world_sim_tick == 8u64
+    }
+}
+
+test "v2_island_upsert_settle_remove_and_topology_mismatch_over_service_call" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let svc_hash: u64 = marrow.service_hash(SIM_HOST_SERVICE_NAME)
+    provide { marrow.SimHost(s) } {
+        on_init()
+        on_world_load()
+        marrow.sim_advance_frame(s)
+        on_server_tick()
+
+        // Upsert closed charger island: Generator (200k FE, 625/t) -> Battery (50k/1M) -> Consumer (500k demand, 2500/t).
+        let nodes: [IslandNode; 3] = [
+            island_producer(1u64, DOMAIN_ENERGY, 200_000u64, false, 0u64, 10_000u64, 625u64),
+            island_buffer(2u64, DOMAIN_ENERGY, 50_000u64, 1_000_000u64, 2_500u64),
+            island_consumer(3u64, DOMAIN_ENERGY, 0u64, 500_000u64, 2_500u64),
+        ]
+        let edges: [IslandEdge; 2] = [
+            IslandEdge { from_id: 1u64, to_id: 2u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 1_000u64, from_port_gen: 1u64, to_port_gen: 1u64 },
+            IslandEdge { from_id: 2u64, to_id: 3u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 2_500u64, from_port_gen: 1u64, to_port_gen: 1u64 },
+        ]
+        let up_req: Vec<u8> = make_island_upsert_req(77u64, 3u64, true, nodes, edges)
+        let up_resp: Vec<u8> = on_service_call(5u32, 0u64, svc_hash, OP_ISLAND_UPSERT, up_req.view_of())
+        assert up_resp.len() == ISLAND_UPSERT_RESP_BYTES
+        assert wire.get_u16_le(up_resp.view_of(), 2u64) == STATUS_OK
+        assert wire.get_u64_le(up_resp.view_of(), 4u64) == 1u64
+        assert wire.get_u32_le(up_resp.view_of(), 12u64) == 5u32
+
+        // Advance 2,000 running ticks (simulating unloaded offscreen time with ZERO per-tick island work!).
+        for _ in 0u64..2_000u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+
+        // Freeze: settling with SETTLE_FLAG_RESPECT_FREEZE must return 0 simulated ticks and not mutate island!
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: false,
+            frozen: true,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        marrow.sim_advance_frame(s)
+        on_server_tick()
+        let frozen_resp: Vec<u8> = on_service_call(
+            5u32,
+            0u64,
+            svc_hash,
+            OP_ISLAND_SETTLE,
+            make_island_settle_req(SETTLE_FLAG_RESPECT_FREEZE, 77u64, 72_000u64, 0u32, 3u64).view_of(),
+        )
+        let .Some(fh) = decode_island_settle_resp_hdr(frozen_resp.view_of()) else { assert false; return }
+        assert fh.status == STATUS_OK
+        assert fh.simulated_ticks == 0u64
+        assert fh.node_count == 0u16
+
+        // Unfreeze & test topology mismatch rejection.
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: true,
+            frozen: false,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        marrow.sim_advance_frame(s)
+        on_server_tick()
+        let mm_resp: Vec<u8> = on_service_call(
+            5u32,
+            0u64,
+            svc_hash,
+            OP_ISLAND_SETTLE,
+            make_island_settle_req(SETTLE_FLAG_RESPECT_FREEZE, 77u64, 72_000u64, 0u32, 999u64).view_of(),
+        )
+        let .Some(mmh) = decode_island_settle_resp_hdr(mm_resp.view_of()) else { assert false; return }
+        assert mmh.status == STATUS_TOPOLOGY_MISMATCH
+
+        // Real demand-driven settle on reload!
+        let ok_resp: Vec<u8> = on_service_call(
+            5u32,
+            0u64,
+            svc_hash,
+            OP_ISLAND_SETTLE,
+            make_island_settle_req(SETTLE_FLAG_RESPECT_FREEZE, 77u64, 72_000u64, 0u32, 3u64).view_of(),
+        )
+        let .Some(oh) = decode_island_settle_resp_hdr(ok_resp.view_of()) else { assert false; return }
+        assert oh.status == STATUS_OK
+        assert oh.node_count == 3u16
+        assert (oh.settle_flags & SETTLE_RESP_FLAG_COMPLETED) != 0u8
+        assert (oh.settle_flags & SETTLE_RESP_FLAG_STALLED) != 0u8
+        assert oh.simulated_ticks == 2_001u64
+        assert oh.settled_world_tick == 2_002u64
+        assert oh.settlement_seq == 1u64
+        assert oh.events_executed < 50u32
+
+        let .Some(sn2) = decode_island_settled_node(ok_resp.view_of(), ISLAND_SETTLE_RESP_HDR_BYTES + 2u64 * ISLAND_SETTLED_NODE_BYTES) else { assert false; return }
+        assert sn2.id == 3u64
+        assert sn2.stored == 250_000u64
+
+        // Caller isolation: caller 6 cannot see caller 5's island 77.
+        let iso_resp: Vec<u8> = on_service_call(
+            6u32,
+            0u64,
+            svc_hash,
+            OP_ISLAND_SETTLE,
+            make_island_settle_req(0u16, 77u64, 0u64, 0u32, 0u64).view_of(),
+        )
+        let .Some(ih) = decode_island_settle_resp_hdr(iso_resp.view_of()) else { assert false; return }
+        assert ih.status == STATUS_NOT_FOUND
+
+        // Remove island idempotently.
+        let rm1: Vec<u8> = on_service_call(5u32, 0u64, svc_hash, OP_ISLAND_REMOVE, make_island_remove_req(77u64).view_of())
+        let rm2: Vec<u8> = on_service_call(5u32, 0u64, svc_hash, OP_ISLAND_REMOVE, make_island_remove_req(77u64).view_of())
+        assert wire.get_u16_le(rm1.view_of(), 2u64) == STATUS_OK
+        assert wire.get_u16_le(rm2.view_of(), 2u64) == STATUS_OK
+    }
+}
+
+
+test "v2_world_clock_hook_order_before_provider_server_tick_never_loses_tick" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let svc_hash: u64 = marrow.service_hash(SIM_HOST_SERVICE_NAME)
+    provide { marrow.SimHost(s) } {
+        // Session 1: persist world_sim_tick == 10.
+        on_init()
+        on_world_load()
+        for _ in 0u64..10u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        on_shutdown()
+
+        // Session 2: consumer queries OP_WORLD_CLOCK on tick 1 BEFORE on_world_load / on_server_tick!
+        // Must attach persisted blob first (10) and advance to 11, then on_server_tick stays at 11.
+        on_init()
+        marrow.sim_advance_frame(s)
+        let w_before: Vec<u8> = on_service_call(4u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(wb) = decode_world_clock_resp(w_before.view_of()) else { assert false; return }
+        assert wb.status == STATUS_OK
+        assert (wb.clock_flags & CLOCK_FLAG_PERSISTED_LOADED) != 0u8
+        assert wb.world_sim_tick == 11u64
+
+        on_server_tick()
+        let w_after: Vec<u8> = on_service_call(4u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(wa) = decode_world_clock_resp(w_after.view_of()) else { assert false; return }
+        assert wa.world_sim_tick == 11u64
+        assert wa.world_epoch == wb.world_epoch
+    }
+}
+
+
+test "v2_normal_and_frozen_stop_missing_server_tick_state_no_phantom_tick" {
+    let svc_hash: u64 = marrow.service_hash(SIM_HOST_SERVICE_NAME)
+
+    // Case 1: Frozen shutdown reproduction (#1196): 763 verified running steps, then /tick freeze,
+    // then terminal ServerTick during /stop where server_tick_state() returns .None.
+    // Must persist 763 (never 764), reboot at 763, and advance to 764 on first running tick.
+    let s1 = marrow.sim_new()
+    defer marrow.sim_close(move s1)
+    provide { marrow.SimHost(s1) } {
+        on_init()
+        on_world_load()
+        for _ in 0u64..763u64 {
+            marrow.sim_advance_frame(s1)
+            on_server_tick()
+        }
+        // Freeze for 5 ticks.
+        marrow.sim_set_server_tick_state(s1, .Some(marrow.ServerTickState {
+            runs_normally: false,
+            frozen: true,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        for _ in 0u64..5u64 {
+            marrow.sim_advance_frame(s1)
+            on_server_tick()
+        }
+        // Terminal /stop tick: server_tick_state() is .None!
+        marrow.sim_set_server_tick_state(s1, .None)
+        marrow.sim_advance_frame(s1)
+        on_server_tick()
+
+        let w_term_raw: Vec<u8> = on_service_call(5u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(w_term) = decode_world_clock_resp(w_term_raw.view_of()) else { assert false; return }
+        assert w_term.status == STATUS_OK
+        assert w_term.world_sim_tick == 763u64
+        assert (w_term.clock_flags & CLOCK_FLAG_RUNS_NORMALLY) == 0u8
+        assert (w_term.tick_flags & GOV_FLAG_FROZEN) != 0u8
+        on_shutdown()
+
+        // Verify persisted blob directly == exact 763 (zero phantom tick saved on frozen /stop!).
+        let saved1: [u8; 32] = [0u8; 32]
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut saved1) == 32i64
+        let .Some(dec1) = decode_world_clock(saved1) else { assert false; return }
+        assert dec1.world_epoch == w_term.world_epoch
+        assert dec1.world_sim_tick == 763u64
+
+        // Reboot JVM 2 on same persisted save:
+        // Before first running tick (server_tick_state == .None), op6 reports exact 763;
+        // on first live running tick, op6 advances cleanly 763 -> 764 (no double advance).
+        on_init()
+        on_world_load()
+        let w_pre_raw: Vec<u8> = on_service_call(5u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(w_pre) = decode_world_clock_resp(w_pre_raw.view_of()) else { assert false; return }
+        assert w_pre.world_epoch == w_term.world_epoch
+        assert w_pre.world_sim_tick == 763u64
+        assert (w_pre.clock_flags & CLOCK_FLAG_RUNS_NORMALLY) == 0u8
+
+        marrow.sim_set_server_tick_state(s1, .Some(marrow.ServerTickState {
+            runs_normally: true,
+            frozen: false,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        marrow.sim_advance_frame(s1)
+        let w_boot_raw: Vec<u8> = on_service_call(5u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(w_boot) = decode_world_clock_resp(w_boot_raw.view_of()) else { assert false; return }
+        assert w_boot.world_epoch == w_term.world_epoch
+        assert w_boot.world_sim_tick == 764u64
+        assert (w_boot.clock_flags & CLOCK_FLAG_RUNS_NORMALLY) != 0u8
+        on_server_tick()
+        let w_same_raw: Vec<u8> = on_service_call(5u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(w_same) = decode_world_clock_resp(w_same_raw.view_of()) else { assert false; return }
+        assert w_same.world_sim_tick == 764u64
+    }
+
+    // Case 2: Normal (unfrozen) shutdown with terminal ServerTick reporting server_tick_state() == .None,
+    // plus v1 OP_DRAIN_DUE check ensuring no phantom delivery occurs on the missing-state terminal tick.
+    let s2 = marrow.sim_new()
+    defer marrow.sim_close(move s2)
+    provide { marrow.SimHost(s2) } {
+        on_init()
+        on_world_load()
+        let _ = on_service_call(2u32, 0u64, svc_hash, OP_RESET_CALLER, make_empty_req().view_of())
+        for _ in 0u64..100u64 {
+            marrow.sim_advance_frame(s2)
+            on_server_tick()
+        }
+        // Arm a v1 one-shot deadline at sim_tick 101 (must NOT fire on terminal missing-state tick!).
+        let ck: ChunkKey = ChunkKey { dim: 0i32, cx: 0i32, cz: 0i32 }
+        let arm: [UpsertRecord; 1] = [UpsertRecord { node_id: 901u64, chunk: ck, wake_tick: 101u64, action: ACTION_SLEEP_UNTIL, flags: 0u8 }]
+        let _ = on_service_call(2u32, 0u64, svc_hash, OP_BATCH_UPSERT, make_upsert_req(arm).view_of())
+
+        // Normal /stop terminal tick with server_tick_state() == .None.
+        marrow.sim_set_server_tick_state(s2, .None)
+        marrow.sim_advance_frame(s2)
+        on_server_tick()
+
+        let d_term: Vec<u8> = on_service_call(2u32, 0u64, svc_hash, OP_DRAIN_DUE, make_drain_req(1u16, 128u32, 128u32).view_of())
+        assert wire.get_u16_le(d_term.view_of(), 2u64) == STATUS_OK
+        assert wire.get_u16_le(d_term.view_of(), 4u64) == 0u16
+        assert wire.get_u64_le(d_term.view_of(), 8u64) == 100u64
+
+        let w2_raw: Vec<u8> = on_service_call(2u32, 0u64, svc_hash, OP_WORLD_CLOCK, make_empty_req().view_of())
+        let .Some(w2) = decode_world_clock_resp(w2_raw.view_of()) else { assert false; return }
+        assert w2.world_sim_tick == 100u64
+        assert (w2.clock_flags & CLOCK_FLAG_RUNS_NORMALLY) == 0u8
+        on_shutdown()
+
+        // Verify persisted blob directly via Save.load_blob == exact 100 (zero phantom tick!).
+        let saved: [u8; 32] = [0u8; 32]
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut saved) == 32i64
+        let .Some(dec) = decode_world_clock(saved) else { assert false; return }
+        assert dec.world_epoch == w2.world_epoch
+        assert dec.world_sim_tick == 100u64
+    }
+}
+
+test "sim_host_routes_pulse_and_legacy_service_aliases" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        on_init()
+        on_world_load()
+        marrow.sim_advance_frame(s)
+        on_server_tick()
+
+        let hashes: [u64; 4] = [
+            marrow.service_hash(PULSE_SERVICE_V1),
+            marrow.service_hash(PULSE_SERVICE_V2),
+            marrow.service_hash(LEGACY_SIM_HOST_SERVICE_V1),
+            marrow.service_hash(LEGACY_SIM_HOST_SERVICE_V2),
+        ]
+        let req: Vec<u8> = make_empty_req()
+        let first_ping: Vec<u8> = on_service_call(9u32, 0u64, hashes[0u64], OP_PING_STATUS, req.view_of())
+        let first_clk: Vec<u8> = on_service_call(9u32, 0u64, hashes[0u64], OP_WORLD_CLOCK, req.view_of())
+        assert first_ping.len() == PING_RESP_BYTES
+        assert first_clk.len() == WORLD_CLOCK_RESP_BYTES
+        let .Some(w0) = decode_world_clock_resp(first_clk.view_of()) else { assert false; return }
+        assert w0.world_sim_tick == 1u64
+
+        for i in 1u64..4u64 {
+            let p: Vec<u8> = on_service_call(9u32, 0u64, hashes[i], OP_PING_STATUS, req.view_of())
+            let c: Vec<u8> = on_service_call(9u32, 0u64, hashes[i], OP_WORLD_CLOCK, req.view_of())
+            assert p.len() == PING_RESP_BYTES
+            assert c.len() == WORLD_CLOCK_RESP_BYTES
+            for b in 0u64..PING_RESP_BYTES {
+                assert p[b] == first_ping[b]
+            }
+            for b in 0u64..WORLD_CLOCK_RESP_BYTES {
+                assert c[b] == first_clk[b]
+            }
+        }
+
+        // Unknown service hash must be rejected cleanly.
+        let bad: Vec<u8> = on_service_call(9u32, 0u64, marrow.service_hash("unknown.service.v1"), OP_PING_STATUS, req.view_of())
+        assert bad.len() == 0u64
+        on_shutdown()
+    }
+}

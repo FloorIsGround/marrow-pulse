@@ -1,0 +1,98 @@
+namespace pulse_governor
+
+// `.bcfg` configuration for `pulse-governor` with generous ceilings for large tech modpacks.
+
+@derive(Copy, Eq)
+pub struct GovernorConfig {
+    pub enabled: bool
+    pub pressure: pulse_core.PressureConfig
+    pub scan_interval_ticks: u32
+    pub scan_chunk_radius: i32
+    pub xp_merge_enabled: bool
+    pub xp_merge_radius: i32
+    pub xp_merge_max_count: i32
+    pub stuck_path_damping: bool
+    pub stuck_cooldown_ticks: u32
+    pub far_hibernate_enabled: bool
+    pub hibernate_min_dist: i32
+    pub hibernate_wake_dist: i32
+}
+
+pub fn GovernorConfig.default_cfg() -> GovernorConfig {
+    GovernorConfig {
+        enabled: true,
+        pressure: pulse_core.PressureConfig.default_cfg(),
+        scan_interval_ticks: 20u32,
+        scan_chunk_radius: 4i32,
+        xp_merge_enabled: true,
+        xp_merge_radius: 4i32,
+        xp_merge_max_count: 1024i32,
+        stuck_path_damping: true,
+        stuck_cooldown_ticks: 60u32,
+        far_hibernate_enabled: true,
+        hibernate_min_dist: 56i32,
+        hibernate_wake_dist: 44i32,
+    }
+}
+
+priv fn cfg_bool(key: str, fallback: bool) -> bool needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    if raw == "true" || raw == "1" || raw == "on" {
+        return true
+    }
+    if raw == "false" || raw == "0" || raw == "off" {
+        return false
+    }
+    fallback
+}
+
+priv fn cfg_u32(key: str, fallback: u32, lo: u32, hi: u32) -> u32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let parsed: u64 = std.num.parse_u64(raw) ?? return fallback
+    std.num.max(lo.to_u64(), std.num.min(parsed, hi.to_u64())).to_u32()
+}
+
+pub fn read_config() -> GovernorConfig needs { marrow.Save } {
+    let d: GovernorConfig = GovernorConfig.default_cfg()
+    let yellow_ms: u32 = cfg_u32("yellow_ms", d.pressure.yellow_us / 1000u32, 10u32, 80u32)
+    let orange_ms: u32 = cfg_u32("orange_ms", d.pressure.orange_us / 1000u32, 12u32, 90u32)
+    let red_ms: u32 = cfg_u32("red_ms", d.pressure.red_us / 1000u32, 14u32, 100u32)
+    let hyst_ms: u32 = cfg_u32("hysteresis_ms", d.pressure.hysteresis_us / 1000u32, 0u32, 10u32)
+    let max_cs: u32 = cfg_u32("max_chunk_stride", d.pressure.max_chunk_stride.to_u32(), 1u32, 20u32)
+    let max_us: u32 = cfg_u32("max_unloaded_stride", d.pressure.max_unloaded_stride.to_u32(), 1u32, 40u32)
+    let hot_ent: u32 = cfg_u32("hot_entity_threshold", d.pressure.hot_entity_threshold.to_u32(), 8u32, 65_535u32)
+    let hot_be: u32 = cfg_u32("hot_be_threshold", d.pressure.hot_be_threshold.to_u32(), 8u32, 65_535u32)
+
+    let pcfg: pulse_core.PressureConfig = pulse_core.PressureConfig.sanitize(
+        pulse_core.PressureConfig {
+            yellow_us: yellow_ms * 1000u32,
+            orange_us: orange_ms * 1000u32,
+            red_us: red_ms * 1000u32,
+            hysteresis_us: hyst_ms * 1000u32,
+            release_hold_samples: d.pressure.release_hold_samples,
+            hot_entity_threshold: hot_ent.to_u16(),
+            hot_be_threshold: hot_be.to_u16(),
+            max_chunk_stride: max_cs.to_u8(),
+            max_unloaded_stride: max_us.to_u8(),
+        }
+    )
+
+    let hib_min: i32 = cfg_u32("hibernate_min_dist", d.hibernate_min_dist.to_u32(), 32u32, 256u32).to_i32()
+    let raw_wake: i32 = cfg_u32("hibernate_wake_dist", d.hibernate_wake_dist.to_u32(), 20u32, 240u32).to_i32()
+    let hib_wake: i32 = std.num.min(raw_wake, hib_min - 8i32)
+
+    GovernorConfig {
+        enabled: cfg_bool("enabled", d.enabled),
+        pressure: pcfg,
+        scan_interval_ticks: cfg_u32("scan_interval_ticks", d.scan_interval_ticks, 5u32, 200u32),
+        scan_chunk_radius: cfg_u32("scan_chunk_radius", d.scan_chunk_radius.to_u32(), 1u32, 32u32).to_i32(),
+        xp_merge_enabled: cfg_bool("xp_merge_enabled", d.xp_merge_enabled),
+        xp_merge_radius: cfg_u32("xp_merge_radius", d.xp_merge_radius.to_u32(), 1u32, 12u32).to_i32(),
+        xp_merge_max_count: cfg_u32("xp_merge_max_count", d.xp_merge_max_count.to_u32(), 8u32, 1_000_000u32).to_i32(),
+        stuck_path_damping: cfg_bool("stuck_path_damping", d.stuck_path_damping),
+        stuck_cooldown_ticks: cfg_u32("stuck_cooldown_ticks", d.stuck_cooldown_ticks, 10u32, 400u32),
+        far_hibernate_enabled: cfg_bool("far_hibernate_enabled", d.far_hibernate_enabled),
+        hibernate_min_dist: hib_min,
+        hibernate_wake_dist: hib_wake,
+    }
+}

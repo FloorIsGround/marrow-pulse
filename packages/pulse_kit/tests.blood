@@ -1,0 +1,129 @@
+namespace pulse_kit
+
+// `SimHost` tests for `GovernorBridge`: standalone fallback, `/tick freeze` + `/tick step`
+// monotonic clock conservation, `player_tracks_chunk` observed/unobserved transitions,
+// governor-present IPC, error-ack rejection on `report_load`, and budget scaling.
+
+test "bridge monotonic clock blocks free frozen ticks and honors /tick step and chunk tracking" {
+    let host = marrow.sim_new()
+    defer marrow.sim_close(move host)
+    let _ = marrow.sim_add_player(host, 1u32, 0i32, marrow.Vec3d { x: 8.0f64, y: 64.0f64, z: 8.0f64 })
+    let c_obs: pulse_core.ChunkKey = pulse_core.ChunkKey { dim: 0i32, cx: 0i32, cz: 0i32 }
+    let c_unobs: pulse_core.ChunkKey = pulse_core.ChunkKey { dim: 0i32, cx: 6i32, cz: 6i32 }
+    marrow.sim_set_chunk_loaded(host, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_chunk_loaded(host, 0i32, 6i32, 6i32, true)
+    marrow.sim_set_player_tracks_chunk(host, 1u32, 0i32, 0i32, 0i32, true)
+    marrow.sim_set_player_tracks_chunk(host, 1u32, 0i32, 6i32, 6i32, false)
+
+    provide { marrow.SimHost(host) } {
+        let bridge: GovernorBridge = GovernorBridge.new()
+        let ledger: pulse_core.SimTickLedger = pulse_core.SimTickLedger.new()
+        bridge.init()
+
+        ledger.register(1u64, c_obs, 0u64, 0u64, false)
+        ledger.register(2u64, c_unobs, 0u64, 0u64, false)
+        bridge.sync_chunks(mut ledger, [c_obs, c_unobs], 0u64)
+
+        let out: Vec<pulse_core.SimStep> = Vec.new<pulse_core.SimStep>()
+        // Tick 1: observed chunk runs at 1x, unobserved loaded chunk uses coarse stride (2x).
+        let _ = bridge.step_clock_and_ledger(mut ledger, 0u64, 1u64, mut out)
+        assert ledger.sim_tick == 1u64
+        assert out.len() == 1u64
+        assert out[0u64].id == 1u64
+        assert out[0u64].observed
+
+        // 20 frozen server ticks: sim_tick MUST remain 1 (zero free production!).
+        marrow.sim_set_server_tick_state(host, .Some(marrow.ServerTickState {
+            runs_normally: false,
+            frozen: true,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        for _ in 0u64..20u64 {
+            out.clear()
+            assert bridge.step_clock_and_ledger(mut ledger, 0u64, 1u64, mut out) == 0u64
+        }
+        assert ledger.sim_tick == 1u64
+
+        // Single `/tick step` (frozen=true, stepping=true, runs_normally=true): advances sim_tick to 2!
+        marrow.sim_set_server_tick_state(host, .Some(marrow.ServerTickState {
+            runs_normally: true,
+            frozen: true,
+            stepping: true,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        out.clear()
+        assert bridge.step_clock_and_ledger(mut ledger, 0u64, 1u64, mut out) == 2u64
+        assert ledger.sim_tick == 2u64
+        let saw2: bool = false
+        for i in 0u64..out.len() {
+            if out[i].id == 2u64 {
+                assert out[i].elapsed_ticks == 2u64
+                assert !out[i].observed
+                saw2 = true
+            }
+        }
+        assert saw2
+    }
+}
+
+test "bridge enforces governor budget scaling, broadcast updates, and rejects error acks on report_load" {
+    let host = marrow.sim_new()
+    defer marrow.sim_close(move host)
+    let svc: u64 = marrow.service_hash(pulse_core.GOVERNOR_SERVICE_NAME)
+    let c_hot: pulse_core.ChunkKey = pulse_core.ChunkKey { dim: 0i32, cx: 4i32, cz: -2i32 }
+
+    let sresp: [u8; 24] = [0u8; 24]
+    assert pulse_core.encode_status_resp(mut sresp, pulse_core.GovernorStatus {
+        pressure_level: pulse_core.PRESSURE_RED,
+        global_stride: 1u8,
+        unloaded_stride: 20u8,
+        flags: 0u8,
+        budget_scale_q8: 64u16,
+        avg_mspt_us: 49_000u32,
+        hot_chunk_count: 1u16,
+        server_tick: 500u64,
+    })
+    marrow.sim_register_service_reply(host, svc, pulse_core.OP_QUERY_STATUS, sresp)
+
+    let cresp: [u8; 16] = [0u8; 16]
+    assert pulse_core.encode_chunk_resp(mut cresp, pulse_core.ChunkPolicy {
+        pressure_level: pulse_core.PRESSURE_RED,
+        stride: 1u8,
+        budget_scale_q8: 64u16,
+        heat_score: 880u16,
+        entity_count: 60u16,
+        be_count: 90u16,
+    })
+    marrow.sim_register_service_reply(host, svc, pulse_core.OP_QUERY_CHUNK, cresp)
+
+    // Register an error ack (`STATUS_BAD_VERSION`) first to ensure `report_load` rejects non-OK acks.
+    let bad_ack: [u8; 4] = [0u8; 4]
+    assert pulse_core.encode_ack_resp(mut bad_ack, pulse_core.STATUS_BAD_VERSION)
+    marrow.sim_register_service_reply(host, svc, pulse_core.OP_REPORT_LOAD, bad_ack)
+
+    provide { marrow.SimHost(host) } {
+        let bridge: GovernorBridge = GovernorBridge.new()
+        let ledger: pulse_core.SimTickLedger = pulse_core.SimTickLedger.new()
+        for id in 1u64..9u64 {
+            ledger.register(id, c_hot, 0u64, 0u64, false)
+        }
+        bridge.tick_sync(0u64)
+        assert bridge.client.governor_present
+        assert !bridge.report_load(c_hot, 500u32)
+
+        // Base budget 8 * Q8 64 / 256 == 2 steps emitted (NOT 8, and base=1 with min=0 -> 1, NOT uncapped!).
+        let out: Vec<pulse_core.SimStep> = Vec.new<pulse_core.SimStep>()
+        assert bridge.step_clock_and_ledger(mut ledger, 8u64, 1u64, mut out) == 2u64
+        out.clear()
+        assert bridge.step_clock_and_ledger(mut ledger, 1u64, 0u64, mut out) == 1u64
+
+        // Push broadcast switches client straight to GREEN.
+        let green_payload: [u8; 24] = [0u8; 24]
+        assert pulse_core.encode_status_resp(mut green_payload, pulse_core.GovernorStatus.standalone())
+        assert bridge.on_pressure_broadcast(green_payload, ledger.sim_tick)
+        assert bridge.client.status.pressure_level == pulse_core.PRESSURE_GREEN
+    }
+}

@@ -1,0 +1,564 @@
+namespace pulse_core
+
+// Pure-Blood unit and regression tests for `pulse_core` v0.2.0.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_check() -> bool {
+    let r: CatchupResult = compute_catchup(12_000u64, 37u64, 200u64, 100u64, 100u64, 72_000u64)
+    let p: u64 = pos_phase(0i32, 123i32, 64i32, -456i32, 8u8)
+    let hit_match: bool = should_tick_phase(p, p, 8u8)
+    let hit_miss: bool = !should_tick_phase(p + 1u64, p, 8u8)
+    let scaled: u64 = scale_budget(1u64, 64u16, 0u64)
+    let buf: [u8; 24] = [0u8; 24]
+    let ok: bool = encode_status_resp(mut buf, GovernorStatus.standalone())
+    let dec_ok: bool = decode_status_resp(buf) is .Some(_)
+    r.cycles == 60u64 && r.remainder_ticks == 37u64 && hit_match && hit_miss && scaled == 1u64 && ok && dec_ok
+}
+
+test "catchup exact O(1) parity, clamping, and stall conservation" {
+    let r1: CatchupResult = compute_catchup(12_000u64, 50u64, 200u64, 1_000u64, 1_000u64, 0u64)
+    assert r1.cycles == 60u64
+    assert r1.remainder_ticks == 50u64
+    assert !r1.stalled
+
+    let r2: CatchupResult = compute_catchup(5_000u64, 10u64, 200u64, 7u64, 64u64, 0u64)
+    assert r2.cycles == 7u64
+    assert r2.remainder_ticks == 0u64
+    assert r2.stalled
+
+    let r3: CatchupResult = compute_catchup(500u64, 80u64, 200u64, 10u64, 0u64, 0u64)
+    assert r3.cycles == 0u64
+    assert r3.remainder_ticks == 80u64
+    assert r3.stalled
+
+    let r4: CatchupResult = compute_catchup(9_999_999u64, 0u64, 100u64, 999_999u64, 999_999u64, 10_000u64)
+    assert r4.simulated_ticks == 10_000u64
+    assert r4.cycles == 100u64
+
+    assert compute_continuous_catchup(1_000u64, 40u64, 10_000u64, 0u64) == 10_000u64
+    assert compute_continuous_catchup(100u64, 40u64, 10_000u64, 0u64) == 4_000u64
+    assert scaled_batch_amount(128u64, 4u8) == 512u64
+}
+
+test "wake scheduler ordering, reschedule, cancel, compaction, and budget spillover" {
+    let s: WakeScheduler = WakeScheduler.new()
+    let c0: ChunkKey = ChunkKey { dim: 0i32, cx: 1i32, cz: 2i32 }
+    let c1: ChunkKey = ChunkKey { dim: 0i32, cx: 5i32, cz: -3i32 }
+
+    s.schedule(10u64, 200u64, c0)
+    s.schedule(20u64, 50u64, c0)
+    s.schedule(30u64, 100u64, c1)
+    assert s.len() == 3u64
+
+    s.schedule(10u64, 25u64, c0)
+    assert s.cancel(20u64)
+    assert !s.cancel(20u64)
+    assert s.len() == 2u64
+
+    let out: Vec<WakeEntry> = Vec.new<WakeEntry>()
+    assert s.drain_due(24u64, 8u64, mut out) == 0u64
+    assert s.drain_due(25u64, 8u64, mut out) == 1u64
+    assert out[0u64].id == 10u64
+
+    // Update chunk of sleeper 30 and verify wake_chunk targets the new chunk.
+    let c2: ChunkKey = ChunkKey { dim: 0i32, cx: 9i32, cz: 9i32 }
+    assert s.update_chunk(30u64, c2)
+    assert s.wake_chunk(c1, 40u64) == 0u64
+    assert s.wake_chunk(c2, 40u64) == 1u64
+    out.clear()
+    assert s.drain_due(40u64, 8u64, mut out) == 1u64
+    assert out[0u64].id == 30u64
+    assert s.is_empty()
+
+    // Heavy reschedule storm triggers automatic compaction while preserving exact wake order.
+    for r in 0u64..320u64 {
+        s.schedule(1u64, 500u64 - r, c0)
+    }
+    assert s.len() == 1u64
+    out.clear()
+    assert s.drain_due(181u64, 0u64, mut out) == 1u64
+    assert out[0u64].id == 1u64
+    assert out[0u64].wake_tick == 181u64
+}
+
+test "phase staggering distributes machines evenly across stride" {
+    let buckets: [u32; 8] = [0u32; 8]
+    for x in 0i32..16i32 {
+        for z in 0i32..16i32 {
+            let p: u64 = pos_phase(0i32, x, 64i32, z, 8u8)
+            buckets[p] += 1u32
+        }
+    }
+    for b in 0u64..8u64 {
+        assert buckets[b] >= 12u32
+    }
+    assert should_tick_phase(17u64, 1u64, 8u8)
+    assert !should_tick_phase(18u64, 1u64, 8u8)
+    assert should_tick_phase(18u64, 5u64, 1u8)
+}
+
+test "pressure tracker hysteresis, configurable max strides, and /tick state" {
+    let cfg: PressureConfig = PressureConfig.default_cfg()
+    cfg.max_chunk_stride = 12u8
+    cfg.max_unloaded_stride = 30u8
+    let pt: PressureTracker = PressureTracker.new(cfg)
+
+    let _ = pt.update_ns(15_000_000i64)
+    assert pt.level == PRESSURE_GREEN
+    assert pt.global_stride() == 1u8
+
+    // Sustained 49 ms -> RED reaches configured max_chunk_stride (12) and max_unloaded_stride (30).
+    for _ in 0u64..12u64 {
+        let _ = pt.update_ns(49_000_000i64)
+    }
+    assert pt.level == PRESSURE_RED
+    assert pt.unloaded_stride() == 30u8
+    let (hot_stride, hot_budget) = resolve_chunk_stride_and_budget(pt, 900u16)
+    let (quiet_stride, quiet_budget) = resolve_chunk_stride_and_budget(pt, 50u16)
+    assert hot_stride == 12u8
+    assert hot_stride > quiet_stride
+    assert hot_budget < quiet_budget
+
+    // Custom 40 TPS rate scales 22 ms -> 44 ms equivalent -> ORANGE.
+    let pt2: PressureTracker = PressureTracker.new(PressureConfig.default_cfg())
+    for _ in 0u64..8u64 {
+        let _ = pt2.update_tick_state(22_000_000i64, 40.0f32, .Normal)
+    }
+    assert pt2.level == PRESSURE_ORANGE
+
+    // `/tick sprint` and `/tick freeze` both hold GREEN.
+    assert pt2.update_tick_state(90_000_000i64, 20.0f32, .Sprinting)
+    assert pt2.level == PRESSURE_GREEN
+    let _ = pt2.update_tick_state(120_000_000i64, 20.0f32, .Frozen)
+    assert pt2.level == PRESSURE_GREEN
+}
+
+test "protocol codecs, cache-miss global fallback, expiry pruning, and overflow-safe budget scaling" {
+    let c_hot: ChunkKey = ChunkKey { dim: 0i32, cx: 4i32, cz: -2i32 }
+    let c_miss: ChunkKey = ChunkKey { dim: 0i32, cx: 99i32, cz: 99i32 }
+    let sbuf: [u8; 24] = [0u8; 24]
+    let st: GovernorStatus = GovernorStatus {
+        pressure_level: PRESSURE_ORANGE,
+        global_stride: 3u8,
+        unloaded_stride: 10u8,
+        flags: GOV_FLAG_SPRINTING,
+        budget_scale_q8: 128u16,
+        avg_mspt_us: 43_210u32,
+        hot_chunk_count: 3u16,
+        server_tick: 98_765u64,
+    }
+    assert encode_status_resp(mut sbuf, st)
+    assert decode_status_resp(sbuf) == .Some(st)
+
+    let cli: GovernorClient = GovernorClient.new()
+    cli.apply_status(st, 100u64)
+    // Cache miss under ORANGE must fall back to global_stride=3 (NOT 1x full speed).
+    let eff_miss: ChunkPolicy = cli.effective_chunk_policy(c_miss, 105u64)
+    assert eff_miss.stride == 3u8
+    assert eff_miss.budget_scale_q8 == 128u16
+
+    // Cached policy expires cleanly after TTL.
+    let pol: ChunkPolicy = ChunkPolicy {
+        pressure_level: PRESSURE_ORANGE,
+        stride: 6u8,
+        budget_scale_q8: 64u16,
+        heat_score: 900u16,
+        entity_count: 72u16,
+        be_count: 90u16,
+    }
+    cli.put_chunk(c_hot, pol, 100u64)
+    assert cli.cached_chunk(c_hot, 120u64) == .Some(pol)
+    assert cli.cached_chunk(c_hot, 200u64) == .None
+
+    // Overflow-safe budget scaling never rounds a positive budget down to 0 (uncapped).
+    assert scale_budget(1u64, 64u16, 0u64) == 1u64
+    assert scale_budget(0u64, 64u16, 1u64) == 0u64
+    let huge: u64 = 0x0100_0000_0000_0000u64
+    assert scale_budget(huge, 128u16, 1u64) == huge / 2u64
+    assert zero_alloc_hot_check()
+}
+
+test "regression: sleeping machine in unloaded chunk recovers on reload and moved sleeper wakes on new chunk" {
+    let ledger: SimTickLedger = SimTickLedger.new()
+    let cli: GovernorClient = GovernorClient.new()
+    let c0: ChunkKey = ChunkKey { dim: 0i32, cx: 2i32, cz: 2i32 }
+    let c1: ChunkKey = ChunkKey { dim: 0i32, cx: 8i32, cz: 8i32 }
+
+    ledger.register(1u64, c0, 0u64, 0u64, false)
+    assert ledger.sleep_until(1u64, 50u64)
+    // Chunk unloads BEFORE wake tick 50 arrives.
+    ledger.set_chunk_visibility(c0, .Unloaded, 10u64)
+
+    // Tick 50 arrives while unloaded: wake drains and parks node 1 in ParkedUnloaded (not stranded!).
+    let out: Vec<SimStep> = Vec.new<SimStep>()
+    assert ledger.collect_due(50u64, cli, 0u64, mut out) == 0u64
+    assert ledger.sleeping_count() == 0u64
+
+    // Chunk reloads at tick 200 -> node 1 MUST recover and emit exact elapsed_ticks == 200.
+    ledger.set_chunk_visibility(c0, .LoadedObserved, 200u64)
+    out.clear()
+    assert ledger.collect_due(200u64, cli, 0u64, mut out) == 1u64
+    assert out[0u64].id == 1u64
+    assert out[0u64].elapsed_ticks == 200u64
+
+    // Re-registering a sleeping machine into chunk c1 updates chunk wake index cleanly.
+    assert ledger.sleep_until(1u64, 500u64)
+    ledger.register(1u64, c1, 0u64, 200u64, false)
+    assert ledger.wake_chunk(c0, 210u64) == 0u64
+    assert ledger.wake_chunk(c1, 210u64) == 1u64
+    out.clear()
+    assert ledger.collect_due(210u64, cli, 0u64, mut out) == 1u64
+    assert out[0u64].elapsed_ticks == 10u64
+}
+
+test "regression: /tick freeze grants zero free production, /tick step advances by 1, catchup never rewinds" {
+    let ledger: SimTickLedger = SimTickLedger.new()
+    let cli: GovernorClient = GovernorClient.new()
+    let c0: ChunkKey = ChunkKey { dim: 0i32, cx: 0i32, cz: 0i32 }
+    ledger.register(1u64, c0, 0u64, 0u64, false)
+
+    // Advance 5 normal ticks -> sim_tick = 5.
+    let out: Vec<SimStep> = Vec.new<SimStep>()
+    for _ in 0u64..5u64 {
+        let t: u64 = ledger.advance_clock(true)
+        out.clear()
+        assert ledger.collect_due(t, cli, 0u64, mut out) == 1u64
+        assert out[0u64].elapsed_ticks == 1u64
+    }
+    assert ledger.sim_tick == 5u64
+
+    // 50 frozen ticks: advance_clock(false) does NOT advance sim_tick; catchup_node while frozen returns 0.
+    let fcli: GovernorClient = GovernorClient.new()
+    let fst: GovernorStatus = GovernorStatus.standalone()
+    fst.flags = GOV_FLAG_FROZEN
+    fcli.apply_status(fst, 5u64)
+    for _ in 0u64..50u64 {
+        assert ledger.advance_clock(false) == 5u64
+        out.clear()
+        assert ledger.collect_due(ledger.sim_tick, fcli, 0u64, mut out) == 0u64
+    }
+    let .Some(fcu) = ledger.catchup_node(1u64, 55u64, fcli) else { assert false; return }
+    assert fcu.elapsed_ticks == 0u64
+
+    // Single `/tick step` (runs_normally = true): advances by EXACTLY 1 (not 51!).
+    let t_step: u64 = ledger.advance_clock(true)
+    assert t_step == 6u64
+    out.clear()
+    assert ledger.collect_due(t_step, cli, 0u64, mut out) == 1u64
+    assert out[0u64].elapsed_ticks == 1u64
+
+    // Older timestamp catchup never rewinds last_sim_tick; same-tick wake never invents 1 tick.
+    let .Some(old_cu) = ledger.catchup_node(1u64, 2u64, cli) else { assert false; return }
+    assert old_cu.elapsed_ticks == 0u64
+    assert ledger.sleep_until(1u64, 6u64)
+    out.clear()
+    let _ = ledger.collect_due(6u64, cli, 0u64, mut out)
+    assert out.len() == 1u64
+    assert out[0u64].elapsed_ticks == 0u64
+}
+
+test "regression: mixed-phase budget fairness prevents starvation, UI pins run ahead of budget, swap-remove preserves cursor" {
+    let ledger: SimTickLedger = SimTickLedger.new()
+    let cli: GovernorClient = GovernorClient.new()
+    let st: GovernorStatus = GovernorStatus {
+        pressure_level: PRESSURE_ORANGE,
+        global_stride: 2u8,
+        unloaded_stride: 4u8,
+        flags: 0u8,
+        budget_scale_q8: 128u16,
+        avg_mspt_us: 42_000u32,
+        hot_chunk_count: 1u16,
+        server_tick: 0u64,
+    }
+    cli.apply_status(st, 0u64)
+    let c0: ChunkKey = ChunkKey { dim: 0i32, cx: 0i32, cz: 0i32 }
+
+    // Classic starvation trap: 3 stride-2 nodes with phases [1, 1, 0] and max_steps = 1, plus UI-pinned node 99.
+    ledger.register(1u64, c0, 1u64, 0u64, false)
+    ledger.register(2u64, c0, 1u64, 0u64, false)
+    ledger.register(3u64, c0, 0u64, 0u64, false)
+    ledger.register(99u64, c0, 0u64, 0u64, false)
+    assert ledger.set_ui_pinned(99u64, true, 0u64)
+
+    let hits: [u64; 4] = [0u64; 4]
+    let out: Vec<SimStep> = Vec.new<SimStep>()
+    for tick in 1u64..13u64 {
+        out.clear()
+        let _ = ledger.collect_due(tick, cli, 1u64, mut out)
+        let saw_pinned: bool = false
+        for i in 0u64..out.len() {
+            if out[i].id == 1u64 { hits[0u64] += 1u64 }
+            if out[i].id == 2u64 { hits[1u64] += 1u64 }
+            if out[i].id == 3u64 { hits[2u64] += 1u64 }
+            if out[i].id == 99u64 { hits[3u64] += 1u64; saw_pinned = true }
+        }
+        // UI-pinned node MUST step on every single tick even with max_steps = 1!
+        assert saw_pinned
+    }
+    // Every non-pinned node (including node 2!) must receive fair turns (zero starvation).
+    assert hits[0u64] >= 3u64
+    assert hits[1u64] >= 3u64
+    assert hits[2u64] >= 3u64
+    assert hits[3u64] == 12u64
+
+    // Unregistering node 1 (swap-remove) must not break active_count or skip remaining nodes.
+    assert ledger.unregister(1u64)
+    assert ledger.active_count() == 3u64
+    out.clear()
+    let _ = ledger.collect_due(14u64, cli, 0u64, mut out)
+    assert out.len() >= 2u64
+}
+
+test "regression: catchup on unloaded sleeper parks cleanly, empty chunk reload clears Unloaded, and max_steps=1 alternates wakes and active" {
+    let ledger: SimTickLedger = SimTickLedger.new()
+    let cli: GovernorClient = GovernorClient.new()
+    let c_empty: ChunkKey = ChunkKey { dim: 0i32, cx: 12i32, cz: 12i32 }
+    let c_u: ChunkKey = ChunkKey { dim: 0i32, cx: 3i32, cz: 3i32 }
+
+    // 1. Empty chunk transitions Unloaded -> LoadedObserved -> subsequent registration must start Active!
+    ledger.set_chunk_visibility(c_empty, .Unloaded, 0u64)
+    ledger.set_chunk_visibility(c_empty, .LoadedObserved, 1u64)
+    ledger.register(50u64, c_empty, 0u64, 1u64, false)
+    assert ledger.active_count() == 1u64
+
+    // 2. Catch-up on an unloaded, non-headless sleeper cancels its wake AND parks it in ParkedUnloaded
+    // so reloading c_u later recovers it cleanly.
+    ledger.register(10u64, c_u, 0u64, 1u64, false)
+    assert ledger.sleep_until(10u64, 100u64)
+    ledger.set_chunk_visibility(c_u, .Unloaded, 5u64)
+    let .Some(cu) = ledger.catchup_node(10u64, 20u64, cli) else { assert false; return }
+    assert cu.elapsed_ticks == 19u64
+    assert ledger.sleeping_count() == 0u64
+    // Reload c_u at tick 30 -> node 10 MUST recover and emit elapsed_ticks == 10!
+    ledger.set_chunk_visibility(c_u, .LoadedObserved, 30u64)
+    let out: Vec<SimStep> = Vec.new<SimStep>()
+    let _ = ledger.collect_due(30u64, cli, 0u64, mut out)
+    let saw10: bool = false
+    for i in 0u64..out.len() {
+        if out[i].id == 10u64 {
+            assert out[i].elapsed_ticks == 10u64
+            saw10 = true
+        }
+    }
+    assert saw10
+
+    // 3. With max_steps == 1 and recurring due wakes every tick, active node 50 must NOT starve.
+    let active50_hits: u64 = 0u64
+    let wake10_hits: u64 = 0u64
+    for t in 31u64..41u64 {
+        let _ = ledger.sleep_until(10u64, t)
+        out.clear()
+        assert ledger.collect_due(t, cli, 1u64, mut out) == 1u64
+        if out[0u64].id == 50u64 { active50_hits += 1u64 }
+        if out[0u64].id == 10u64 { wake10_hits += 1u64 }
+    }
+    assert active50_hits >= 4u64
+    assert wake10_hits >= 4u64
+}
+
+
+priv fn assert_islands_equal(a: AutomationIsland, b: AutomationIsland) {
+    assert a.nodes.len() == b.nodes.len()
+    for i in 0u64..a.nodes.len() {
+        assert a.nodes[i].id == b.nodes[i].id
+        assert a.nodes[i].stored == b.nodes[i].stored
+        assert a.nodes[i].secondary_stored == b.nodes[i].secondary_stored
+        assert a.nodes[i].energy_stored == b.nodes[i].energy_stored
+        assert a.nodes[i].progress_ticks == b.nodes[i].progress_ticks
+    }
+}
+
+priv fn build_charger_island() -> AutomationIsland {
+    let isl: AutomationIsland = AutomationIsland.new(1u64, 1u64, 100u64, true)
+    // Coal-style producer (200,000 FE fuel, 625 FE/t into 10,000 FE internal buffer)
+    // -> Battery (1,000,000 FE cap, 2500 FE/t out) -> Charger Consumer (500,000 FE demand, 2500 FE/t in).
+    isl.upsert_node(island_producer(1u64, DOMAIN_ENERGY, 200_000u64, false, 0u64, 10_000u64, 625u64))
+    isl.upsert_node(island_buffer(2u64, DOMAIN_ENERGY, 50_000u64, 1_000_000u64, 2_500u64))
+    isl.upsert_node(island_consumer(3u64, DOMAIN_ENERGY, 0u64, 500_000u64, 2_500u64))
+    isl.add_edge(IslandEdge { from_id: 1u64, to_id: 2u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 1_000u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.add_edge(IslandEdge { from_id: 2u64, to_id: 3u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 2_500u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.finalize_topology()
+    isl
+}
+
+priv fn build_factory_island() -> AutomationIsland {
+    let isl: AutomationIsland = AutomationIsland.new(2u64, 1u64, 100u64, true)
+    // Generator (50,000 FE fuel, 200 FE/t) -> Battery (20,000 FE)
+    // -> Crusher (cycle 40t, 50 FE/t, 1 ore -> 2 dust, 128 ore input)
+    // -> Furnace (cycle 60t, 40 FE/t, 1 dust -> 1 ingot)
+    // -> Output Buffer (cap 64 ingots) -> Unsupported ExternalBoundary (conservative pause!).
+    isl.upsert_node(island_producer(1u64, DOMAIN_ENERGY, 50_000u64, false, 0u64, 2_000u64, 200u64))
+    isl.upsert_node(island_buffer(2u64, DOMAIN_ENERGY, 5_000u64, 20_000u64, 500u64))
+    isl.upsert_node(IslandNode {
+        id: 3u64,
+        kind: .Processor,
+        flags: NODE_FLAG_ENABLED,
+        domain: DOMAIN_ITEM,
+        stored: 128u64,
+        capacity: 128u64,
+        secondary_stored: 0u64,
+        secondary_capacity: 64u64,
+        energy_stored: 0u64,
+        energy_capacity: 2_000u64,
+        rate_per_tick: 0u64,
+        cycle_ticks: 40u32,
+        progress_ticks: 0u32,
+        in_per_cycle: 1u16,
+        out_per_cycle: 2u16,
+        energy_per_tick: 50u32,
+    })
+    isl.upsert_node(IslandNode {
+        id: 4u64,
+        kind: .Processor,
+        flags: NODE_FLAG_ENABLED,
+        domain: DOMAIN_ITEM,
+        stored: 0u64,
+        capacity: 64u64,
+        secondary_stored: 0u64,
+        secondary_capacity: 64u64,
+        energy_stored: 0u64,
+        energy_capacity: 2_000u64,
+        rate_per_tick: 0u64,
+        cycle_ticks: 60u32,
+        progress_ticks: 0u32,
+        in_per_cycle: 1u16,
+        out_per_cycle: 1u16,
+        energy_per_tick: 40u32,
+    })
+    isl.upsert_node(island_buffer(5u64, DOMAIN_ITEM, 0u64, 64u64, 4u64))
+    isl.upsert_node(island_external_boundary(6u64, DOMAIN_ITEM))
+
+    isl.add_edge(IslandEdge { from_id: 1u64, to_id: 2u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 200u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.add_edge(IslandEdge { from_id: 2u64, to_id: 3u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 100u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.add_edge(IslandEdge { from_id: 2u64, to_id: 4u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 100u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.add_edge(IslandEdge { from_id: 3u64, to_id: 4u64, domain: DOMAIN_ITEM, max_rate_per_tick: 4u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.add_edge(IslandEdge { from_id: 4u64, to_id: 5u64, domain: DOMAIN_ITEM, max_rate_per_tick: 4u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.add_edge(IslandEdge { from_id: 5u64, to_id: 6u64, domain: DOMAIN_ITEM, max_rate_per_tick: 4u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.finalize_topology()
+    isl
+}
+
+test "v2 world_clock binary codec, freeze/step, and zero retroactive credit" {
+    let ep: u64 = derive_world_epoch(123_456u64, 1_700_000_000i64, 7u64)
+    assert ep != 0u64
+    let clk: WorldSimClock = WorldSimClock.new(ep)
+    assert clk.advance(false) == 0u64
+    assert clk.advance(true) == 1u64
+    assert clk.advance(true) == 2u64
+    assert clk.next_settlement_seq() == 1u64
+
+    let buf: [u8; 32] = [0u8; 32]
+    assert encode_world_clock(mut buf, clk)
+    let .Some(dec) = decode_world_clock(buf) else { assert false; return }
+    assert dec == clk
+
+    // Corruption rejected.
+    buf[0u64] = 0u8
+    assert decode_world_clock(buf) is .None
+
+    // Zero retroactive credit invariants.
+    let clk2: WorldSimClock = WorldSimClock { world_epoch: ep, world_sim_tick: 10_000u64, settlement_seq: 5u64 }
+    assert compute_bounded_offscreen_delta(clk2, ep, 0u64, true, 50_000u64) == 0u64
+    assert compute_bounded_offscreen_delta(clk2, ep, 500u64, false, 50_000u64) == 0u64
+    assert compute_bounded_offscreen_delta(clk2, ep + 1u64, 500u64, true, 50_000u64) == 0u64
+    assert compute_bounded_offscreen_delta(clk2, ep, 10_000u64, true, 50_000u64) == 0u64
+    assert compute_bounded_offscreen_delta(clk2, ep, 9_000u64, true, 500u64) == 500u64
+    assert compute_bounded_offscreen_delta(clk2, ep, 9_000u64, true, 0u64) == 1_000u64
+}
+
+test "v2 oracle equivalence: closed generator -> battery -> charger (exact parity + >100x fewer steps)" {
+    let fast: AutomationIsland = build_charger_island()
+    let oracle: AutomationIsland = build_charger_island()
+
+    let res: IslandSettleResult = fast.advance_exact(5_000u64, 0u32)
+    assert res.completed
+    assert res.simulated_ticks == 5_000u64
+    assert res.stalled
+    // Must collapse 5,000 ticks into < 50 solver steps.
+    assert res.events_executed < 50u32
+
+    for _ in 0u64..5_000u64 {
+        let _ = oracle.step_one_tick()
+    }
+    assert_islands_equal(fast, oracle)
+    // Exact energy conservation: 200,000 fuel + 50,000 initial battery = 250,000 FE delivered to charger!
+    assert fast.nodes[2u64].stored == 250_000u64
+    assert fast.nodes[0u64].stored == 0u64
+    assert fast.nodes[1u64].stored == 0u64
+}
+
+test "v2 oracle equivalence: multi-stage factory with backpressure and ExternalBoundary (12,000 ticks = 10 min)" {
+    let fast: AutomationIsland = build_factory_island()
+    let oracle: AutomationIsland = build_factory_island()
+
+    let res: IslandSettleResult = fast.advance_exact(12_000u64, 0u32)
+    assert res.completed
+    assert res.simulated_ticks == 12_000u64
+    // Must run far fewer steps than 12,000 native ticks.
+    assert res.events_executed < 600u32
+
+    for _ in 0u64..12_000u64 {
+        let _ = oracle.step_one_tick()
+    }
+    assert_islands_equal(fast, oracle)
+    // ExternalBoundary must never fabricate or drain items.
+    assert fast.nodes[5u64].stored == 0u64
+    // Output buffer received ingots and respected its 64-item cap.
+    assert fast.nodes[4u64].stored > 0u64 && fast.nodes[4u64].stored <= 64u64
+}
+
+priv fn build_contention_island() -> AutomationIsland {
+    let isl: AutomationIsland = AutomationIsland.new(3u64, 1u64, 10u64, true)
+    isl.upsert_node(island_producer(1u64, DOMAIN_ENERGY, 10_000u64, false, 0u64, 500u64, 100u64))
+    isl.upsert_node(island_buffer(2u64, DOMAIN_ENERGY, 950u64, 1_000u64, 200u64))
+    isl.upsert_node(island_consumer(3u64, DOMAIN_ENERGY, 0u64, 4_000u64, 100u64))
+    isl.upsert_node(island_consumer(4u64, DOMAIN_ENERGY, 0u64, 4_000u64, 100u64))
+    isl.add_edge(IslandEdge { from_id: 1u64, to_id: 2u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 100u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.add_edge(IslandEdge { from_id: 2u64, to_id: 3u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 100u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.add_edge(IslandEdge { from_id: 2u64, to_id: 4u64, domain: DOMAIN_ENERGY, max_rate_per_tick: 100u64, from_port_gen: 1u64, to_port_gen: 1u64 })
+    isl.finalize_topology()
+    isl
+}
+
+test "v2 oracle equivalence: nearly-full boundary trap, multi-consumer contention, and resumable budgeted settle" {
+    // Classic boundary trap: Buffer starts at 950/1000 (within margin_in=100 of cap),
+    // Producer feeds 100/t, two Consumers contend for 100/t and 100/t.
+    let fast: AutomationIsland = build_contention_island()
+    let oracle: AutomationIsland = build_contention_island()
+
+    // Settle fast incrementally with tight budget (max_events = 3) across multiple calls.
+    let clk: WorldSimClock = WorldSimClock { world_epoch: 1u64, world_sim_tick: 510u64, settlement_seq: 1u64 }
+    let rounds: u64 = 0u64
+    while fast.last_settled_world_tick < 510u64 {
+        let r: IslandSettleResult = fast.settle(clk, 1u64, 0u64, 3u32)
+        rounds += 1u64
+        assert rounds < 50u64
+        if r.completed { break }
+    }
+    assert fast.last_settled_world_tick == 510u64
+
+    for _ in 0u64..500u64 {
+        let _ = oracle.step_one_tick()
+    }
+    assert_islands_equal(fast, oracle)
+}
+
+test "v2 scale: 10-hour (720,000 tick) dormant factory collapses in O(constraint changes) and 200 islands settle cleanly" {
+    let f: AutomationIsland = build_factory_island()
+    let r: IslandSettleResult = f.advance_exact(720_000u64, 0u32)
+    assert r.completed
+    assert r.simulated_ticks == 720_000u64
+    assert r.stalled
+    // 720,000 ticks resolved in < 600 steps (>1,200x reduction)!
+    assert r.events_executed < 600u32
+
+    let total_delivered: u64 = 0u64
+    for i in 0u64..200u64 {
+        let ch: AutomationIsland = build_charger_island()
+        ch.island_id = i + 1u64
+        let cr: IslandSettleResult = ch.advance_exact(72_000u64, 0u32)
+        assert cr.completed && cr.stalled && cr.events_executed < 50u32
+        total_delivered += ch.nodes[2u64].stored
+    }
+    assert total_delivered == 200u64 * 250_000u64
+}

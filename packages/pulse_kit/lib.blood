@@ -1,0 +1,242 @@
+namespace pulse_kit
+
+// Drop-in Marrow v0.3.25 host adapter for tech, factory, farm, and logistics mods.
+//
+// Wraps `pulse_core.GovernorClient` + `SimTickLedger` with Marrow's `service_bus`,
+// `WorldRead.server_tick_state`, `WorldRead.is_loaded`, and `WorldRead.player_tracks_chunk`
+// so consuming mods need only 3 calls (`init`, `sync_chunks`, `step_clock_and_ledger`) to get:
+//   - Monotonic simulation clock gated by `ServerTickState.runs_normally` (`/tick freeze` + `/tick step` safe)
+//   - Zero-cost sleep/wake & O(1) unloaded machine catch-up
+//   - Automatic cooperation with `pulse-governor` when installed (zero overhead when absent)
+//   - Player-observed vs unobserved loaded-chunk differentiation (`player_tracks_chunk`)
+
+/// Checks whether any online player in `players` is currently tracking `chunk`.
+pub fn is_chunk_observed(chunk: pulse_core.ChunkKey, players: [u32]) -> bool needs { marrow.WorldRead } {
+    for i in 0u64..players.len() {
+        if marrow.WorldRead.player_tracks_chunk(players[i], chunk.dim, chunk.cx, chunk.cz) {
+            return true
+        }
+    }
+    false
+}
+
+/// Reusable server-side bridge between a mod's `SimTickLedger` and Marrow's host / TPS governor.
+pub struct GovernorBridge {
+    pub client: pulse_core.GovernorClient
+    /// Whether the server simulation clock ran normally on the most recent `tick_sync`.
+    pub last_runs_normally: bool
+    priv svc_hash: u64
+    priv topic_hash: u64
+    priv subscribed: bool
+    priv player_buf: Vec<u32>
+}
+
+pub fn GovernorBridge.new() -> GovernorBridge {
+    GovernorBridge {
+        client: pulse_core.GovernorClient.new(),
+        last_runs_normally: true,
+        svc_hash: marrow.service_hash(pulse_core.GOVERNOR_SERVICE_NAME),
+        topic_hash: marrow.service_hash(pulse_core.GOVERNOR_TOPIC_NAME),
+        subscribed: false,
+        player_buf: Vec.with_capacity<u32>(64u64),
+    }
+}
+
+/// Subscribes to `blood_marrow.tps_governor.pressure.v1` broadcasts (safe no-op if governor absent).
+/// Consuming mods that want push updates should declare `has_services: true` in `marrow.blood`
+/// and forward `GOVERNOR_TOPIC_NAME` calls in `on_service_call` to `on_pressure_broadcast`.
+pub fn GovernorBridge.init(mut b: GovernorBridge) needs { marrow.Core } {
+    if !b.subscribed {
+        b.subscribed = marrow.Core.service_subscribe(b.topic_hash, true)
+    }
+}
+
+/// Handles an incoming `service_emit` broadcast payload on `GOVERNOR_TOPIC_NAME`.
+pub fn GovernorBridge.on_pressure_broadcast(mut b: GovernorBridge, payload: [u8], now_tick: u64) -> bool {
+    let .Some(st) = pulse_core.decode_status_resp(payload) else { return false }
+    b.client.apply_status(st, now_tick)
+    true
+}
+
+/// Polls `pulse-governor` when due (auto-backing off when absent) and always synchronizes
+/// `last_runs_normally` + `GOV_FLAG_FROZEN` / `GOV_FLAG_SPRINTING` from `WorldRead.server_tick_state`.
+pub fn GovernorBridge.tick_sync(mut b: GovernorBridge, now_tick: u64) needs { marrow.Core, marrow.WorldRead } {
+    if b.client.should_poll_status(now_tick) {
+        let req: [u8; 4] = [0u8; 4]
+        let resp: [u8; 24] = [0u8; 24]
+        let _ = pulse_core.encode_status_req(mut req)
+        let n: i64 = marrow.Core.service_call(b.svc_hash, pulse_core.OP_QUERY_STATUS, req, mut resp)
+        if n >= pulse_core.STATUS_RESP_BYTES.to_i64() {
+            if pulse_core.decode_status_resp(resp) is .Some(st) {
+                b.client.apply_status(st, now_tick)
+            } else {
+                b.client.note_absent(now_tick)
+            }
+        } else {
+            b.client.note_absent(now_tick)
+        }
+    }
+
+    // Always honor live server `/tick freeze`, `/tick step`, and `/tick sprint`, even standalone.
+    if marrow.WorldRead.server_tick_state() is .Some(ts) {
+        b.last_runs_normally = ts.runs_normally
+        let flags: u8 = 0u8
+        if ts.frozen && !ts.stepping && !ts.runs_normally {
+            flags |= pulse_core.GOV_FLAG_FROZEN
+        }
+        if ts.sprinting {
+            flags |= pulse_core.GOV_FLAG_SPRINTING
+        }
+        b.client.status.flags = flags
+    } else {
+        // Fail closed when `server_tick_state()` is absent (e.g. terminal `/stop` tick).
+        b.last_runs_normally = false
+    }
+}
+
+/// Returns the cached or freshly queried `ChunkPolicy` for `chunk`.
+pub fn GovernorBridge.chunk_policy(
+    mut b: GovernorBridge,
+    chunk: pulse_core.ChunkKey,
+    now_tick: u64,
+) -> pulse_core.ChunkPolicy needs { marrow.Core } {
+    if b.client.cached_chunk(chunk, now_tick) is .Some(pol) {
+        return pol
+    }
+    let req: [u8; 16] = [0u8; 16]
+    let resp: [u8; 16] = [0u8; 16]
+    let _ = pulse_core.encode_chunk_req(mut req, chunk)
+    let n: i64 = marrow.Core.service_call(b.svc_hash, pulse_core.OP_QUERY_CHUNK, req, mut resp)
+    if n >= pulse_core.CHUNK_RESP_BYTES.to_i64() {
+        if pulse_core.decode_chunk_resp(resp) is .Some(pol) {
+            b.client.put_chunk(chunk, pol, now_tick)
+            return pol
+        }
+    }
+    let fallback: pulse_core.ChunkPolicy = b.client.effective_chunk_policy(chunk, now_tick)
+    b.client.put_chunk(chunk, fallback, now_tick)
+    fallback
+}
+
+/// Cooperatively reports mod simulation workload for `chunk` to `pulse-governor`.
+/// Returns `true` only when the governor acknowledges `STATUS_OK`.
+pub fn GovernorBridge.report_load(
+    b: GovernorBridge,
+    chunk: pulse_core.ChunkKey,
+    work_units: u32,
+) -> bool needs { marrow.Core } {
+    if !b.client.governor_present || work_units == 0u32 {
+        return false
+    }
+    let req: [u8; 20] = [0u8; 20]
+    let ack: [u8; 4] = [0u8; 4]
+    let _ = pulse_core.encode_load_report(mut req, pulse_core.LoadReport { chunk, work_units })
+    let n: i64 = marrow.Core.service_call(b.svc_hash, pulse_core.OP_REPORT_LOAD, req, mut ack)
+    n >= pulse_core.HDR_BYTES.to_i64()
+        && wire.get_u16_le(ack, 0u64) == pulse_core.GOVERNOR_PROTO_VERSION
+        && wire.get_u16_le(ack, 2u64) == pulse_core.STATUS_OK
+}
+
+/// Refreshes `player_buf` without any arbitrary low player-count ceiling (grows cleanly to SDK max 1024).
+priv fn refresh_players(mut b: GovernorBridge) -> u64 needs { marrow.WorldRead } {
+    if b.player_buf.len() < 64u64 {
+        b.player_buf.reserve(64u64 - b.player_buf.len())
+        while b.player_buf.len() < 64u64 {
+            b.player_buf.push(0u32)
+        }
+    }
+    let written: u64 = marrow.WorldRead.player_list(mut b.player_buf.view_of_mut()).to_u64()
+    if written >= b.player_buf.len() && b.player_buf.len() < 1024u64 {
+        let target: u64 = 1024u64
+        b.player_buf.reserve(target - b.player_buf.len())
+        while b.player_buf.len() < target {
+            b.player_buf.push(0u32)
+        }
+        return marrow.WorldRead.player_list(mut b.player_buf.view_of_mut()).to_u64()
+    }
+    written
+}
+
+/// Refreshes loaded and player-tracked visibility for `chunks` in `ledger`, and prefetches
+/// per-chunk `ChunkPolicy` entries when the governor is under pressure.
+/// Call after `tick_sync` so `client.governor_present` and `pressure_level` are up to date.
+pub fn GovernorBridge.sync_chunks(
+    mut b: GovernorBridge,
+    mut ledger: pulse_core.SimTickLedger,
+    chunks: [pulse_core.ChunkKey],
+    now_tick: u64,
+) needs { marrow.Core, marrow.WorldRead } {
+    let p_count: u64 = refresh_players(mut b)
+    let p_view: [u32] = b.player_buf.view_of()[0u64..std.num.min(p_count, b.player_buf.len())]
+    for i in 0u64..chunks.len() {
+        let ck: pulse_core.ChunkKey = chunks[i]
+        let loaded: bool = marrow.WorldRead.is_loaded(ck.dim, ck.cx, ck.cz)
+        let vis: pulse_core.ChunkVisibility = if !loaded {
+            .Unloaded
+        } else if is_chunk_observed(ck, p_view) {
+            .LoadedObserved
+        } else {
+            .LoadedUnobserved
+        }
+        ledger.set_chunk_visibility(ck, vis, now_tick)
+        if b.client.governor_present && b.client.status.pressure_level > pulse_core.PRESSURE_GREEN {
+            let _ = b.chunk_policy(ck, now_tick)
+        }
+    }
+}
+
+/// Recommended one-liner for `on_server_tick()`:
+/// 1. Syncs governor status & `WorldRead.server_tick_state`.
+/// 2. Advances `ledger.sim_tick` ONLY when `runs_normally` is `true` (`/tick freeze` never banks free ticks; `/tick step` advances by 1).
+/// 3. Scales `base_max_steps` safely (never rounding a positive budget down to `0` / uncapped).
+/// 4. Collects due `SimStep`s into `out`.
+pub fn GovernorBridge.step_clock_and_ledger(
+    mut b: GovernorBridge,
+    mut ledger: pulse_core.SimTickLedger,
+    base_max_steps: u64,
+    min_steps: u64,
+    mut out: Vec<pulse_core.SimStep>,
+) -> u64 needs { marrow.Core, marrow.WorldRead } {
+    b.tick_sync(ledger.sim_tick)
+    let sim_tick: u64 = ledger.advance_clock(b.last_runs_normally)
+    if !b.last_runs_normally {
+        return 0u64
+    }
+    let eff_budget: u64 = if base_max_steps == 0u64 {
+        0u64
+    } else {
+        pulse_core.scale_budget(base_max_steps, b.client.status.budget_scale_q8, min_steps)
+    }
+    ledger.collect_due(sim_tick, b.client, eff_budget, mut out)
+}
+
+/// Lower-level variant when caller manages its own monotonic simulation clock `sim_tick`.
+pub fn GovernorBridge.step_ledger(
+    mut b: GovernorBridge,
+    mut ledger: pulse_core.SimTickLedger,
+    sim_tick: u64,
+    base_max_steps: u64,
+    min_steps: u64,
+    mut out: Vec<pulse_core.SimStep>,
+) -> u64 needs { marrow.Core, marrow.WorldRead } {
+    b.tick_sync(sim_tick)
+    if !b.last_runs_normally {
+        return 0u64
+    }
+    let eff_budget: u64 = if base_max_steps == 0u64 {
+        0u64
+    } else {
+        pulse_core.scale_budget(base_max_steps, b.client.status.budget_scale_q8, min_steps)
+    }
+    ledger.collect_due(sim_tick, b.client, eff_budget, mut out)
+}
+
+/// Performs an immediate O(1) catch-up for `id` on `ledger.sim_tick` (respects `/tick freeze`).
+pub fn GovernorBridge.catchup_node(
+    b: GovernorBridge,
+    mut ledger: pulse_core.SimTickLedger,
+    id: u64,
+    sim_tick: u64,
+) -> Option<pulse_core.SimStep> {
+    ledger.catchup_node(id, sim_tick, b.client)
+}

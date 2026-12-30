@@ -1,0 +1,730 @@
+namespace pulse
+// Reproducibly exported from canonical `packages/pulse_core/ledger.blood` (MIT License).
+// Copyright (c) 2026 FloorIsGround. Do not edit by hand; re-run `tools/export-standalone.sh`.
+
+// Turnkey pure-Blood simulated-tick ledger for tech, factory, farm, and logistics mods.
+//
+// Design guarantees:
+//   - Monotonic simulation clock (`sim_tick`) gated by server `runs_normally` (`/tick freeze`
+//     never grants free production on thaw; `/tick step` advances by exactly 1).
+//   - O(active) per-tick traversal via a dedicated `active_ids` dense list: sleeping and
+//     unloaded-parked machines cost zero CPU per tick.
+//   - O(nodes in chunk) chunk wake/reload via `chunk_nodes` index: sleeping machines whose
+//     wake time passes while unloaded park in `.ParkedUnloaded` and recover automatically on reload.
+//   - Starvation-free budgeted stepping: UI-pinned nodes always step, wakes and active nodes
+//     share bounded budgets fairly, and overdue coarse-stride nodes bypass phase-lock starvation.
+//   - Zero arbitrary node or chunk ceilings.
+
+/// Lifecycle state of one simulated node inside `SimTickLedger`.
+@derive(Copy, Eq)
+pub enum NodeState {
+    /// Actively participating in periodic/coarse ticks (stored in `active_ids`).
+    Active,
+    /// Sleeping in `WakeScheduler` until its scheduled wake tick or an external event.
+    Sleeping,
+    /// Wake time passed (or paused) while its chunk was `.Unloaded`; wakes automatically on chunk load.
+    ParkedUnloaded,
+}
+
+/// Visibility state of a chunk for simulated-tick scheduling (makes invalid unloaded+observed unrepresentable).
+@derive(Copy, Eq)
+pub enum ChunkVisibility {
+    /// Chunk is not loaded on the server.
+    Unloaded,
+    /// Chunk is loaded (e.g. spawn/chunkloader/border), but no player client is currently tracking it.
+    LoadedUnobserved,
+    /// Chunk is loaded and actively tracked by at least one online player.
+    LoadedObserved,
+}
+
+/// One due simulation step emitted by `SimTickLedger.collect_due` or `catchup_node`.
+@derive(Copy, Eq)
+pub struct SimStep {
+    /// Caller-owned machine, network, or virtual-actor identifier.
+    pub id: u64
+    /// Chunk containing this node.
+    pub chunk: ChunkKey
+    /// Exact simulation ticks elapsed since this node's previous step (`0` on same-tick wake).
+    pub elapsed_ticks: u64
+    /// Effective coarse stride active for this node's chunk (`1` = full 20 Hz).
+    pub stride: u8
+    /// Effective Q8 work-budget scale (`256` = 1.0x).
+    pub budget_scale_q8: u16
+    /// Whether the node's chunk is currently loaded on the server.
+    pub loaded: bool
+    /// Whether at least one player is actively tracking the node's chunk.
+    pub observed: bool
+}
+
+@derive(Copy, Eq)
+priv struct LedgerNode {
+    priv id: u64
+    priv chunk: ChunkKey
+    priv pos_hash: u64
+    priv last_sim_tick: u64
+    priv state: NodeState
+    priv ui_pinned: bool
+    priv headless_unloaded: bool
+}
+
+/// Pure-Blood simulated-tick engine for machines, networks, and virtual actors.
+pub struct SimTickLedger {
+    /// Monotonic simulation tick counter (advances only when server `runs_normally`).
+    pub sim_tick: u64
+    priv nodes: Vec<LedgerNode>
+    priv index_by_id: Map<u64, u64>
+    /// Dense list of currently `.Active` node IDs (O(active) tick scan, zero sleeper overhead).
+    priv active_ids: Vec<u64>
+    priv active_pos: Map<u64, u64>
+    /// Dense list of currently `ui_pinned` node IDs (always stepped before general budget).
+    priv pinned_ids: Vec<u64>
+    priv pinned_pos: Map<u64, u64>
+    /// Per-chunk node membership index for O(nodes in chunk) chunk load/unload transitions.
+    priv chunk_nodes: Map<ChunkKey, Vec<u64>>
+    priv chunk_vis: Map<ChunkKey, ChunkVisibility>
+    priv wake: WakeScheduler
+    priv round_robin_cursor: u64
+    priv prefer_active_next: bool
+}
+
+pub fn SimTickLedger.new() -> SimTickLedger {
+    SimTickLedger {
+        sim_tick: 0u64,
+        nodes: Vec.new<LedgerNode>(),
+        index_by_id: Map.new<u64, u64>(),
+        active_ids: Vec.new<u64>(),
+        active_pos: Map.new<u64, u64>(),
+        pinned_ids: Vec.new<u64>(),
+        pinned_pos: Map.new<u64, u64>(),
+        chunk_nodes: Map.new<ChunkKey, Vec<u64>>(),
+        chunk_vis: Map.new<ChunkKey, ChunkVisibility>(),
+        wake: WakeScheduler.new(),
+        round_robin_cursor: 0u64,
+        prefer_active_next: false,
+    }
+}
+
+/// Advances the monotonic simulation clock by `1` when `runs_normally` is `true`
+/// (handles `/tick freeze` and `/tick step` natively without granting free production on thaw).
+/// Returns the current `sim_tick`.
+@budget(max_heap_allocs: 0)
+pub fn SimTickLedger.advance_clock(mut l: SimTickLedger, runs_normally: bool) -> u64 {
+    if runs_normally {
+        l.sim_tick += 1u64
+    }
+    l.sim_tick
+}
+
+/// Total registered nodes (active + sleeping + parked).
+@budget(max_heap_allocs: 0)
+pub fn SimTickLedger.len(l: SimTickLedger) -> u64 {
+    l.nodes.len()
+}
+
+/// Number of currently active (non-sleeping, non-parked) nodes.
+@budget(max_heap_allocs: 0)
+pub fn SimTickLedger.active_count(l: SimTickLedger) -> u64 {
+    l.active_ids.len()
+}
+
+/// Number of nodes currently asleep in the wake min-heap.
+@budget(max_heap_allocs: 0)
+pub fn SimTickLedger.sleeping_count(l: SimTickLedger) -> u64 {
+    l.wake.len()
+}
+
+/// Returns `true` if `id` is registered in `l`.
+@budget(max_heap_allocs: 0)
+pub fn SimTickLedger.contains(l: SimTickLedger, id: u64) -> bool {
+    l.index_by_id.contains(id)
+}
+
+priv fn node_idx(l: SimTickLedger, id: u64) -> Option<u64> {
+    try {
+        .Some(l.index_by_id.get(id)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn visibility_of(l: SimTickLedger, chunk: ChunkKey) -> ChunkVisibility {
+    try {
+        l.chunk_vis.get(chunk)?
+    } catch {
+        std.NotFound { .. } => .LoadedObserved,
+    }
+}
+
+priv fn active_add(mut l: SimTickLedger, id: u64) {
+    if l.active_pos.contains(id) {
+        return
+    }
+    let pos: u64 = l.active_ids.len()
+    l.active_ids.push(id)
+    let _ = l.active_pos.insert(id, pos)
+}
+
+priv fn active_remove(mut l: SimTickLedger, id: u64) {
+    let pos: u64 = try {
+        l.active_pos.get(id)?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    let _ = l.active_pos.remove(id)
+    let last_idx: u64 = l.active_ids.len() - 1u64
+    if pos != last_idx {
+        let moved_id: u64 = l.active_ids[last_idx]
+        l.active_ids[pos] = moved_id
+        let _ = l.active_pos.insert(moved_id, pos)
+    }
+    let _ = try { l.active_ids.pop()? } catch { std.NotFound { .. } => 0u64 }
+    if l.active_ids.is_empty() {
+        l.round_robin_cursor = 0u64
+    } else if pos < l.round_robin_cursor {
+        // Keep cursor pointing at the next unvisited slot after shifting.
+        l.round_robin_cursor -= 1u64
+    } else if l.round_robin_cursor >= l.active_ids.len() {
+        l.round_robin_cursor = 0u64
+    }
+}
+
+priv fn pinned_add(mut l: SimTickLedger, id: u64) {
+    if l.pinned_pos.contains(id) {
+        return
+    }
+    let pos: u64 = l.pinned_ids.len()
+    l.pinned_ids.push(id)
+    let _ = l.pinned_pos.insert(id, pos)
+}
+
+priv fn pinned_remove(mut l: SimTickLedger, id: u64) {
+    let pos: u64 = try {
+        l.pinned_pos.get(id)?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    let _ = l.pinned_pos.remove(id)
+    let last_idx: u64 = l.pinned_ids.len() - 1u64
+    if pos != last_idx {
+        let moved_id: u64 = l.pinned_ids[last_idx]
+        l.pinned_ids[pos] = moved_id
+        let _ = l.pinned_pos.insert(moved_id, pos)
+    }
+    let _ = try { l.pinned_ids.pop()? } catch { std.NotFound { .. } => 0u64 }
+}
+
+priv fn chunk_index_add(mut l: SimTickLedger, chunk: ChunkKey, id: u64) {
+    let list: Vec<u64> = try {
+        l.chunk_nodes.get(chunk)?
+    } catch {
+        std.NotFound { .. } => Vec.new<u64>(),
+    }
+    list.push(id)
+    let _ = l.chunk_nodes.insert(chunk, move list)
+}
+
+priv fn chunk_index_remove(mut l: SimTickLedger, chunk: ChunkKey, id: u64) {
+    let list: Vec<u64> = try {
+        l.chunk_nodes.get(chunk)?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..list.len() {
+        if list[i] == id {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(pos) {
+        let last: u64 = list.len() - 1u64
+        if pos != last {
+            list[pos] = list[last]
+        }
+        let _ = try { list.pop()? } catch { std.NotFound { .. } => 0u64 }
+    }
+    if list.is_empty() {
+        let _ = l.chunk_nodes.remove(chunk)
+        let _ = l.chunk_vis.remove(chunk)
+    } else {
+        let _ = l.chunk_nodes.insert(chunk, move list)
+    }
+}
+
+/// Registers a node (or updates its chunk, phase, and headless policy if already present).
+/// Moving a sleeping node to a new chunk updates both the chunk index and its wake schedule.
+pub fn SimTickLedger.register(
+    mut l: SimTickLedger,
+    id: u64,
+    chunk: ChunkKey,
+    pos_hash: u64,
+    now_tick: u64,
+    headless_unloaded: bool,
+) {
+    if now_tick > l.sim_tick {
+        l.sim_tick = now_tick
+    }
+    if node_idx(l, id) is .Some(idx) {
+        let old_chunk: ChunkKey = l.nodes[idx].chunk
+        l.nodes[idx].pos_hash = pos_hash
+        l.nodes[idx].headless_unloaded = headless_unloaded
+        if old_chunk != chunk {
+            chunk_index_remove(mut l, old_chunk, id)
+            chunk_index_add(mut l, chunk, id)
+            l.nodes[idx].chunk = chunk
+            if l.nodes[idx].state == .Sleeping {
+                let _ = l.wake.update_chunk(id, chunk)
+            }
+        }
+        let vis: ChunkVisibility = visibility_of(l, chunk)
+        if l.nodes[idx].state == .Active && vis == .Unloaded && !headless_unloaded {
+            l.nodes[idx].state = .ParkedUnloaded
+            active_remove(mut l, id)
+        } else if l.nodes[idx].state == .ParkedUnloaded && (vis != .Unloaded || headless_unloaded) {
+            l.nodes[idx].state = .Active
+            active_add(mut l, id)
+        }
+        return
+    }
+    let vis: ChunkVisibility = visibility_of(l, chunk)
+    let init_state: NodeState = if vis == .Unloaded && !headless_unloaded {
+        .ParkedUnloaded
+    } else {
+        .Active
+    }
+    let idx: u64 = l.nodes.len()
+    l.nodes.push(LedgerNode {
+        id,
+        chunk,
+        pos_hash,
+        last_sim_tick: now_tick,
+        state: init_state,
+        ui_pinned: false,
+        headless_unloaded,
+    })
+    let _ = l.index_by_id.insert(id, idx)
+    chunk_index_add(mut l, chunk, id)
+    if init_state == .Active {
+        active_add(mut l, id)
+    }
+}
+
+/// Unregisters `id` in O(1) via swap-remove, cleaning up active, pinned, wake, and chunk indexes.
+pub fn SimTickLedger.unregister(mut l: SimTickLedger, id: u64) -> bool {
+    let .Some(idx) = node_idx(l, id) else { return false }
+    let old_chunk: ChunkKey = l.nodes[idx].chunk
+    let _ = l.wake.cancel(id)
+    active_remove(mut l, id)
+    pinned_remove(mut l, id)
+    chunk_index_remove(mut l, old_chunk, id)
+    let _ = l.index_by_id.remove(id)
+    let last_idx: u64 = l.nodes.len() - 1u64
+    if idx != last_idx {
+        let moved: LedgerNode = l.nodes[last_idx]
+        l.nodes[idx] = moved
+        let _ = l.index_by_id.insert(moved.id, idx)
+    }
+    let popped: bool = try {
+        let _ = l.nodes.pop()?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    popped
+}
+
+/// Pins or unpins `id` at full 1x cadence (e.g. while a player has its menu/screen open).
+/// Pinned nodes always execute ahead of general per-tick budgets and never sleep.
+pub fn SimTickLedger.set_ui_pinned(mut l: SimTickLedger, id: u64, pinned: bool, now_tick: u64) -> bool {
+    let .Some(idx) = node_idx(l, id) else { return false }
+    l.nodes[idx].ui_pinned = pinned
+    if pinned {
+        pinned_add(mut l, id)
+        if l.nodes[idx].state != .Active {
+            l.nodes[idx].state = .Active
+            let _ = l.wake.cancel(id)
+            active_add(mut l, id)
+        }
+    } else {
+        pinned_remove(mut l, id)
+        let vis: ChunkVisibility = visibility_of(l, l.nodes[idx].chunk)
+        if l.nodes[idx].state == .Active && vis == .Unloaded && !l.nodes[idx].headless_unloaded {
+            l.nodes[idx].state = .ParkedUnloaded
+            active_remove(mut l, id)
+        }
+    }
+    let _ = now_tick
+    true
+}
+
+/// Puts `id` to sleep until `wake_tick` (zero per-tick polling cost in between).
+/// If `ui_pinned` is true, keeps the node active so open UIs stay responsive.
+pub fn SimTickLedger.sleep_until(mut l: SimTickLedger, id: u64, wake_tick: u64) -> bool {
+    let .Some(idx) = node_idx(l, id) else { return false }
+    if l.nodes[idx].ui_pinned {
+        return false
+    }
+    l.nodes[idx].state = .Sleeping
+    active_remove(mut l, id)
+    l.wake.schedule(id, wake_tick, l.nodes[idx].chunk)
+    true
+}
+
+/// Wakes a sleeping or parked node immediately (e.g. on `PortIo`, `BlockInteract`, or neighbor edit).
+pub fn SimTickLedger.wake_now(mut l: SimTickLedger, id: u64, now_tick: u64) -> bool {
+    let .Some(idx) = node_idx(l, id) else { return false }
+    if l.nodes[idx].state == .Sleeping || l.nodes[idx].state == .ParkedUnloaded {
+        l.nodes[idx].state = .Active
+        let _ = l.wake.cancel(id)
+        active_add(mut l, id)
+        let _ = now_tick
+        return true
+    }
+    false
+}
+
+/// Updates the visibility state of `chunk` (`Unloaded`, `LoadedUnobserved`, or `LoadedObserved`).
+/// - Transitioning to `.Unloaded` moves non-headless, non-pinned active nodes into `.ParkedUnloaded`
+///   so they cost zero CPU while unloaded.
+/// - Transitioning `.Unloaded -> Loaded*` automatically activates all `.ParkedUnloaded` nodes and
+///   wakes any overdue `.Sleeping` nodes in `chunk` in O(nodes in chunk).
+pub fn SimTickLedger.set_chunk_visibility(
+    mut l: SimTickLedger,
+    chunk: ChunkKey,
+    vis: ChunkVisibility,
+    now_tick: u64,
+) {
+    let prev: ChunkVisibility = visibility_of(l, chunk)
+    // `.LoadedObserved` is the implicit default: remove from `chunk_vis` so normal chunks
+    // and empty reloaded chunks never retain stale `.Unloaded` entries or leak map space.
+    if vis == .LoadedObserved {
+        let _ = l.chunk_vis.remove(chunk)
+    } else {
+        let _ = l.chunk_vis.insert(chunk, vis)
+    }
+    let member_ids: Vec<u64> = try {
+        l.chunk_nodes.get(chunk)?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    if vis == .Unloaded {
+        for i in 0u64..member_ids.len() {
+            let nid: u64 = member_ids[i]
+            let .Some(idx) = node_idx(l, nid) else { continue }
+            if l.nodes[idx].state == .Active && !l.nodes[idx].headless_unloaded && !l.nodes[idx].ui_pinned {
+                l.nodes[idx].state = .ParkedUnloaded
+                active_remove(mut l, nid)
+            }
+        }
+    } else if prev == .Unloaded {
+        for i in 0u64..member_ids.len() {
+            let nid: u64 = member_ids[i]
+            let .Some(idx) = node_idx(l, nid) else { continue }
+            if l.nodes[idx].state == .ParkedUnloaded {
+                l.nodes[idx].state = .Active
+                active_add(mut l, nid)
+            } else if l.nodes[idx].state == .Sleeping {
+                // Pull forward only sleepers in this chunk whose wake tick already passed or is now.
+                if l.wake.wake_tick_of(nid) is .Some(wt) && wt <= now_tick {
+                    let _ = l.wake.cancel(nid)
+                    l.nodes[idx].state = .Active
+                    active_add(mut l, nid)
+                }
+            }
+        }
+    }
+}
+
+/// Wakes every sleeping or parked node belonging to `chunk` in O(nodes in chunk).
+pub fn SimTickLedger.wake_chunk(mut l: SimTickLedger, chunk: ChunkKey, now_tick: u64) -> u64 {
+    let member_ids: Vec<u64> = try {
+        l.chunk_nodes.get(chunk)?
+    } catch {
+        std.NotFound { .. } => return 0u64,
+    }
+    let woken: u64 = 0u64
+    for i in 0u64..member_ids.len() {
+        if l.wake_now(member_ids[i], now_tick) {
+            woken += 1u64
+        }
+    }
+    woken
+}
+
+/// Immediately computes and commits an O(1) catch-up step for `id` on `now_tick`
+/// (ideal right before rendering a container screen or serving a `PortIo` request).
+/// Respects `/tick freeze` (`GOV_FLAG_FROZEN` returns `elapsed_ticks = 0`) and never
+/// rewinds `last_sim_tick` if called with an older timestamp.
+pub fn SimTickLedger.catchup_node(
+    mut l: SimTickLedger,
+    id: u64,
+    now_tick: u64,
+    client: GovernorClient,
+) -> Option<SimStep> {
+    let .Some(idx) = node_idx(l, id) else { return .None }
+    let node: LedgerNode = l.nodes[idx]
+    let vis: ChunkVisibility = visibility_of(l, node.chunk)
+    let pol: ChunkPolicy = client.effective_chunk_policy(node.chunk, now_tick)
+    if (client.status.flags & GOV_FLAG_FROZEN) != 0u8 {
+        return .Some(SimStep {
+            id: node.id,
+            chunk: node.chunk,
+            elapsed_ticks: 0u64,
+            stride: 1u8,
+            budget_scale_q8: pol.budget_scale_q8,
+            loaded: vis != .Unloaded,
+            observed: vis == .LoadedObserved,
+        })
+    }
+    let elapsed: u64 = if now_tick > node.last_sim_tick {
+        l.nodes[idx].last_sim_tick = now_tick
+        if now_tick > l.sim_tick {
+            l.sim_tick = now_tick
+        }
+        now_tick - node.last_sim_tick
+    } else {
+        0u64
+    }
+    if node.state == .Sleeping || node.state == .ParkedUnloaded {
+        let _ = l.wake.cancel(id)
+        if vis != .Unloaded || node.headless_unloaded || node.ui_pinned {
+            l.nodes[idx].state = .Active
+            active_add(mut l, id)
+        } else {
+            // Unloaded non-headless sleeper caught up while unloaded must park cleanly so
+            // reload recovers it (never leave `.Sleeping` with a cancelled wake entry).
+            l.nodes[idx].state = .ParkedUnloaded
+        }
+    }
+    .Some(SimStep {
+        id: node.id,
+        chunk: node.chunk,
+        elapsed_ticks: elapsed,
+        stride: 1u8,
+        budget_scale_q8: pol.budget_scale_q8,
+        loaded: vis != .Unloaded,
+        observed: vis == .LoadedObserved,
+    })
+}
+
+/// Collects nodes due to simulate on `now_tick` into `out`:
+/// 1. Honors `/tick freeze` (`GOV_FLAG_FROZEN` emits 0 steps).
+/// 2. Always steps `ui_pinned` nodes (ahead of general budgets) so open GUIs never stutter.
+/// 3. Fairly splits bounded `max_steps` (`0` = uncapped) between due `WakeScheduler` wakes
+///    and the `active_ids` round-robin ring so wake bursts cannot starve active machines.
+/// 4. Overdue coarse-stride nodes (`elapsed >= stride`) bypass phase-lock starvation.
+/// 5. Unloaded sleepers whose wake tick arrives are parked in `.ParkedUnloaded` and recover
+///    automatically on chunk reload (never stranded).
+pub fn SimTickLedger.collect_due(
+    mut l: SimTickLedger,
+    now_tick: u64,
+    client: GovernorClient,
+    max_steps: u64,
+    mut out: Vec<SimStep>,
+) -> u64 {
+    if (client.status.flags & GOV_FLAG_FROZEN) != 0u8 {
+        return 0u64
+    }
+    if now_tick > l.sim_tick {
+        l.sim_tick = now_tick
+    }
+    let start_len: u64 = out.len()
+    let uncapped: bool = max_steps == 0u64
+    let emitted_ids: Set<u64> = Set.new<u64>()
+
+    // 1. UI-pinned nodes always step at 1x ahead of general budgets.
+    for p_i in 0u64..l.pinned_ids.len() {
+        let pid: u64 = l.pinned_ids[p_i]
+        let .Some(idx) = node_idx(l, pid) else { continue }
+        let node: LedgerNode = l.nodes[idx]
+        if now_tick <= node.last_sim_tick {
+            continue
+        }
+        let elapsed: u64 = now_tick - node.last_sim_tick
+        l.nodes[idx].last_sim_tick = now_tick
+        let vis: ChunkVisibility = visibility_of(l, node.chunk)
+        let pol: ChunkPolicy = client.effective_chunk_policy(node.chunk, now_tick)
+        out.push(SimStep {
+            id: node.id,
+            chunk: node.chunk,
+            elapsed_ticks: elapsed,
+            stride: 1u8,
+            budget_scale_q8: pol.budget_scale_q8,
+            loaded: vis != .Unloaded,
+            observed: vis == .LoadedObserved,
+        })
+        let _ = emitted_ids.insert(node.id)
+    }
+
+    // 2. Fairly split general budget between due wakes and active round-robin nodes.
+    // For `max_steps == 1`, alternate wake-first / active-first when both queues have work
+    // so recurring wakes can never starve active nodes.
+    let wake_cap: u64 = if uncapped {
+        0u64
+    } else if l.active_ids.is_empty() {
+        max_steps
+    } else if max_steps == 1u64 {
+        if l.prefer_active_next { 0u64 } else { 1u64 }
+    } else {
+        max_steps / 2u64
+    }
+    let due_wakes: Vec<WakeEntry> = Vec.new<WakeEntry>()
+    let woke_n: u64 = if !uncapped && wake_cap == 0u64 {
+        0u64
+    } else {
+        l.wake.drain_due(now_tick, wake_cap, mut due_wakes)
+    }
+    let budget_used: u64 = 0u64
+
+    for i in 0u64..woke_n {
+        let wid: u64 = due_wakes[i].id
+        let .Some(idx) = node_idx(l, wid) else { continue }
+        let node: LedgerNode = l.nodes[idx]
+        let vis: ChunkVisibility = visibility_of(l, node.chunk)
+        if vis == .Unloaded && !node.headless_unloaded && !node.ui_pinned {
+            // Park cleanly so chunk reload recovers it automatically (never stranded).
+            l.nodes[idx].state = .ParkedUnloaded
+            continue
+        }
+        l.nodes[idx].state = .Active
+        active_add(mut l, node.id)
+        if emitted_ids.contains(node.id) {
+            continue
+        }
+        let elapsed: u64 = if now_tick > node.last_sim_tick {
+            l.nodes[idx].last_sim_tick = now_tick
+            now_tick - node.last_sim_tick
+        } else {
+            0u64
+        }
+        let pol: ChunkPolicy = client.effective_chunk_policy(node.chunk, now_tick)
+        out.push(SimStep {
+            id: node.id,
+            chunk: node.chunk,
+            elapsed_ticks: elapsed,
+            stride: pol.stride,
+            budget_scale_q8: pol.budget_scale_q8,
+            loaded: vis != .Unloaded,
+            observed: vis == .LoadedObserved,
+        })
+        let _ = emitted_ids.insert(node.id)
+        budget_used += 1u64
+    }
+
+    // 3. Visit ONLY `.Active` nodes (O(active), zero cost for sleeping or unloaded-parked nodes).
+    let n: u64 = l.active_ids.len()
+    if n > 0u64 {
+        let visited: u64 = 0u64
+        let cursor: u64 = l.round_robin_cursor % n
+        while visited < n && (uncapped || budget_used < max_steps) {
+            let aid: u64 = l.active_ids[cursor]
+            cursor += 1u64
+            if cursor >= n {
+                cursor = 0u64
+            }
+            visited += 1u64
+
+            if emitted_ids.contains(aid) {
+                continue
+            }
+            let .Some(idx) = node_idx(l, aid) else { continue }
+            let node: LedgerNode = l.nodes[idx]
+            let vis: ChunkVisibility = visibility_of(l, node.chunk)
+            if vis == .Unloaded && !node.headless_unloaded {
+                continue
+            }
+            if now_tick <= node.last_sim_tick {
+                continue
+            }
+            let elapsed: u64 = now_tick - node.last_sim_tick
+            let pol: ChunkPolicy = client.effective_chunk_policy(node.chunk, now_tick)
+            let eff_stride: u8 = if vis == .Unloaded {
+                std.num.max(pol.stride, client.status.unloaded_stride)
+            } else if vis == .LoadedUnobserved {
+                std.num.max(pol.stride, std.num.min(client.status.unloaded_stride, 4u8))
+            } else {
+                pol.stride
+            }
+
+            // Phase match OR overdue (`elapsed >= stride`) prevents phase-lock starvation under tight budgets.
+            let overdue: bool = elapsed >= eff_stride.to_u64()
+            if !overdue && !should_tick_phase(now_tick, node.pos_hash, eff_stride) {
+                continue
+            }
+            l.nodes[idx].last_sim_tick = now_tick
+            out.push(SimStep {
+                id: node.id,
+                chunk: node.chunk,
+                elapsed_ticks: elapsed,
+                stride: eff_stride,
+                budget_scale_q8: pol.budget_scale_q8,
+                loaded: vis != .Unloaded,
+                observed: vis == .LoadedObserved,
+            })
+            let _ = emitted_ids.insert(node.id)
+            budget_used += 1u64
+        }
+        l.round_robin_cursor = cursor
+    }
+
+    // 4. If bounded budget still has slack after active nodes, drain remaining due wakes.
+    if !uncapped && budget_used < max_steps && !l.wake.is_empty() {
+        let rem: u64 = max_steps - budget_used
+        due_wakes.clear()
+        let extra_n: u64 = l.wake.drain_due(now_tick, rem, mut due_wakes)
+        for i in 0u64..extra_n {
+            let wid: u64 = due_wakes[i].id
+            let .Some(idx) = node_idx(l, wid) else { continue }
+            let node: LedgerNode = l.nodes[idx]
+            let vis: ChunkVisibility = visibility_of(l, node.chunk)
+            if vis == .Unloaded && !node.headless_unloaded && !node.ui_pinned {
+                l.nodes[idx].state = .ParkedUnloaded
+                continue
+            }
+            l.nodes[idx].state = .Active
+            active_add(mut l, node.id)
+            if emitted_ids.contains(node.id) {
+                continue
+            }
+            let elapsed: u64 = if now_tick > node.last_sim_tick {
+                l.nodes[idx].last_sim_tick = now_tick
+                now_tick - node.last_sim_tick
+            } else {
+                0u64
+            }
+            let pol: ChunkPolicy = client.effective_chunk_policy(node.chunk, now_tick)
+            out.push(SimStep {
+                id: node.id,
+                chunk: node.chunk,
+                elapsed_ticks: elapsed,
+                stride: pol.stride,
+                budget_scale_q8: pol.budget_scale_q8,
+                loaded: vis != .Unloaded,
+                observed: vis == .LoadedObserved,
+            })
+            let _ = emitted_ids.insert(node.id)
+            budget_used += 1u64
+        }
+    }
+
+    if !uncapped && max_steps == 1u64 {
+        l.prefer_active_next = !l.prefer_active_next
+    }
+
+    out.len() - start_len
+}
+
+/// Drops all nodes, indexes, visibility records, and scheduled wakeups.
+pub fn SimTickLedger.clear(mut l: SimTickLedger) {
+    l.nodes.clear()
+    l.index_by_id.clear()
+    l.active_ids.clear()
+    l.active_pos.clear()
+    l.pinned_ids.clear()
+    l.pinned_pos.clear()
+    l.chunk_nodes.clear()
+    l.chunk_vis.clear()
+    l.wake.clear()
+    l.round_robin_cursor = 0u64
+    l.prefer_active_next = false
+}

@@ -1,0 +1,402 @@
+namespace pulse
+// Reproducibly exported from canonical `packages/pulse_core/protocol.blood` (MIT License).
+// Copyright (c) 2026 FloorIsGround. Do not edit by hand; re-run `tools/export-standalone.sh`.
+
+// Versioned `service_bus` wire protocol for `blood_marrow.tps_governor.v1`.
+//
+// Follows our portfolio's 4-byte little-endian framing convention:
+//   [0..2] version: u16 (= 1)
+//   [2..4] status_or_reserved: u16
+// followed by fixed-length fields, zero heap allocation on encode/decode.
+
+/// Canonical Marrow `service_bus` service identifier provided by `pulse-governor`.
+pub const GOVERNOR_SERVICE_NAME: str = "pulse.governor.v1"
+/// Backwards-compatible legacy governor service alias.
+pub const LEGACY_GOVERNOR_SERVICE_NAME: str = "blood_marrow.tps_governor.v1"
+
+/// Pub/sub topic emitted when global pressure transitions so subscribers avoid polling.
+pub const GOVERNOR_TOPIC_NAME: str = "pulse.governor.pressure.v1"
+/// Backwards-compatible legacy governor pressure topic alias.
+pub const LEGACY_GOVERNOR_TOPIC_NAME: str = "blood_marrow.tps_governor.pressure.v1"
+
+/// Wire protocol version (`1`).
+pub const GOVERNOR_PROTO_VERSION: u16 = 1u16
+
+/// Opcode 1: query global `GovernorStatus` (4 B req -> 24 B resp).
+pub const OP_QUERY_STATUS: u16 = 1u16
+/// Opcode 2: query per-chunk `ChunkPolicy` (16 B req -> 16 B resp).
+pub const OP_QUERY_CHUNK: u16 = 2u16
+/// Opcode 3: report cooperative mod work units for a chunk (20 B req -> 4 B ack).
+pub const OP_REPORT_LOAD: u16 = 3u16
+
+pub const GOV_STATUS_OK: u16 = 0u16
+pub const GOV_STATUS_BAD_VERSION: u16 = 1u16
+pub const GOV_STATUS_BAD_LENGTH: u16 = 2u16
+pub const GOV_STATUS_UNKNOWN_OP: u16 = 3u16
+
+/// `GovernorStatus.flags` bit 0: vanilla `/tick freeze` is active (`ServerTickState.frozen && !stepping`).
+pub const GOV_FLAG_FROZEN: u8 = 1u8 << 0u8
+/// `GovernorStatus.flags` bit 1: vanilla `/tick sprint` is active (`ServerTickState.sprinting`).
+pub const GOV_FLAG_SPRINTING: u8 = 1u8 << 1u8
+
+pub const GOV_HDR_BYTES: u64 = 4u64
+pub const STATUS_REQ_BYTES: u64 = 4u64
+pub const STATUS_RESP_BYTES: u64 = 24u64
+pub const CHUNK_REQ_BYTES: u64 = 16u64
+pub const CHUNK_RESP_BYTES: u64 = 16u64
+pub const LOAD_REPORT_BYTES: u64 = 20u64
+
+/// Global TPS governor snapshot returned by `OP_QUERY_STATUS` and pressure broadcasts.
+@derive(Copy, Eq)
+pub struct GovernorStatus {
+    pub pressure_level: u8
+    pub global_stride: u8
+    pub unloaded_stride: u8
+    /// Bitmask of `GOV_FLAG_*` bits (`FROZEN`, `SPRINTING`).
+    pub flags: u8
+    pub budget_scale_q8: u16
+    pub avg_mspt_us: u32
+    pub hot_chunk_count: u16
+    pub server_tick: u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn GovernorStatus.standalone() -> GovernorStatus {
+    GovernorStatus {
+        pressure_level: PRESSURE_GREEN,
+        global_stride: 1u8,
+        unloaded_stride: 2u8,
+        flags: 0u8,
+        budget_scale_q8: BUDGET_FULL_Q8,
+        avg_mspt_us: 0u32,
+        hot_chunk_count: 0u16,
+        server_tick: 0u64,
+    }
+}
+
+/// Effective scheduling policy for one chunk returned by `OP_QUERY_CHUNK`.
+@derive(Copy, Eq)
+pub struct ChunkPolicy {
+    pub pressure_level: u8
+    pub stride: u8
+    pub budget_scale_q8: u16
+    pub heat_score: u16
+    pub entity_count: u16
+    pub be_count: u16
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChunkPolicy.full_speed() -> ChunkPolicy {
+    ChunkPolicy {
+        pressure_level: PRESSURE_GREEN,
+        stride: 1u8,
+        budget_scale_q8: BUDGET_FULL_Q8,
+        heat_score: 0u16,
+        entity_count: 0u16,
+        be_count: 0u16,
+    }
+}
+
+/// Cooperative workload report sent via `OP_REPORT_LOAD`.
+@derive(Copy, Eq)
+pub struct LoadReport {
+    pub chunk: ChunkKey
+    pub work_units: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_ack_resp(mut dst: [u8], status: u16) -> bool {
+    if dst.len() < GOV_HDR_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, GOVERNOR_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, status)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_status_req(mut dst: [u8]) -> bool {
+    encode_ack_resp(mut dst, 0u16)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_status_req(src: [u8]) -> u16 {
+    if src.len() != STATUS_REQ_BYTES {
+        return GOV_STATUS_BAD_LENGTH
+    }
+    if wire.get_u16_le(src, 0u64) != GOVERNOR_PROTO_VERSION {
+        return GOV_STATUS_BAD_VERSION
+    }
+    GOV_STATUS_OK
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_status_resp(mut dst: [u8], st: GovernorStatus) -> bool {
+    if dst.len() < STATUS_RESP_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, GOVERNOR_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, GOV_STATUS_OK)
+    dst[4u64] = st.pressure_level
+    dst[5u64] = st.global_stride
+    dst[6u64] = st.unloaded_stride
+    dst[7u64] = st.flags
+    wire.put_u16_le(mut dst, 8u64, st.budget_scale_q8)
+    wire.put_u16_le(mut dst, 10u64, st.hot_chunk_count)
+    wire.put_u32_le(mut dst, 12u64, st.avg_mspt_us)
+    wire.put_u64_le(mut dst, 16u64, st.server_tick)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_status_resp(src: [u8]) -> Option<GovernorStatus> {
+    if src.len() < STATUS_RESP_BYTES {
+        return .None
+    }
+    if wire.get_u16_le(src, 0u64) != GOVERNOR_PROTO_VERSION || wire.get_u16_le(src, 2u64) != GOV_STATUS_OK {
+        return .None
+    }
+    .Some(GovernorStatus {
+        pressure_level: src[4u64],
+        global_stride: std.num.max(1u8, src[5u64]),
+        unloaded_stride: std.num.max(1u8, src[6u64]),
+        flags: src[7u64],
+        budget_scale_q8: wire.get_u16_le(src, 8u64),
+        hot_chunk_count: wire.get_u16_le(src, 10u64),
+        avg_mspt_us: wire.get_u32_le(src, 12u64),
+        server_tick: wire.get_u64_le(src, 16u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_chunk_req(mut dst: [u8], chunk: ChunkKey) -> bool {
+    if dst.len() < CHUNK_REQ_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, GOVERNOR_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, 0u16)
+    wire.put_i32_le(mut dst, 4u64, chunk.dim)
+    wire.put_i32_le(mut dst, 8u64, chunk.cx)
+    wire.put_i32_le(mut dst, 12u64, chunk.cz)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_chunk_req(src: [u8]) -> Option<ChunkKey> {
+    if src.len() != CHUNK_REQ_BYTES {
+        return .None
+    }
+    if wire.get_u16_le(src, 0u64) != GOVERNOR_PROTO_VERSION {
+        return .None
+    }
+    .Some(ChunkKey {
+        dim: wire.get_i32_le(src, 4u64),
+        cx: wire.get_i32_le(src, 8u64),
+        cz: wire.get_i32_le(src, 12u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_chunk_resp(mut dst: [u8], pol: ChunkPolicy) -> bool {
+    if dst.len() < CHUNK_RESP_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, GOVERNOR_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, GOV_STATUS_OK)
+    dst[4u64] = pol.pressure_level
+    dst[5u64] = std.num.max(1u8, pol.stride)
+    wire.put_u16_le(mut dst, 6u64, pol.budget_scale_q8)
+    wire.put_u16_le(mut dst, 8u64, pol.heat_score)
+    wire.put_u16_le(mut dst, 10u64, pol.entity_count)
+    wire.put_u16_le(mut dst, 12u64, pol.be_count)
+    wire.put_u16_le(mut dst, 14u64, 0u16)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_chunk_resp(src: [u8]) -> Option<ChunkPolicy> {
+    if src.len() < CHUNK_RESP_BYTES {
+        return .None
+    }
+    if wire.get_u16_le(src, 0u64) != GOVERNOR_PROTO_VERSION || wire.get_u16_le(src, 2u64) != GOV_STATUS_OK {
+        return .None
+    }
+    .Some(ChunkPolicy {
+        pressure_level: src[4u64],
+        stride: std.num.max(1u8, src[5u64]),
+        budget_scale_q8: wire.get_u16_le(src, 6u64),
+        heat_score: wire.get_u16_le(src, 8u64),
+        entity_count: wire.get_u16_le(src, 10u64),
+        be_count: wire.get_u16_le(src, 12u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_load_report(mut dst: [u8], rep: LoadReport) -> bool {
+    if dst.len() < LOAD_REPORT_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, GOVERNOR_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, 0u16)
+    wire.put_i32_le(mut dst, 4u64, rep.chunk.dim)
+    wire.put_i32_le(mut dst, 8u64, rep.chunk.cx)
+    wire.put_i32_le(mut dst, 12u64, rep.chunk.cz)
+    wire.put_u32_le(mut dst, 16u64, rep.work_units)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_load_report(src: [u8]) -> Option<LoadReport> {
+    if src.len() != LOAD_REPORT_BYTES {
+        return .None
+    }
+    if wire.get_u16_le(src, 0u64) != GOVERNOR_PROTO_VERSION {
+        return .None
+    }
+    .Some(LoadReport {
+        chunk: ChunkKey {
+            dim: wire.get_i32_le(src, 4u64),
+            cx: wire.get_i32_le(src, 8u64),
+            cz: wire.get_i32_le(src, 12u64),
+        },
+        work_units: wire.get_u32_le(src, 16u64),
+    })
+}
+
+@derive(Copy, Eq)
+priv struct CachedChunkPolicy {
+    priv policy: ChunkPolicy
+    priv expires_tick: u64
+}
+
+/// Pure-Blood client cache for consuming `blood_marrow.tps_governor.v1`.
+///
+/// Automatically backs off when the governor mod is not installed (re-probing only
+/// every `absent_backoff_ticks`) and caches per-chunk policies for `chunk_ttl_ticks`
+/// so hot simulation loops incur zero IPC overhead.
+pub struct GovernorClient {
+    pub status: GovernorStatus
+    pub governor_present: bool
+    priv next_status_probe_tick: u64
+    priv status_ttl_ticks: u64
+    priv absent_backoff_ticks: u64
+    priv chunk_ttl_ticks: u64
+    priv next_prune_tick: u64
+    priv chunk_cache: Map<ChunkKey, CachedChunkPolicy>
+}
+
+pub fn GovernorClient.new() -> GovernorClient {
+    GovernorClient {
+        status: GovernorStatus.standalone(),
+        governor_present: false,
+        next_status_probe_tick: 0u64,
+        status_ttl_ticks: 20u64,
+        absent_backoff_ticks: 200u64,
+        chunk_ttl_ticks: 40u64,
+        next_prune_tick: 40u64,
+        chunk_cache: Map.new<ChunkKey, CachedChunkPolicy>(),
+    }
+}
+
+/// Returns `true` when the caller should issue `OP_QUERY_STATUS` on `now_tick`.
+@budget(max_heap_allocs: 0)
+pub fn GovernorClient.should_poll_status(c: GovernorClient, now_tick: u64) -> bool {
+    now_tick >= c.next_status_probe_tick
+}
+
+/// Applies a decoded `OP_QUERY_STATUS` reply (or pressure pub/sub broadcast).
+pub fn GovernorClient.apply_status(mut c: GovernorClient, st: GovernorStatus, now_tick: u64) {
+    if st.pressure_level != c.status.pressure_level {
+        c.chunk_cache.clear()
+    }
+    c.status = st
+    c.governor_present = true
+    c.next_status_probe_tick = now_tick + c.status_ttl_ticks
+}
+
+/// Records that `Core.service_call` returned absent/error, falling back cleanly to standalone mode.
+pub fn GovernorClient.note_absent(mut c: GovernorClient, now_tick: u64) {
+    c.governor_present = false
+    c.status = GovernorStatus.standalone()
+    c.chunk_cache.clear()
+    c.next_status_probe_tick = now_tick + c.absent_backoff_ticks
+}
+
+/// Returns a fresh cached `ChunkPolicy` if present and unexpired on `now_tick`.
+pub fn GovernorClient.cached_chunk(c: GovernorClient, chunk: ChunkKey, now_tick: u64) -> Option<ChunkPolicy> {
+    if !c.governor_present || c.status.pressure_level == PRESSURE_GREEN {
+        return .Some(ChunkPolicy.full_speed())
+    }
+    let entry: CachedChunkPolicy = try {
+        c.chunk_cache.get(chunk)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    if now_tick <= entry.expires_tick {
+        .Some(entry.policy)
+    } else {
+        .None
+    }
+}
+
+/// Returns the effective `ChunkPolicy` for `chunk` on `now_tick`:
+/// - Full speed when governor is absent or pressure is `GREEN`.
+/// - Cached per-chunk policy when present and unexpired.
+/// - Global `status.global_stride` + `status.budget_scale_q8` on cache miss under pressure
+///   (never silently reverts to 1x full speed under ORANGE/RED pressure).
+pub fn GovernorClient.effective_chunk_policy(c: GovernorClient, chunk: ChunkKey, now_tick: u64) -> ChunkPolicy {
+    if !c.governor_present || c.status.pressure_level == PRESSURE_GREEN {
+        return ChunkPolicy.full_speed()
+    }
+    if c.cached_chunk(chunk, now_tick) is .Some(pol) {
+        return pol
+    }
+    ChunkPolicy {
+        pressure_level: c.status.pressure_level,
+        stride: std.num.max(1u8, c.status.global_stride),
+        budget_scale_q8: c.status.budget_scale_q8,
+        heat_score: 0u16,
+        entity_count: 0u16,
+        be_count: 0u16,
+    }
+}
+
+/// Stores a freshly queried `ChunkPolicy` in the client cache, pruning expired entries on a
+/// bounded cadence (`chunk_ttl_ticks`) instead of scanning on every insertion.
+pub fn GovernorClient.put_chunk(mut c: GovernorClient, chunk: ChunkKey, pol: ChunkPolicy, now_tick: u64) {
+    if now_tick >= c.next_prune_tick {
+        c.prune_expired_chunks(now_tick)
+        c.next_prune_tick = now_tick + c.chunk_ttl_ticks
+    }
+    let _ = c.chunk_cache.insert(chunk, CachedChunkPolicy {
+        policy: pol,
+        expires_tick: now_tick + c.chunk_ttl_ticks,
+    })
+}
+
+/// Removes only expired entries from `chunk_cache`.
+pub fn GovernorClient.prune_expired_chunks(mut c: GovernorClient, now_tick: u64) {
+    let stale: Vec<ChunkKey> = Vec.new<ChunkKey>()
+    for (k, entry) in c.chunk_cache.entries() {
+        if now_tick > entry.expires_tick {
+            stale.push(k)
+        }
+    }
+    for i in 0u64..stale.len() {
+        let _ = c.chunk_cache.remove(stale[i])
+    }
+}
+
+/// Overflow-safe scaling of a positive work budget using `budget_scale_q8`.
+/// Always returns at least `max(1, min(min_work, base_work))` when `base_work > 0`
+/// so a bounded budget never rounds to `0` (which means uncapped).
+@budget(max_heap_allocs: 0)
+pub fn scale_budget(base_work: u64, budget_scale_q8: u16, min_work: u64) -> u64 {
+    if base_work == 0u64 {
+        return 0u64
+    }
+    let scale: u64 = budget_scale_q8.to_u64()
+    let scaled: u64 = (base_work / 256u64) * scale + ((base_work % 256u64) * scale) / 256u64
+    let floor: u64 = std.num.max(1u64, std.num.min(min_work, base_work))
+    std.num.max(floor, scaled)
+}

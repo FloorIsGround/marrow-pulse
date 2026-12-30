@@ -1,0 +1,115 @@
+namespace pulse_governor
+
+// `service_bus` IPC handler for `blood_marrow.tps_governor.v1` and pressure
+// pub/sub broadcasts over `blood_marrow.tps_governor.pressure.v1`.
+//
+// When `st.cfg.enabled == false`, returns standalone GREEN / full-speed policies
+// and ignores `OP_REPORT_LOAD` so disabled governors never serve stale pressure
+// or accumulate unbounded load reports.
+
+pub fn current_status(st: GovernorState) -> pulse_core.GovernorStatus {
+    if !st.cfg.enabled {
+        let s: pulse_core.GovernorStatus = pulse_core.GovernorStatus.standalone()
+        s.flags = st.tick_flags
+        s.server_tick = st.tick
+        return s
+    }
+    pulse_core.GovernorStatus {
+        pressure_level: st.pressure.level,
+        global_stride: st.pressure.global_stride(),
+        unloaded_stride: st.pressure.unloaded_stride(),
+        flags: st.tick_flags,
+        budget_scale_q8: st.pressure.budget_scale_q8(),
+        avg_mspt_us: st.pressure.ema_mspt_us,
+        hot_chunk_count: st.chunks.count_hot(450u16),
+        server_tick: st.tick,
+    }
+}
+
+pub fn chunk_policy_for(st: GovernorState, chunk: pulse_core.ChunkKey) -> pulse_core.ChunkPolicy {
+    if !st.cfg.enabled {
+        return pulse_core.ChunkPolicy.full_speed()
+    }
+    let heat_opt: Option<pulse_core.ChunkHeat> = st.chunks.get(chunk)
+    let (heat_score, ent_c, be_c): (u16, u16, u16) = match heat_opt {
+        .Some(h) => (h.heat_score, h.entity_count, h.be_count),
+        .None => (0u16, 0u16, 0u16),
+    }
+    let (stride, budget) = pulse_core.resolve_chunk_stride_and_budget(st.pressure, heat_score)
+    pulse_core.ChunkPolicy {
+        pressure_level: st.pressure.level,
+        stride,
+        budget_scale_q8: budget,
+        heat_score,
+        entity_count: ent_c,
+        be_count: be_c,
+    }
+}
+
+priv fn ack_vec(status: u16) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let _ = pulse_core.encode_ack_resp(mut out.view_of_mut(), status)
+    out
+}
+
+/// Broadcasts updated `GovernorStatus` to all mods subscribed to `GOVERNOR_TOPIC_NAME`.
+pub fn broadcast_pressure(st: GovernorState) needs { marrow.Core } {
+    let payload: [u8; 24] = [0u8; 24]
+    if !pulse_core.encode_status_resp(mut payload, current_status(st)) {
+        return
+    }
+    let reply_buf: [u8; 64] = [0u8; 64]
+    let _ = marrow.Core.service_emit(
+        marrow.service_hash(pulse_core.GOVERNOR_TOPIC_NAME),
+        pulse_core.OP_QUERY_STATUS,
+        payload,
+        mut reply_buf,
+    )
+}
+
+pub fn handle_service_call(
+    mut st: GovernorState,
+    service: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> {
+    if service != marrow.service_hash(pulse_core.GOVERNOR_SERVICE_NAME)
+        && service != marrow.service_hash(pulse_core.LEGACY_GOVERNOR_SERVICE_NAME)
+    {
+        return []
+    }
+    if op == pulse_core.OP_QUERY_STATUS {
+        let code: u16 = pulse_core.decode_status_req(req)
+        if code != pulse_core.STATUS_OK {
+            return ack_vec(code)
+        }
+        let resp: Vec<u8> = Vec.with_capacity<u8>(pulse_core.STATUS_RESP_BYTES)
+        for _ in 0u64..pulse_core.STATUS_RESP_BYTES {
+            resp.push(0u8)
+        }
+        let _ = pulse_core.encode_status_resp(mut resp.view_of_mut(), current_status(st))
+        return resp
+    }
+    if op == pulse_core.OP_QUERY_CHUNK {
+        let .Some(chunk) = pulse_core.decode_chunk_req(req) else {
+            return ack_vec(pulse_core.STATUS_BAD_LENGTH)
+        }
+        let resp: Vec<u8> = Vec.with_capacity<u8>(pulse_core.CHUNK_RESP_BYTES)
+        for _ in 0u64..pulse_core.CHUNK_RESP_BYTES {
+            resp.push(0u8)
+        }
+        let _ = pulse_core.encode_chunk_resp(mut resp.view_of_mut(), chunk_policy_for(st, chunk))
+        return resp
+    }
+    if op == pulse_core.OP_REPORT_LOAD {
+        let .Some(rep) = pulse_core.decode_load_report(req) else {
+            return ack_vec(pulse_core.STATUS_BAD_LENGTH)
+        }
+        if st.cfg.enabled {
+            st.chunks.record_mod_work(st.cfg.pressure, rep.chunk, rep.work_units, st.tick)
+            st.load_reports_received += 1u64
+        }
+        return ack_vec(pulse_core.STATUS_OK)
+    }
+    ack_vec(pulse_core.STATUS_UNKNOWN_OP)
+}

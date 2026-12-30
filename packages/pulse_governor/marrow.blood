@@ -1,0 +1,44 @@
+Mod {
+    id: "pulse-governor"
+    name: "Pulse Governor"
+    version: "0.1.0"
+    description: "Load-adaptive server TPS governor for Marrow: hot-chunk profiler, service_bus stride coordinator, /tick state awareness, batch entity_query_infos scanning, XP orb coalescing, stuck-path damping, and strict-invariant far mob hibernation."
+    license: "MIT"
+    authors: ["FloorIsGround"]
+    repo: "https://github.com/FloorIsGround/marrow-pulse"
+    namespaces: ["pulse_governor"]
+    side: .Server
+    sdk: "^0.3.25"
+    mc: ["26.4.1"]
+    caps: [.WorldRead, .WorldWrite, .Save, .Net]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ConfigReload,
+        .ServerTick,
+        .XpOrb,
+        .CombatDamage,
+        .EntityInteract,
+        .BlockPlace,
+        .BlockBreak,
+        .ChunkUnload,
+        .CommandExec,
+    ]
+    commands: [
+        Command {
+            name: "tpsgov"
+            aliases: ["tpsg"]
+            perm_level: 0
+            executable: true
+            children: [
+                Arg { name: "args", kind: .Greedy, executable: true }
+            ]
+        }
+    ]
+    has_services: true
+    provides: ["pulse.governor.v1", "blood_marrow.tps_governor.v1"]
+    exports: []
+    deps: [
+        Dep { id: "pulse-core", req: "^0.1.0" },
+    ]
+}

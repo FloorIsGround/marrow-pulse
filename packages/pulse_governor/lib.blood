@@ -1,0 +1,459 @@
+namespace pulse_governor
+
+// Server-side TPS Governor runtime hooks for Marrow v0.3.25.
+//
+// Leverages v0.3.25 performance and correctness primitives:
+//   - `WorldRead.entity_query_infos`: zero-copy count-only mode under GREEN pressure and single
+//     batched mirror query (up to SDK `ENTITY_QUERY_INFOS_MAX` = 4,096 written, exact total count)
+//     under elevated pressure, with AABB deduplication across chunk boundaries.
+//   - `WorldRead.world_info`: live dimension min/max Y bounds for chunk scans.
+//   - `WorldRead.server_tick_state`: respects `/tick freeze`, `/tick step`, `/tick sprint`, and `/tick rate`.
+//   - Server-domain `marrow.state_claim_server` / `marrow.state_try_claim_server` across every hook.
+
+priv const CHUNK_BE_BATCH: u64 = 64u64
+/// Matches Marrow SDK `ENTITY_QUERY_INFOS_MAX` (`4,096` written per call).
+priv const SDK_ENTITY_QUERY_INFOS_MAX: u64 = 4096u64
+
+pub struct GovernorState {
+    pub cfg: GovernorConfig
+    pub hashes: EntityHashes
+    pub pressure: pulse_core.PressureTracker
+    pub chunks: pulse_core.ChunkHeatTable
+    pub stuck_nav: Map<u64, StuckTrack>
+    pub hibernated: Map<u64, HibernatedMob>
+    pub tick: u64
+    pub last_scan_tick: u64
+    pub tick_flags: u8
+    pub target_tick_rate: f32
+    pub config_dirty: bool
+    pub xp_orbs_merged: u64
+    pub stuck_paths_damped: u64
+    pub hibernations_total: u64
+    pub wakes_total: u64
+    pub load_reports_received: u64
+    // Reusable scratch buffers grown on demand (never exceeding SDK caps).
+    pub player_ids_buf: Vec<u32>
+    pub scan_ids: Vec<ai.EntityId>
+    pub scan_infos: Vec<marrow.EntityInfo>
+}
+
+pub fn GovernorState.new() -> GovernorState {
+    let cfg: GovernorConfig = GovernorConfig.default_cfg()
+    GovernorState {
+        cfg,
+        hashes: EntityHashes.init(),
+        pressure: pulse_core.PressureTracker.new(cfg.pressure),
+        chunks: pulse_core.ChunkHeatTable.unbounded(),
+        stuck_nav: Map.new<u64, StuckTrack>(),
+        hibernated: Map.new<u64, HibernatedMob>(),
+        tick: 0u64,
+        last_scan_tick: 0u64,
+        tick_flags: 0u8,
+        target_tick_rate: 20.0f32,
+        config_dirty: true,
+        xp_orbs_merged: 0u64,
+        stuck_paths_damped: 0u64,
+        hibernations_total: 0u64,
+        wakes_total: 0u64,
+        load_reports_received: 0u64,
+        player_ids_buf: Vec.with_capacity<u32>(64u64),
+        scan_ids: Vec.with_capacity<ai.EntityId>(64u64),
+        scan_infos: Vec.with_capacity<marrow.EntityInfo>(64u64),
+    }
+}
+
+priv fn make_boxed_state() -> std.Box<GovernorState> {
+    std.Box.new<GovernorState>(GovernorState.new())
+}
+
+priv fn claim_state() -> Option<marrow.StateLease<std.Box<GovernorState>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<GovernorState>>(make_boxed_state)
+}
+
+priv fn try_claim_state() -> marrow.StateClaim<std.Box<GovernorState>> needs { marrow.Core } {
+    marrow.state_try_claim_server<std.Box<GovernorState>>()
+}
+
+/// Runs `WorldRead.entity_query_infos` returning `(total_matches, written_count)`.
+/// Grows scratch buffers cleanly up to SDK `ENTITY_QUERY_INFOS_MAX` (`4,096`) when a busy
+/// chunk overflows the current buffer so `written_count` tracks the actual populated prefix
+/// while `total_matches` preserves the true match count even above `4,096`.
+pub fn query_entities_batched(
+    mut st: GovernorState,
+    dim: i32,
+    min_p: marrow.Vec3d,
+    max_p: marrow.Vec3d,
+    type_hash: u64,
+) -> (u64, u64) needs { marrow.WorldRead } {
+    if st.scan_ids.len() < 64u64 {
+        let add: u64 = 64u64 - st.scan_ids.len()
+        st.scan_ids.reserve(add)
+        st.scan_infos.reserve(add)
+        while st.scan_ids.len() < 64u64 {
+            st.scan_ids.push(ai.ENTITY_NULL)
+            st.scan_infos.push(marrow.entity_info_empty())
+        }
+    }
+    let total: u64 = marrow.WorldRead.entity_query_infos(
+        dim,
+        min_p,
+        max_p,
+        type_hash,
+        mut st.scan_ids.view_of_mut(),
+        mut st.scan_infos.view_of_mut(),
+    ).to_u64()
+    if total > st.scan_ids.len() && st.scan_ids.len() < SDK_ENTITY_QUERY_INFOS_MAX {
+        let next_cap: u64 = std.num.min(total, SDK_ENTITY_QUERY_INFOS_MAX)
+        let add: u64 = next_cap - st.scan_ids.len()
+        st.scan_ids.reserve(add)
+        st.scan_infos.reserve(add)
+        while st.scan_ids.len() < next_cap {
+            st.scan_ids.push(ai.ENTITY_NULL)
+            st.scan_infos.push(marrow.entity_info_empty())
+        }
+        total = marrow.WorldRead.entity_query_infos(
+            dim,
+            min_p,
+            max_p,
+            type_hash,
+            mut st.scan_ids.view_of_mut(),
+            mut st.scan_infos.view_of_mut(),
+        ).to_u64()
+    }
+    let written: u64 = std.num.min(total, std.num.min(st.scan_ids.len(), SDK_ENTITY_QUERY_INFOS_MAX))
+    (total, written)
+}
+
+/// Zero-copy entity count query used under GREEN pressure (empty slices skip payload copy).
+priv fn count_entities_zero_copy(
+    dim: i32,
+    min_p: marrow.Vec3d,
+    max_p: marrow.Vec3d,
+) -> u64 needs { marrow.WorldRead } {
+    let empty_ids: [ai.EntityId; 0] = []
+    let empty_infos: [marrow.EntityInfo; 0] = []
+    marrow.WorldRead.entity_query_infos(dim, min_p, max_p, 0u64, mut empty_ids, mut empty_infos).to_u64()
+}
+
+priv fn collect_players(mut st: GovernorState, mut out: Vec<PlayerAnchor>) needs { marrow.WorldRead } {
+    if st.player_ids_buf.len() < 64u64 {
+        st.player_ids_buf.reserve(64u64 - st.player_ids_buf.len())
+        while st.player_ids_buf.len() < 64u64 {
+            st.player_ids_buf.push(0u32)
+        }
+    }
+    let n: u64 = marrow.WorldRead.player_list(mut st.player_ids_buf.view_of_mut()).to_u64()
+    if n >= st.player_ids_buf.len() && st.player_ids_buf.len() < 1024u64 {
+        st.player_ids_buf.reserve(1024u64 - st.player_ids_buf.len())
+        while st.player_ids_buf.len() < 1024u64 {
+            st.player_ids_buf.push(0u32)
+        }
+        n = marrow.WorldRead.player_list(mut st.player_ids_buf.view_of_mut()).to_u64()
+    }
+    let count: u64 = std.num.min(n, st.player_ids_buf.len())
+    for i in 0u64..count {
+        let pid: u32 = st.player_ids_buf[i]
+        let dim: i32 = marrow.WorldRead.player_dim(pid)
+        let pos: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+        out.push(PlayerAnchor { id: pid, dim, pos })
+    }
+}
+
+/// Counts all block entities in `(dim, cx, cz)` by paginating to completion (saturating at u16 max for heat table).
+priv fn count_chunk_block_entities(dim: i32, cx: i32, cz: i32) -> u16 needs { marrow.WorldRead } {
+    let batch: [marrow.BlockEntityPos; 64] = [marrow.block_entity_pos_empty(); 64]
+    let offset: u32 = 0u32
+    let total: u32 = 0u32
+    while true {
+        let n: u32 = marrow.WorldRead.block_entities(dim, cx, cz, offset, mut batch)
+        total += n
+        if n < CHUNK_BE_BATCH.to_u32() || total >= 65_535u32 {
+            break
+        }
+        offset += n
+    }
+    std.num.min(total, 65_535u32).to_u16()
+}
+
+priv fn dim_y_bounds(dim: i32) -> (f64, f64) needs { marrow.WorldRead } {
+    if marrow.WorldRead.world_info(dim) is .Some(wi) {
+        let lo: f64 = wi.min_y.to_f64()
+        let hi: f64 = (wi.min_y + wi.height).to_f64()
+        if hi > lo {
+            return (lo, hi)
+        }
+    }
+    (-64.0f64, 320.0f64)
+}
+
+/// Scans chunks around online players on the configured `scan_interval_ticks` cadence:
+/// - Under GREEN: zero-copy `entity_query_infos` count-only path.
+/// - Under YELLOW+: batched `entity_query_infos` with AABB cross-chunk deduplication.
+priv fn scan_active_chunks(mut st: GovernorState, players: [PlayerAnchor]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if players.is_empty() {
+        return
+    }
+    let r: i32 = st.cfg.scan_chunk_radius
+    let visited: Set<pulse_core.ChunkKey> = Set.new<pulse_core.ChunkKey>()
+    let seen_mobs: Set<u64> = Set.new<u64>()
+
+    for p_idx in 0u64..players.len() {
+        let p: PlayerAnchor = players[p_idx]
+        let base_cx: i32 = std.f64.floor(p.pos.x).to_i32() >> 4i32
+        let base_cz: i32 = std.f64.floor(p.pos.z).to_i32() >> 4i32
+        let (min_y, max_y): (f64, f64) = dim_y_bounds(p.dim)
+        for dx in -r..(r + 1i32) {
+            for dz in -r..(r + 1i32) {
+                let cx: i32 = base_cx + dx
+                let cz: i32 = base_cz + dz
+                let ck: pulse_core.ChunkKey = pulse_core.ChunkKey { dim: p.dim, cx, cz }
+                if !visited.insert(ck) {
+                    continue
+                }
+                if !marrow.WorldRead.is_loaded(p.dim, cx, cz) {
+                    continue
+                }
+                let min_x: f64 = (cx << 4i32).to_f64()
+                let min_z: f64 = (cz << 4i32).to_f64()
+                let min_p: marrow.Vec3d = marrow.Vec3d { x: min_x, y: min_y, z: min_z }
+                let max_p: marrow.Vec3d = marrow.Vec3d { x: min_x + 16.0f64, y: max_y, z: min_z + 16.0f64 }
+                let be_count: u16 = count_chunk_block_entities(p.dim, cx, cz)
+
+                if st.pressure.level == pulse_core.PRESSURE_GREEN {
+                    let ent_total: u64 = count_entities_zero_copy(p.dim, min_p, max_p)
+                    st.chunks.record_scan(
+                        st.cfg.pressure,
+                        ck,
+                        std.num.min(ent_total, 65_535u64).to_u16(),
+                        be_count,
+                        st.tick,
+                    )
+                } else {
+                    let (ent_total, written): (u64, u64) = query_entities_batched(mut st, p.dim, min_p, max_p, 0u64)
+                    st.chunks.record_scan(
+                        st.cfg.pressure,
+                        ck,
+                        std.num.min(ent_total, 65_535u64).to_u16(),
+                        be_count,
+                        st.tick,
+                    )
+                    for i in 0u64..written {
+                        let eid: ai.EntityId = st.scan_ids[i]
+                        let info: marrow.EntityInfo = st.scan_infos[i]
+                        if ai.EntityId.is_null(eid) || !seen_mobs.insert(eid.bits) {
+                            continue
+                        }
+                        let _ = inspect_mob(mut st, eid, info, players)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    sl[0u64].cfg = read_config()
+    sl[0u64].pressure.cfg = sl[0u64].cfg.pressure
+    sl[0u64].config_dirty = false
+}
+
+pub fn on_shutdown() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = try_claim_state() else { return }
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    let _ = wake_all_mobs(mut sl[0u64])
+    marrow.state_release<std.Box<GovernorState>>(move lease)
+    marrow.state_drop_server<std.Box<GovernorState>>()
+}
+
+pub fn on_config_reload() needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    sl[0u64].config_dirty = true
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+
+    if sl[0u64].config_dirty {
+        sl[0u64].cfg = read_config()
+        sl[0u64].pressure.cfg = sl[0u64].cfg.pressure
+        sl[0u64].config_dirty = false
+    }
+    sl[0u64].tick += 1u64
+
+    // 1. Always track `/tick` freeze/sprint/rate state so even a disabled governor reports accurate flags.
+    let prev_flags: u8 = sl[0u64].tick_flags
+    let frozen_now: bool = false
+    let sprinting_now: bool = false
+    let tick_rate_now: f32 = 20.0f32
+    if marrow.WorldRead.server_tick_state() is .Some(ts) {
+        frozen_now = ts.frozen && !ts.stepping && !ts.runs_normally
+        sprinting_now = ts.sprinting
+        tick_rate_now = ts.tick_rate
+    }
+    let next_flags: u8 = (if frozen_now { pulse_core.GOV_FLAG_FROZEN } else { 0u8 })
+        | (if sprinting_now { pulse_core.GOV_FLAG_SPRINTING } else { 0u8 })
+    sl[0u64].tick_flags = next_flags
+    sl[0u64].target_tick_rate = tick_rate_now
+
+    if !sl[0u64].cfg.enabled {
+        let was_pressured: bool = sl[0u64].pressure.level != pulse_core.PRESSURE_GREEN
+        sl[0u64].pressure = pulse_core.PressureTracker.new(sl[0u64].cfg.pressure)
+        sl[0u64].chunks.clear()
+        sl[0u64].stuck_nav.clear()
+        let _ = wake_all_mobs(mut sl[0u64])
+        if was_pressured || next_flags != prev_flags {
+            broadcast_pressure(sl[0u64])
+        }
+        return
+    }
+
+    let should_broadcast: bool = next_flags != prev_flags
+    let run_mode: pulse_core.TickRunMode = if frozen_now {
+        .Frozen
+    } else if sprinting_now {
+        .Sprinting
+    } else {
+        .Normal
+    }
+
+    // 2. Sample server rolling MSPT every 5 ticks (4 Hz) or immediately on freeze/sprint transition.
+    if sl[0u64].tick % 5u64 == 0u64 || should_broadcast {
+        let name_buf: [u8; 4] = [0u8; 4]
+        if marrow.WorldRead.world_telemetry(0i32, mut name_buf) is .Some(tel) {
+            if sl[0u64].pressure.update_tick_state(tel.avg_tick_time_ns, tick_rate_now, run_mode) {
+                should_broadcast = true
+            }
+        } else if run_mode != .Normal {
+            if sl[0u64].pressure.update_tick_state(0i64, tick_rate_now, run_mode) {
+                should_broadcast = true
+            }
+        }
+    }
+    if should_broadcast {
+        broadcast_pressure(sl[0u64])
+    }
+
+    let players: Vec<PlayerAnchor> = Vec.new<PlayerAnchor>()
+    collect_players(mut sl[0u64], mut players)
+
+    // 3. Always check hibernated mobs every tick so player approach or freeze/sprint wakes them immediately.
+    maintain_hibernated(mut sl[0u64], players.view_of())
+
+    // 4. Periodic amortized hot-chunk & mob scan (skipped while `/tick freeze` is active).
+    let interval: u64 = sl[0u64].cfg.scan_interval_ticks.to_u64()
+    if !frozen_now && (sl[0u64].tick - sl[0u64].last_scan_tick >= interval) {
+        sl[0u64].last_scan_tick = sl[0u64].tick
+        scan_active_chunks(mut sl[0u64], players.view_of())
+        sl[0u64].chunks.prune_stale(sl[0u64].tick, interval * 6u64)
+        prune_stuck_tracks(mut sl[0u64], interval * 4u64)
+    }
+}
+
+pub fn on_xp_orb() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    handle_xp_orb(mut sl[0u64])
+}
+
+pub fn on_combat_damage() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = try_claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    let info: marrow.CombatEventInfo = marrow.Core.combat_info()
+    if info.target_id != 0u64 {
+        let _ = wake_entity(mut sl[0u64], info.target_id)
+        let _ = sl[0u64].stuck_nav.remove(info.target_id)
+    }
+    if info.attacker_id != 0u64 {
+        let _ = wake_entity(mut sl[0u64], info.attacker_id)
+    }
+}
+
+pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = try_claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    if marrow.WorldRead.entity_interact_event() is .Some(ev) {
+        let _ = wake_entity(mut sl[0u64], ev.target_id.bits)
+        let _ = sl[0u64].stuck_nav.remove(ev.target_id.bits)
+    }
+}
+
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = try_claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    if !sl[0u64].hibernated.is_empty() {
+        let ev: marrow.EventContext = marrow.Core.event_context()
+        let _ = wake_near_block(mut sl[0u64], ev.dim, ev.x, ev.y, ev.z, 8.0f64)
+    }
+}
+
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = try_claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    if !sl[0u64].hibernated.is_empty() {
+        let ev: marrow.EventContext = marrow.Core.event_context()
+        let _ = wake_near_block(mut sl[0u64], ev.dim, ev.x, ev.y, ev.z, 8.0f64)
+    }
+}
+
+pub fn on_chunk_unload() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Ready { lease } = try_claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    // Marrow runtime populates `ev.cx`/`ev.cz` with chunk coords and `ev.x`/`ev.z` with block origins.
+    let ck: pulse_core.ChunkKey = pulse_core.ChunkKey { dim: ev.dim, cx: ev.cx, cz: ev.cz }
+    let _ = wake_chunk_mobs(mut sl[0u64], ck)
+    sl[0u64].chunks.remove(ck)
+}
+
+pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let cmd: marrow.CommandEvent = marrow.current_command_event()
+    let words: Vec<str> = Vec.new<str>()
+    for w in cmd.text.split(" ") {
+        if !w.is_empty() {
+            words.push(w.clone())
+        }
+    }
+    if words.is_empty() {
+        return
+    }
+    let head: str = words[0u64].clone()
+    if head != "tpsgov" && head != "/tpsgov" && head != "tpsg" && head != "/tpsg" {
+        return
+    }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    let reply: str = dispatch_command(mut sl[0u64], cmd.perm_level, words)
+    if cmd.sender_id == 0u32 {
+        marrow.Core.log(.Info, reply)
+    } else {
+        let _ = marrow.Net.send_system_message(cmd.sender_id, marrow.MSG_KIND_SYSTEM, reply)
+    }
+}
+
+pub fn on_service_call(
+    _slot: u32,
+    _caps: u64,
+    service: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return [] }
+    defer marrow.state_release<std.Box<GovernorState>>(move lease)
+    let sl: [GovernorState] = std.Box.view_of_mut<GovernorState>(mut lease.value)
+    handle_service_call(mut sl[0u64], service, op, req)
+}

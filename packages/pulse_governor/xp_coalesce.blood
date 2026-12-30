@@ -1,0 +1,59 @@
+namespace pulse_governor
+
+// Non-invasive `HOOK_XP_ORB` coalescer powered by Marrow v0.3.25 `XP_ORB_EV_SPAWN` + `entity_query_infos`.
+//
+// `XP_ORB_EV_SPAWN` fires ONCE per awarded XP orb (before vanilla checks nearby candidates),
+// with `orb_id == ENTITY_NULL`, `other_value` = incoming XP value, `other_count == 1`, and
+// `pos`/`dim` = spawn position. Cancelling skips both vanilla merging and spawning a new entity.
+// One filtered `entity_query_infos` call locates a matching alive orb within `xp_merge_radius`,
+// increments its stack count, refreshes its age, and cancels the duplicate spawn cleanly.
+
+pub fn handle_xp_orb(mut st: GovernorState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !st.cfg.enabled || !st.cfg.xp_merge_enabled {
+        return
+    }
+    let .Some(ev) = marrow.WorldRead.xp_orb_event() else { return }
+    if ev.kind != marrow.XP_ORB_EV_SPAWN {
+        return
+    }
+    let incoming_val: i32 = ev.other_value
+    let incoming_cnt: i32 = if ev.other_count > 0i32 { ev.other_count } else { 1i32 }
+    if incoming_val <= 0i32 {
+        return
+    }
+
+    let r: f64 = st.cfg.xp_merge_radius.to_f64()
+    let min_p: marrow.Vec3d = marrow.Vec3d { x: ev.pos.x - r, y: ev.pos.y - r, z: ev.pos.z - r }
+    let max_p: marrow.Vec3d = marrow.Vec3d { x: ev.pos.x + r, y: ev.pos.y + r, z: ev.pos.z + r }
+    let (_, written): (u64, u64) = query_entities_batched(mut st, ev.dim, min_p, max_p, st.hashes.xp_orb)
+
+    for i in 0u64..written {
+        let cand: ai.EntityId = st.scan_ids[i]
+        let info: marrow.EntityInfo = st.scan_infos[i]
+        if ai.EntityId.is_null(cand) {
+            continue
+        }
+        if info.dim != ev.dim || (info.flags & marrow.ENTITY_FLAG_DEAD) != 0u32 {
+            continue
+        }
+        let .Some(orb) = marrow.WorldRead.xp_orb_get(cand) else { continue }
+        if orb.value != incoming_val || orb.count <= 0i32 {
+            continue
+        }
+        if orb.count > st.cfg.xp_merge_max_count - incoming_cnt {
+            continue
+        }
+        // Increment existing orb stack count and refresh age, then cancel the duplicate spawn.
+        if marrow.WorldWrite.xp_orb_set(
+            cand,
+            orb.value,
+            orb.count + incoming_cnt,
+            0i32,
+            marrow.XP_ORB_SET_COUNT | marrow.XP_ORB_SET_AGE,
+        ) {
+            marrow.Core.cancel_event()
+            st.xp_orbs_merged += 1u64
+            return
+        }
+    }
+}

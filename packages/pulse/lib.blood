@@ -1,0 +1,190 @@
+namespace pulse
+
+// Pulse server mod adapter for `pulse.sim.v1` / `pulse.sim.v2` (and legacy
+// `blood_marrow.sim_sched_host.v1` / `.v2` aliases).
+//
+// Self-contained and independent of `pulse-governor` and `pulse-kit`: requires only
+// `WorldRead`, `Save`, and `Core`, persisting `(world_epoch, world_sim_tick, settlement_seq)`
+// atomically across world saves and server restarts.
+
+priv fn is_supported_service(service: u64) -> bool {
+    service == marrow.service_hash(PULSE_SERVICE_V1)
+        || service == marrow.service_hash(PULSE_SERVICE_V2)
+        || service == marrow.service_hash(LEGACY_SIM_HOST_SERVICE_V1)
+        || service == marrow.service_hash(LEGACY_SIM_HOST_SERVICE_V2)
+}
+
+priv struct HostRuntimeState {
+    priv engine: SimHostEngine
+    priv epoch_seeded: bool
+}
+
+priv fn make_boxed_state() -> std.Box<HostRuntimeState> {
+    std.Box.new<HostRuntimeState>(HostRuntimeState {
+        engine: SimHostEngine.new(1u32),
+        epoch_seeded: false,
+    })
+}
+
+priv fn claim_state() -> Option<marrow.StateLease<std.Box<HostRuntimeState>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<HostRuntimeState>>(make_boxed_state)
+}
+
+priv fn ensure_epoch_seeded(mut rt: HostRuntimeState) needs { marrow.Core } {
+    if !rt.epoch_seeded {
+        rt.epoch_seeded = true
+        rt.engine.instance_epoch = derive_instance_epoch(marrow.Core.wall_time_ns(), marrow.Core.unix_time_s())
+    }
+}
+
+priv fn persist_world_clock(mut rt: HostRuntimeState) needs { marrow.Save } {
+    if !rt.engine.world_clock_loaded {
+        return
+    }
+    let buf: [u8; 32] = [0u8; 32]
+    if pulse_core.encode_world_clock(mut buf, rt.engine.world_clock) {
+        if marrow.Save.save_blob(pulse_core.WORLD_CLOCK_BLOB_KEY, buf) {
+            rt.engine.clock_dirty = false
+            rt.engine.last_saved_world_tick = rt.engine.world_clock.world_sim_tick
+        }
+    }
+}
+
+/// Loads persisted `WorldSimClock` from `Save.load_blob`.
+/// Returns:
+/// - `.Some((clk, false))` when an existing valid blob was loaded
+/// - `.Some((fresh_clk, true))` ONLY when host confirmed blob absent (`-1`)
+/// - `.None` when host save store is not ready or errored (`<= -2`) or blob was corrupt
+///   (never overwrites a real save with tick 0 on transient `<= -2`!).
+priv fn read_or_create_world_clock(rt: HostRuntimeState) -> Option<(pulse_core.WorldSimClock, bool)> needs { marrow.Core, marrow.Save } {
+    let buf: [u8; 32] = [0u8; 32]
+    let n: i64 = marrow.Save.load_blob(pulse_core.WORLD_CLOCK_BLOB_KEY, mut buf)
+    if n == pulse_core.WORLD_CLOCK_BYTES.to_i64() {
+        if pulse_core.decode_world_clock(buf) is .Some(clk) {
+            return .Some((clk, false))
+        }
+        return .None
+    }
+    if n == -1i64 {
+        let fresh_ep: u64 = pulse_core.derive_world_epoch(
+            marrow.Core.wall_time_ns(),
+            marrow.Core.unix_time_s(),
+            rt.engine.instance_epoch.to_u64(),
+        )
+        return .Some((pulse_core.WorldSimClock.new(fresh_ep), true))
+    }
+    .None
+}
+
+priv fn load_or_init_world_clock(mut rt: HostRuntimeState) needs { marrow.Core, marrow.Save } {
+    if read_or_create_world_clock(rt) is .Some((clk, is_new)) {
+        rt.engine.load_world_clock(clk)
+        if is_new {
+            persist_world_clock(mut rt)
+        }
+    } else {
+        // Save files not mounted or transient read failure: reset per-world ephemeral state
+        // and leave `world_clock_loaded = false` so callers see `CLOCK_FLAG_PERSISTED_LOADED == 0`.
+        rt.engine.world_clock_loaded = false
+        rt.engine.clock_dirty = false
+    }
+}
+
+priv fn ensure_world_clock_attached(mut rt: HostRuntimeState) needs { marrow.Core, marrow.Save } {
+    if !rt.engine.world_clock_loaded {
+        if read_or_create_world_clock(rt) is .Some((clk, is_new)) {
+            rt.engine.attach_world_clock(clk)
+            if is_new {
+                persist_world_clock(mut rt)
+            }
+        }
+    }
+}
+
+priv fn sample_host_clock(prev_tick_flags: u8) -> HostClockSample needs { marrow.Core, marrow.WorldRead } {
+    let host_tick: u64 = marrow.Core.tick()
+    if marrow.WorldRead.server_tick_state() is .Some(ts) {
+        let frozen_flag: bool = ts.frozen && !ts.stepping && !ts.runs_normally
+        return HostClockSample {
+            host_tick,
+            runs_normally: ts.runs_normally,
+            frozen_flag,
+            sprinting_flag: ts.sprinting,
+        }
+    }
+    // Fail closed when `WorldRead.server_tick_state()` is absent (for example on the
+    // terminal `ServerTick` during `/stop` after normal play or `/tick freeze`): never
+    // invent a phantom running tick, and preserve the previous freeze/sprint flags.
+    HostClockSample {
+        host_tick,
+        runs_normally: false,
+        frozen_flag: (prev_tick_flags & pulse_core.GOV_FLAG_FROZEN) != 0u8,
+        sprinting_flag: (prev_tick_flags & pulse_core.GOV_FLAG_SPRINTING) != 0u8,
+    }
+}
+
+pub fn on_init() needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<HostRuntimeState>>(move lease)
+    let sl: [HostRuntimeState] = std.Box.view_of_mut<HostRuntimeState>(mut lease.value)
+    ensure_epoch_seeded(mut sl[0u64])
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<HostRuntimeState>>(move lease)
+    let sl: [HostRuntimeState] = std.Box.view_of_mut<HostRuntimeState>(mut lease.value)
+    ensure_epoch_seeded(mut sl[0u64])
+    load_or_init_world_clock(mut sl[0u64])
+}
+
+pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+    if marrow.state_try_claim_server<std.Box<HostRuntimeState>>() is .Ready { lease } {
+        let sl: [HostRuntimeState] = std.Box.view_of_mut<HostRuntimeState>(mut lease.value)
+        persist_world_clock(mut sl[0u64])
+        marrow.state_release<std.Box<HostRuntimeState>>(move lease)
+    }
+    marrow.state_drop_server<std.Box<HostRuntimeState>>()
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<HostRuntimeState>>(move lease)
+    let sl: [HostRuntimeState] = std.Box.view_of_mut<HostRuntimeState>(mut lease.value)
+    ensure_epoch_seeded(mut sl[0u64])
+    ensure_world_clock_attached(mut sl[0u64])
+    let sample: HostClockSample = sample_host_clock(sl[0u64].engine.tick_flags)
+    sl[0u64].engine.sync_clock(sample, .ServerTickHook)
+    // Keep the runtime's 32-byte Save blob current on every running tick advance; Marrow coalesces
+    // disk writes (~2s) and flushes atomically on world save, disconnect, and clean shutdown
+    // without requiring `.WorldWrite` or `.WorldSave`.
+    if sl[0u64].engine.clock_dirty {
+        persist_world_clock(mut sl[0u64])
+    }
+}
+
+pub fn on_service_call(
+    caller_slot: u32,
+    _caller_caps: u64,
+    service: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    if !is_supported_service(service) {
+        return []
+    }
+    let .Some(lease) = claim_state() else { return [] }
+    defer marrow.state_release<std.Box<HostRuntimeState>>(move lease)
+    let sl: [HostRuntimeState] = std.Box.view_of_mut<HostRuntimeState>(mut lease.value)
+    ensure_epoch_seeded(mut sl[0u64])
+    let sample: HostClockSample = sample_host_clock(sl[0u64].engine.tick_flags)
+    if sample.host_tick > 0u64 || op >= OP_WORLD_CLOCK {
+        ensure_world_clock_attached(mut sl[0u64])
+    }
+    sl[0u64].engine.sync_clock(sample, .ServiceCall)
+    let resp: Vec<u8> = sl[0u64].engine.handle_call(caller_slot, op, req)
+    if (op == OP_ISLAND_SETTLE || op == OP_WORLD_CLOCK) && sl[0u64].engine.clock_dirty {
+        persist_world_clock(mut sl[0u64])
+    }
+    resp
+}

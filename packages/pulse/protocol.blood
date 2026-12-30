@@ -1,0 +1,699 @@
+namespace pulse
+
+// Versioned binary wire ABI for Pulse (`pulse.sim.v1` / `pulse.sim.v2` and legacy
+// `blood_marrow.sim_sched_host.v1` / `.v2` aliases): v1 ops 1..5 + additive v2 ops 6..9.
+//
+// All multi-byte integers are little-endian. Every request and response starts with
+// a 4-byte header:
+//   [0..2] version: u16 (= 1)
+//   [2..4] status_or_meta: u16
+
+/// Canonical Marrow `service_bus` identifiers provided by `pulse`.
+pub const PULSE_SERVICE_V1: str = "pulse.sim.v1"
+pub const PULSE_SERVICE_V2: str = "pulse.sim.v2"
+/// Backwards-compatible legacy service aliases preserved for existing consumers.
+pub const LEGACY_SIM_HOST_SERVICE_V1: str = "blood_marrow.sim_sched_host.v1"
+pub const LEGACY_SIM_HOST_SERVICE_V2: str = "blood_marrow.sim_sched_host.v2"
+/// Primary service identifier alias.
+pub const SIM_HOST_SERVICE_NAME: str = PULSE_SERVICE_V1
+
+/// Wire protocol version (`1`).
+pub const SIM_HOST_PROTO_VERSION: u16 = 1u16
+
+/// v1 Opcode 1: query provider status, feature bits, instance epoch, and current session `sim_tick`.
+pub const OP_PING_STATUS: u16 = 1u16
+/// v1 Opcode 2: batched upsert / sleep / wake / cancel / UI-pin mutations for `caller_slot`.
+pub const OP_BATCH_UPSERT: u16 = 2u16
+/// v1 Opcode 3: optional batched chunk visibility updates for `caller_slot`.
+pub const OP_BATCH_CHUNK_VIS: u16 = 3u16
+/// v1 Opcode 4: single per-tick batched drain of due deadlines / active nodes for `caller_slot`.
+pub const OP_DRAIN_DUE: u16 = 4u16
+/// v1 Opcode 5: clear all state for `caller_slot` and mark the caller bound in this instance.
+pub const OP_RESET_CALLER: u16 = 5u16
+/// v2 Opcode 6: query durable persisted world simulation clock (`world_epoch`, `world_sim_tick`, `settlement_seq`).
+pub const OP_WORLD_CLOCK: u16 = 6u16
+/// v2 Opcode 7: upsert a declarative `AutomationIsland` (nodes + edges) for `caller_slot`.
+pub const OP_ISLAND_UPSERT: u16 = 7u16
+/// v2 Opcode 8: demand-driven bounded exact settlement of an `AutomationIsland` for `caller_slot`.
+pub const OP_ISLAND_SETTLE: u16 = 8u16
+/// v2 Opcode 9: idempotently remove an `AutomationIsland` for `caller_slot`.
+pub const OP_ISLAND_REMOVE: u16 = 9u16
+
+pub const STATUS_OK: u16 = 0u16
+pub const STATUS_BAD_VERSION: u16 = 1u16
+pub const STATUS_BAD_LENGTH: u16 = 2u16
+pub const STATUS_UNKNOWN_OP: u16 = 3u16
+pub const STATUS_OVER_LIMIT: u16 = 4u16
+/// Returned by `OP_DRAIN_DUE` when `caller_slot` has no bound state in this provider instance.
+pub const STATUS_NEEDS_RESYNC: u16 = 5u16
+/// Returned by `OP_ISLAND_SETTLE` when `expected_topology_rev != 0` does not match the stored island.
+pub const STATUS_TOPOLOGY_MISMATCH: u16 = 6u16
+/// Returned by `OP_ISLAND_SETTLE` when `island_id` does not exist for `caller_slot`.
+pub const STATUS_NOT_FOUND: u16 = 7u16
+
+/// `OP_BATCH_UPSERT` actions.
+pub const ACTION_UPSERT_ACTIVE: u8 = 0u8
+pub const ACTION_SLEEP_UNTIL: u8 = 1u8
+pub const ACTION_WAKE_NOW: u8 = 2u8
+pub const ACTION_CANCEL: u8 = 3u8
+pub const ACTION_SET_UI_PIN: u8 = 4u8
+
+pub const UPSERT_FLAG_HEADLESS_UNLOADED: u8 = 1u8 << 0u8
+pub const UPSERT_FLAG_UI_PINNED: u8 = 1u8 << 1u8
+
+/// `OP_DRAIN_DUE` request flag bit 0: suppress/drop unloaded catch-up.
+pub const DRAIN_FLAG_ZERO_UNLOADED_CATCHUP: u16 = 1u16 << 0u16
+
+/// `OP_DRAIN_DUE` item_flags bits.
+pub const ITEM_FLAG_LOADED: u8 = 1u8 << 0u8
+pub const ITEM_FLAG_OBSERVED: u8 = 1u8 << 1u8
+pub const ITEM_FLAG_WOKE_FROM_SLEEP: u8 = 1u8 << 2u8
+
+/// `OP_WORLD_CLOCK` `clock_flags` bits.
+pub const CLOCK_FLAG_PERSISTED_LOADED: u8 = 1u8 << 0u8
+pub const CLOCK_FLAG_RUNS_NORMALLY: u8 = 1u8 << 1u8
+
+/// `OP_ISLAND_UPSERT` header flags.
+pub const ISLAND_FLAG_OFFSCREEN_ELIGIBLE: u16 = 1u16 << 0u16
+
+/// `OP_ISLAND_SETTLE` request flags.
+pub const SETTLE_FLAG_RESPECT_FREEZE: u16 = 1u16 << 0u16
+
+/// `OP_ISLAND_SETTLE` response `settle_flags` bits.
+pub const SETTLE_RESP_FLAG_COMPLETED: u8 = 1u8 << 0u8
+pub const SETTLE_RESP_FLAG_STALLED: u8 = 1u8 << 1u8
+
+/// `OP_PING_STATUS` feature_flags bits.
+pub const FEAT_ONESHOT_EXACT: u16 = 1u16 << 0u16
+pub const FEAT_ZERO_UNLOADED_CATCHUP: u16 = 1u16 << 1u16
+pub const FEAT_CALLER_RESYNC_DETECT: u16 = 1u16 << 2u16
+pub const FEAT_INSTANCE_EPOCH_IN_PING: u16 = 1u16 << 3u16
+pub const FEAT_PERSISTED_WORLD_CLOCK: u16 = 1u16 << 4u16
+pub const FEAT_DECLARATIVE_ISLANDS: u16 = 1u16 << 5u16
+
+pub const SIM_HOST_FEATURES: u16 = FEAT_ONESHOT_EXACT
+    | FEAT_ZERO_UNLOADED_CATCHUP
+    | FEAT_CALLER_RESYNC_DETECT
+    | FEAT_INSTANCE_EPOCH_IN_PING
+    | FEAT_PERSISTED_WORLD_CLOCK
+    | FEAT_DECLARATIVE_ISLANDS
+
+pub const HDR_BYTES: u64 = 4u64
+pub const PING_RESP_BYTES: u64 = 24u64
+pub const UPSERT_REC_BYTES: u64 = 32u64
+pub const CHUNK_VIS_REC_BYTES: u64 = 16u64
+pub const BATCH_ACK_BYTES: u64 = 8u64
+pub const DRAIN_REQ_BYTES: u64 = 16u64
+pub const DRAIN_RESP_HDR_BYTES: u64 = 16u64
+pub const DRAIN_ITEM_BYTES: u64 = 24u64
+pub const WORLD_CLOCK_RESP_BYTES: u64 = 32u64
+pub const ISLAND_UPSERT_HDR_BYTES: u64 = 24u64
+pub const ISLAND_NODE_WIRE_BYTES: u64 = 96u64
+pub const ISLAND_EDGE_WIRE_BYTES: u64 = 48u64
+pub const ISLAND_UPSERT_RESP_BYTES: u64 = 16u64
+pub const ISLAND_SETTLE_REQ_BYTES: u64 = 32u64
+pub const ISLAND_SETTLE_RESP_HDR_BYTES: u64 = 40u64
+pub const ISLAND_SETTLED_NODE_BYTES: u64 = 40u64
+pub const ISLAND_REMOVE_REQ_BYTES: u64 = 12u64
+
+/// Wire caps matching Marrow's `256 KiB` `SERVICE_MAX_IO_BYTES`.
+pub const MAX_DRAIN_WIRE_ITEMS: u64 = 10_922u64
+pub const MAX_BATCH_UPSERT_RECS: u64 = 8_191u64
+pub const MAX_BATCH_CHUNK_VIS_RECS: u64 = 16_383u64
+pub const MAX_ISLAND_NODES_PER_RPC: u64 = 2_048u64
+pub const MAX_ISLAND_EDGES_PER_RPC: u64 = 4_096u64
+
+pub const VIS_UNLOADED: u8 = 0u8
+pub const VIS_LOADED_UNOBSERVED: u8 = 1u8
+pub const VIS_LOADED_OBSERVED: u8 = 2u8
+
+@derive(Copy, Eq)
+pub struct UpsertRecord {
+    pub node_id: u64
+    pub chunk: pulse_core.ChunkKey
+    pub wake_tick: u64
+    pub action: u8
+    pub flags: u8
+}
+
+@derive(Copy, Eq)
+pub struct ChunkVisRecord {
+    pub chunk: pulse_core.ChunkKey
+    pub vis: pulse_core.ChunkVisibility
+}
+
+@derive(Copy, Eq)
+pub struct DrainRequest {
+    pub flags: u16
+    pub max_steps: u32
+    pub min_steps: u32
+}
+
+@derive(Copy, Eq)
+pub struct DueItem {
+    pub node_id: u64
+    pub elapsed_ticks: u64
+    pub budget_scale_q8: u16
+    pub stride: u8
+    pub item_flags: u8
+}
+
+@derive(Copy, Eq)
+pub struct PingResponse {
+    pub status: u16
+    pub pressure_level: u8
+    pub global_stride: u8
+    pub unloaded_stride: u8
+    pub tick_flags: u8
+    pub budget_scale_q8: u16
+    pub feature_flags: u16
+    pub instance_epoch: u32
+    pub sim_tick: u64
+}
+
+@derive(Copy, Eq)
+pub struct WorldClockResponse {
+    pub status: u16
+    pub tick_flags: u8
+    pub clock_flags: u8
+    pub world_epoch: u64
+    pub world_sim_tick: u64
+    pub settlement_seq: u64
+}
+
+@derive(Copy, Eq)
+pub struct IslandSettleRequest {
+    pub flags: u16
+    pub island_id: u64
+    pub max_offscreen_ticks: u64
+    pub max_events: u32
+    pub expected_topology_rev: u64
+}
+
+@derive(Copy, Eq)
+pub struct IslandSettleRespHdr {
+    pub status: u16
+    pub node_count: u16
+    pub settle_flags: u8
+    pub tick_flags: u8
+    pub settled_world_tick: u64
+    pub simulated_ticks: u64
+    pub settlement_seq: u64
+    pub events_executed: u32
+}
+
+@derive(Copy, Eq)
+pub struct IslandSettledNode {
+    pub id: u64
+    pub stored: u64
+    pub secondary_stored: u64
+    pub energy_stored: u64
+    pub progress_ticks: u64
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_hdr(mut dst: [u8], status_or_meta: u16) -> bool {
+    if dst.len() < HDR_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, status_or_meta)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn validate_empty_req(src: [u8]) -> u16 {
+    if src.len() != HDR_BYTES {
+        return STATUS_BAD_LENGTH
+    }
+    if wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+        return STATUS_BAD_VERSION
+    }
+    if wire.get_u16_le(src, 2u64) != 0u16 {
+        return STATUS_BAD_LENGTH
+    }
+    STATUS_OK
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_ping_resp(
+    mut dst: [u8],
+    tick_flags: u8,
+    instance_epoch: u32,
+    sim_tick: u64,
+) -> bool {
+    if dst.len() < PING_RESP_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, STATUS_OK)
+    dst[4u64] = pulse_core.PRESSURE_GREEN
+    dst[5u64] = 1u8
+    dst[6u64] = 1u8
+    dst[7u64] = tick_flags
+    wire.put_u16_le(mut dst, 8u64, pulse_core.BUDGET_FULL_Q8)
+    wire.put_u16_le(mut dst, 10u64, SIM_HOST_FEATURES)
+    wire.put_u32_le(mut dst, 12u64, instance_epoch)
+    wire.put_u64_le(mut dst, 16u64, sim_tick)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_ping_resp(src: [u8]) -> Option<PingResponse> {
+    if src.len() != PING_RESP_BYTES {
+        return .None
+    }
+    if wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+        return .None
+    }
+    .Some(PingResponse {
+        status: wire.get_u16_le(src, 2u64),
+        pressure_level: src[4u64],
+        global_stride: src[5u64],
+        unloaded_stride: src[6u64],
+        tick_flags: src[7u64],
+        budget_scale_q8: wire.get_u16_le(src, 8u64),
+        feature_flags: wire.get_u16_le(src, 10u64),
+        instance_epoch: wire.get_u32_le(src, 12u64),
+        sim_tick: wire.get_u64_le(src, 16u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_world_clock_resp(
+    mut dst: [u8],
+    tick_flags: u8,
+    clock_flags: u8,
+    clock: pulse_core.WorldSimClock,
+) -> bool {
+    if dst.len() < WORLD_CLOCK_RESP_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, STATUS_OK)
+    dst[4u64] = tick_flags
+    dst[5u64] = clock_flags
+    wire.put_u16_le(mut dst, 6u64, 0u16)
+    wire.put_u64_le(mut dst, 8u64, clock.world_epoch)
+    wire.put_u64_le(mut dst, 16u64, clock.world_sim_tick)
+    wire.put_u64_le(mut dst, 24u64, clock.settlement_seq)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_world_clock_resp(src: [u8]) -> Option<WorldClockResponse> {
+    if src.len() != WORLD_CLOCK_RESP_BYTES || wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+        return .None
+    }
+    .Some(WorldClockResponse {
+        status: wire.get_u16_le(src, 2u64),
+        tick_flags: src[4u64],
+        clock_flags: src[5u64],
+        world_epoch: wire.get_u64_le(src, 8u64),
+        world_sim_tick: wire.get_u64_le(src, 16u64),
+        settlement_seq: wire.get_u64_le(src, 24u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_batch_ack(mut dst: [u8], status: u16, count: u32) -> bool {
+    if dst.len() < BATCH_ACK_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, status)
+    wire.put_u32_le(mut dst, 4u64, count)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_upsert_record(mut dst: [u8], off: u64, rec: UpsertRecord) -> bool {
+    if off > dst.len() || dst.len() - off < UPSERT_REC_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, rec.node_id)
+    wire.put_i32_le(mut dst, off + 8u64, rec.chunk.dim)
+    wire.put_i32_le(mut dst, off + 12u64, rec.chunk.cx)
+    wire.put_i32_le(mut dst, off + 16u64, rec.chunk.cz)
+    wire.put_u64_le(mut dst, off + 20u64, rec.wake_tick)
+    dst[off + 28u64] = rec.action
+    dst[off + 29u64] = rec.flags
+    wire.put_u16_le(mut dst, off + 30u64, 0u16)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_upsert_record(src: [u8], off: u64) -> Option<UpsertRecord> {
+    if off > src.len() || src.len() - off < UPSERT_REC_BYTES {
+        return .None
+    }
+    let action: u8 = src[off + 28u64]
+    let flags: u8 = src[off + 29u64]
+    let reserved: u16 = wire.get_u16_le(src, off + 30u64)
+    if action > ACTION_SET_UI_PIN || reserved != 0u16 {
+        return .None
+    }
+    .Some(UpsertRecord {
+        node_id: wire.get_u64_le(src, off + 0u64),
+        chunk: pulse_core.ChunkKey {
+            dim: wire.get_i32_le(src, off + 8u64),
+            cx: wire.get_i32_le(src, off + 12u64),
+            cz: wire.get_i32_le(src, off + 16u64),
+        },
+        wake_tick: wire.get_u64_le(src, off + 20u64),
+        action,
+        flags,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_chunk_vis_record(mut dst: [u8], off: u64, rec: ChunkVisRecord) -> bool {
+    if off > dst.len() || dst.len() - off < CHUNK_VIS_REC_BYTES {
+        return false
+    }
+    wire.put_i32_le(mut dst, off + 0u64, rec.chunk.dim)
+    wire.put_i32_le(mut dst, off + 4u64, rec.chunk.cx)
+    wire.put_i32_le(mut dst, off + 8u64, rec.chunk.cz)
+    dst[off + 12u64] = match rec.vis {
+        .Unloaded => VIS_UNLOADED,
+        .LoadedUnobserved => VIS_LOADED_UNOBSERVED,
+        .LoadedObserved => VIS_LOADED_OBSERVED,
+    }
+    dst[off + 13u64] = 0u8
+    dst[off + 14u64] = 0u8
+    dst[off + 15u64] = 0u8
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_chunk_vis_record(src: [u8], off: u64) -> Option<ChunkVisRecord> {
+    if off > src.len() || src.len() - off < CHUNK_VIS_REC_BYTES {
+        return .None
+    }
+    let vis_raw: u8 = src[off + 12u64]
+    let vis: pulse_core.ChunkVisibility = if vis_raw == VIS_UNLOADED {
+        .Unloaded
+    } else if vis_raw == VIS_LOADED_UNOBSERVED {
+        .LoadedUnobserved
+    } else if vis_raw == VIS_LOADED_OBSERVED {
+        .LoadedObserved
+    } else {
+        return .None
+    }
+    if src[off + 13u64] != 0u8 || src[off + 14u64] != 0u8 || src[off + 15u64] != 0u8 {
+        return .None
+    }
+    .Some(ChunkVisRecord {
+        chunk: pulse_core.ChunkKey {
+            dim: wire.get_i32_le(src, off + 0u64),
+            cx: wire.get_i32_le(src, off + 4u64),
+            cz: wire.get_i32_le(src, off + 8u64),
+        },
+        vis,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_drain_req(mut dst: [u8], req: DrainRequest) -> bool {
+    if dst.len() < DRAIN_REQ_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, req.flags)
+    wire.put_u32_le(mut dst, 4u64, req.max_steps)
+    wire.put_u32_le(mut dst, 8u64, req.min_steps)
+    wire.put_u32_le(mut dst, 12u64, 0u32)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_drain_req(src: [u8]) -> (u16, DrainRequest) {
+    let empty: DrainRequest = DrainRequest { flags: 0u16, max_steps: 0u32, min_steps: 0u32 }
+    if src.len() != DRAIN_REQ_BYTES {
+        return (STATUS_BAD_LENGTH, empty)
+    }
+    if wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+        return (STATUS_BAD_VERSION, empty)
+    }
+    if wire.get_u32_le(src, 12u64) != 0u32 {
+        return (STATUS_BAD_LENGTH, empty)
+    }
+    (STATUS_OK, DrainRequest {
+        flags: wire.get_u16_le(src, 2u64),
+        max_steps: wire.get_u32_le(src, 4u64),
+        min_steps: wire.get_u32_le(src, 8u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_drain_resp_hdr(
+    mut dst: [u8],
+    status: u16,
+    count: u16,
+    tick_flags: u8,
+    sim_tick: u64,
+) -> bool {
+    if dst.len() < DRAIN_RESP_HDR_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, status)
+    wire.put_u16_le(mut dst, 4u64, count)
+    dst[6u64] = pulse_core.PRESSURE_GREEN
+    dst[7u64] = tick_flags
+    wire.put_u64_le(mut dst, 8u64, sim_tick)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_due_item(mut dst: [u8], off: u64, item: DueItem) -> bool {
+    if off > dst.len() || dst.len() - off < DRAIN_ITEM_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, item.node_id)
+    wire.put_u64_le(mut dst, off + 8u64, item.elapsed_ticks)
+    wire.put_u16_le(mut dst, off + 16u64, item.budget_scale_q8)
+    dst[off + 18u64] = item.stride
+    dst[off + 19u64] = item.item_flags
+    wire.put_u32_le(mut dst, off + 20u64, 0u32)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_due_item(src: [u8], off: u64) -> Option<DueItem> {
+    if off > src.len() || src.len() - off < DRAIN_ITEM_BYTES {
+        return .None
+    }
+    .Some(DueItem {
+        node_id: wire.get_u64_le(src, off + 0u64),
+        elapsed_ticks: wire.get_u64_le(src, off + 8u64),
+        budget_scale_q8: wire.get_u16_le(src, off + 16u64),
+        stride: src[off + 18u64],
+        item_flags: src[off + 19u64],
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_island_node_wire(mut dst: [u8], off: u64, nd: pulse_core.IslandNode) -> bool {
+    if off > dst.len() || dst.len() - off < ISLAND_NODE_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, nd.id)
+    dst[off + 8u64] = pulse_core.node_kind_to_u8(nd.kind)
+    dst[off + 9u64] = nd.flags
+    for p in 10u64..16u64 {
+        dst[off + p] = 0u8
+    }
+    wire.put_u64_le(mut dst, off + 16u64, nd.domain)
+    wire.put_u64_le(mut dst, off + 24u64, nd.stored)
+    wire.put_u64_le(mut dst, off + 32u64, nd.capacity)
+    wire.put_u64_le(mut dst, off + 40u64, nd.secondary_stored)
+    wire.put_u64_le(mut dst, off + 48u64, nd.secondary_capacity)
+    wire.put_u64_le(mut dst, off + 56u64, nd.energy_stored)
+    wire.put_u64_le(mut dst, off + 64u64, nd.energy_capacity)
+    wire.put_u64_le(mut dst, off + 72u64, nd.rate_per_tick)
+    wire.put_u32_le(mut dst, off + 80u64, nd.cycle_ticks)
+    wire.put_u32_le(mut dst, off + 84u64, nd.progress_ticks)
+    wire.put_u16_le(mut dst, off + 88u64, nd.in_per_cycle)
+    wire.put_u16_le(mut dst, off + 90u64, nd.out_per_cycle)
+    wire.put_u32_le(mut dst, off + 92u64, nd.energy_per_tick)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_island_node_wire(src: [u8], off: u64) -> Option<pulse_core.IslandNode> {
+    if off > src.len() || src.len() - off < ISLAND_NODE_WIRE_BYTES {
+        return .None
+    }
+    let .Some(kind) = pulse_core.node_kind_from_u8(src[off + 8u64]) else {
+        return .None
+    }
+    for p in 10u64..16u64 {
+        if src[off + p] != 0u8 {
+            return .None
+        }
+    }
+    let cycle_ticks: u32 = wire.get_u32_le(src, off + 80u64)
+    let progress_ticks: u32 = wire.get_u32_le(src, off + 84u64)
+    if kind == .Processor && cycle_ticks > 0u32 && progress_ticks >= cycle_ticks {
+        return .None
+    }
+    .Some(pulse_core.IslandNode {
+        id: wire.get_u64_le(src, off + 0u64),
+        kind,
+        flags: src[off + 9u64],
+        domain: wire.get_u64_le(src, off + 16u64),
+        stored: wire.get_u64_le(src, off + 24u64),
+        capacity: wire.get_u64_le(src, off + 32u64),
+        secondary_stored: wire.get_u64_le(src, off + 40u64),
+        secondary_capacity: wire.get_u64_le(src, off + 48u64),
+        energy_stored: wire.get_u64_le(src, off + 56u64),
+        energy_capacity: wire.get_u64_le(src, off + 64u64),
+        rate_per_tick: wire.get_u64_le(src, off + 72u64),
+        cycle_ticks,
+        progress_ticks,
+        in_per_cycle: wire.get_u16_le(src, off + 88u64),
+        out_per_cycle: wire.get_u16_le(src, off + 90u64),
+        energy_per_tick: wire.get_u32_le(src, off + 92u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_island_edge_wire(mut dst: [u8], off: u64, e: pulse_core.IslandEdge) -> bool {
+    if off > dst.len() || dst.len() - off < ISLAND_EDGE_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, e.from_id)
+    wire.put_u64_le(mut dst, off + 8u64, e.to_id)
+    wire.put_u64_le(mut dst, off + 16u64, e.domain)
+    wire.put_u64_le(mut dst, off + 24u64, e.max_rate_per_tick)
+    wire.put_u64_le(mut dst, off + 32u64, e.from_port_gen)
+    wire.put_u64_le(mut dst, off + 40u64, e.to_port_gen)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_island_edge_wire(src: [u8], off: u64) -> Option<pulse_core.IslandEdge> {
+    if off > src.len() || src.len() - off < ISLAND_EDGE_WIRE_BYTES {
+        return .None
+    }
+    .Some(pulse_core.IslandEdge {
+        from_id: wire.get_u64_le(src, off + 0u64),
+        to_id: wire.get_u64_le(src, off + 8u64),
+        domain: wire.get_u64_le(src, off + 16u64),
+        max_rate_per_tick: wire.get_u64_le(src, off + 24u64),
+        from_port_gen: wire.get_u64_le(src, off + 32u64),
+        to_port_gen: wire.get_u64_le(src, off + 40u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_island_settle_req(mut dst: [u8], req: IslandSettleRequest) -> bool {
+    if dst.len() < ISLAND_SETTLE_REQ_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, req.flags)
+    wire.put_u64_le(mut dst, 4u64, req.island_id)
+    wire.put_u64_le(mut dst, 12u64, req.max_offscreen_ticks)
+    wire.put_u32_le(mut dst, 20u64, req.max_events)
+    wire.put_u64_le(mut dst, 24u64, req.expected_topology_rev)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_island_settle_req(src: [u8]) -> (u16, IslandSettleRequest) {
+    let empty: IslandSettleRequest = IslandSettleRequest {
+        flags: 0u16,
+        island_id: 0u64,
+        max_offscreen_ticks: 0u64,
+        max_events: 0u32,
+        expected_topology_rev: 0u64,
+    }
+    if src.len() != ISLAND_SETTLE_REQ_BYTES {
+        return (STATUS_BAD_LENGTH, empty)
+    }
+    if wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+        return (STATUS_BAD_VERSION, empty)
+    }
+    (STATUS_OK, IslandSettleRequest {
+        flags: wire.get_u16_le(src, 2u64),
+        island_id: wire.get_u64_le(src, 4u64),
+        max_offscreen_ticks: wire.get_u64_le(src, 12u64),
+        max_events: wire.get_u32_le(src, 20u64),
+        expected_topology_rev: wire.get_u64_le(src, 24u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_island_settle_resp_hdr(mut dst: [u8], h: IslandSettleRespHdr) -> bool {
+    if dst.len() < ISLAND_SETTLE_RESP_HDR_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, h.status)
+    wire.put_u16_le(mut dst, 4u64, h.node_count)
+    dst[6u64] = h.settle_flags
+    dst[7u64] = h.tick_flags
+    wire.put_u64_le(mut dst, 8u64, h.settled_world_tick)
+    wire.put_u64_le(mut dst, 16u64, h.simulated_ticks)
+    wire.put_u64_le(mut dst, 24u64, h.settlement_seq)
+    wire.put_u32_le(mut dst, 32u64, h.events_executed)
+    wire.put_u32_le(mut dst, 36u64, 0u32)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_island_settle_resp_hdr(src: [u8]) -> Option<IslandSettleRespHdr> {
+    if src.len() < ISLAND_SETTLE_RESP_HDR_BYTES || wire.get_u16_le(src, 0u64) != SIM_HOST_PROTO_VERSION {
+        return .None
+    }
+    .Some(IslandSettleRespHdr {
+        status: wire.get_u16_le(src, 2u64),
+        node_count: wire.get_u16_le(src, 4u64),
+        settle_flags: src[6u64],
+        tick_flags: src[7u64],
+        settled_world_tick: wire.get_u64_le(src, 8u64),
+        simulated_ticks: wire.get_u64_le(src, 16u64),
+        settlement_seq: wire.get_u64_le(src, 24u64),
+        events_executed: wire.get_u32_le(src, 32u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_island_settled_node(mut dst: [u8], off: u64, sn: IslandSettledNode) -> bool {
+    if off > dst.len() || dst.len() - off < ISLAND_SETTLED_NODE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, off + 0u64, sn.id)
+    wire.put_u64_le(mut dst, off + 8u64, sn.stored)
+    wire.put_u64_le(mut dst, off + 16u64, sn.secondary_stored)
+    wire.put_u64_le(mut dst, off + 24u64, sn.energy_stored)
+    wire.put_u64_le(mut dst, off + 32u64, sn.progress_ticks)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_island_settled_node(src: [u8], off: u64) -> Option<IslandSettledNode> {
+    if off > src.len() || src.len() - off < ISLAND_SETTLED_NODE_BYTES {
+        return .None
+    }
+    .Some(IslandSettledNode {
+        id: wire.get_u64_le(src, off + 0u64),
+        stored: wire.get_u64_le(src, off + 8u64),
+        secondary_stored: wire.get_u64_le(src, off + 16u64),
+        energy_stored: wire.get_u64_le(src, off + 24u64),
+        progress_ticks: wire.get_u64_le(src, off + 32u64),
+    })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_island_remove_req(mut dst: [u8], island_id: u64) -> bool {
+    if dst.len() < ISLAND_REMOVE_REQ_BYTES {
+        return false
+    }
+    wire.put_u16_le(mut dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut dst, 2u64, 0u16)
+    wire.put_u64_le(mut dst, 4u64, island_id)
+    true
+}

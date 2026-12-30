@@ -1,0 +1,22 @@
+Kit {
+    id: "pulse-kit"
+    name: "Pulse Kit"
+    version: "0.1.0"
+    description: "Drop-in Marrow host adapter connecting SimTickLedger to pulse-governor, WorldRead.server_tick_state, and WorldRead.player_tracks_chunk with zero hook slots."
+    license: "MIT"
+    authors: ["FloorIsGround"]
+    repo: "https://github.com/FloorIsGround/marrow-pulse"
+    sdk: "^0.3.25"
+    side: .Server
+    mc: ["26.4.1"]
+    caps: [.WorldRead]
+    hooks: []
+    provides: ["pulse.kit.v1", "blood_marrow.sim_kit.v1"]
+    exports: [
+        "pulse_kit.GovernorBridge",
+        "pulse_kit.is_chunk_observed",
+    ]
+    deps: [
+        Dep { id: "pulse-core", req: "^0.1.0" },
+    ]
+}

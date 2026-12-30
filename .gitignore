@@ -1,0 +1,7 @@
+build/
+dist/
+*.clot
+*.marrow
+.blood/
+__pycache__/
+*.pyc

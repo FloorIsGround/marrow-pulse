@@ -1,0 +1,10 @@
+namespace pulse_core
+
+// Pure-Blood simulation scheduling, O(1) unloaded machine catch-up,
+// simulated-tick ledger, per-chunk heat accounting, and versioned TPS governor IPC codecs.
+//
+// Zero hook slots and zero Marrow SDK dependency so pure-Blood core
+// domains (`marrow-freight/src/core`, `aequivalence/src/core`, and future
+// tech/automation mods) can import it directly without pulling host effects into core logic.
+
+pub const LIB_VERSION: u32 = 3u32

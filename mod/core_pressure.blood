@@ -1,0 +1,491 @@
+namespace pulse
+// Reproducibly exported from canonical `packages/pulse_core/pressure.blood` (MIT License).
+// Copyright (c) 2026 FloorIsGround. Do not edit by hand; re-run `tools/export-standalone.sh`.
+
+// Hysteresis-stabilized MSPT pressure tracking and per-chunk heat accounting.
+//
+// Keeps normal gameplay (Green) completely untouched at stride = 1. Under
+// server load, escalates coarse-ticking and budget cuts *first* on the hottest
+// chunks so one player's mega-factory does not degrade everyone else's play.
+
+/// Server tick time is healthy; no throttling applied.
+pub const PRESSURE_GREEN: u8 = 0u8
+/// Tick time elevated; hot chunks gently widen stride and stuck-path damping engages.
+pub const PRESSURE_YELLOW: u8 = 1u8
+/// Tick time high; stronger per-chunk stride + strict-invariant far hibernation eligible.
+pub const PRESSURE_ORANGE: u8 = 2u8
+/// Tick time near/over 50 ms budget; maximum configured non-invasive relief active.
+pub const PRESSURE_RED: u8 = 3u8
+
+/// Fixed-point 1.0x budget multiplier (`256` = 100%).
+pub const BUDGET_FULL_Q8: u16 = 256u16
+
+/// Configurable thresholds for MSPT pressure and per-chunk heat evaluation.
+@derive(Copy, Eq)
+pub struct PressureConfig {
+    /// Enter Yellow when smoothed MSPT exceeds this (microseconds, default 34,000 = 34 ms).
+    pub yellow_us: u32
+    /// Enter Orange when smoothed MSPT exceeds this (microseconds, default 41,000 = 41 ms).
+    pub orange_us: u32
+    /// Enter Red when smoothed MSPT exceeds this (microseconds, default 47,000 = 47 ms).
+    pub red_us: u32
+    /// Drop-down hysteresis margin in microseconds (default 2,500 = 2.5 ms).
+    pub hysteresis_us: u32
+    /// Minimum consecutive samples below release threshold before stepping down (default 4).
+    pub release_hold_samples: u16
+    /// Entity count in one chunk corresponding to a 500/1000 heat contribution (default 48).
+    pub hot_entity_threshold: u16
+    /// Block-entity count in one chunk corresponding to a 500/1000 heat contribution (default 64).
+    pub hot_be_threshold: u16
+    /// Maximum coarse-tick stride issued to hot loaded chunks (default 8).
+    pub max_chunk_stride: u8
+    /// Maximum coarse-tick stride issued to unloaded background simulation (default 20).
+    pub max_unloaded_stride: u8
+}
+
+pub fn PressureConfig.default_cfg() -> PressureConfig {
+    PressureConfig {
+        yellow_us: 34_000u32,
+        orange_us: 41_000u32,
+        red_us: 47_000u32,
+        hysteresis_us: 2_500u32,
+        release_hold_samples: 4u16,
+        hot_entity_threshold: 48u16,
+        hot_be_threshold: 64u16,
+        max_chunk_stride: 8u8,
+        max_unloaded_stride: 20u8,
+    }
+}
+
+/// Clamps config bounds to safe invariants (`yellow < orange < red`, strides `>= 1`).
+@budget(max_heap_allocs: 0)
+pub fn PressureConfig.sanitize(cfg: PressureConfig) -> PressureConfig {
+    let y: u32 = std.num.max(10_000u32, std.num.min(cfg.yellow_us, 80_000u32))
+    let o: u32 = std.num.max(y + 2_000u32, std.num.min(cfg.orange_us, 90_000u32))
+    let r: u32 = std.num.max(o + 2_000u32, std.num.min(cfg.red_us, 100_000u32))
+    let h: u32 = std.num.min(cfg.hysteresis_us, 10_000u32)
+    let hold: u16 = std.num.max(1u16, std.num.min(cfg.release_hold_samples, 100u16))
+    let ent_t: u16 = std.num.max(8u16, cfg.hot_entity_threshold)
+    let be_t: u16 = std.num.max(8u16, cfg.hot_be_threshold)
+    let max_cs: u8 = std.num.max(1u8, std.num.min(cfg.max_chunk_stride, 20u8))
+    let max_us: u8 = std.num.max(1u8, std.num.min(cfg.max_unloaded_stride, 40u8))
+    PressureConfig {
+        yellow_us: y,
+        orange_us: o,
+        red_us: r,
+        hysteresis_us: h,
+        release_hold_samples: hold,
+        hot_entity_threshold: ent_t,
+        hot_be_threshold: be_t,
+        max_chunk_stride: max_cs,
+        max_unloaded_stride: max_us,
+    }
+}
+
+/// EMA-smoothed MSPT pressure tracker with hysteresis to prevent oscillation.
+@derive(Copy, Eq)
+pub struct PressureTracker {
+    pub cfg: PressureConfig
+    pub ema_mspt_us: u32
+    pub level: u8
+    priv below_streak: u16
+    priv initialized: bool
+}
+
+pub fn PressureTracker.new(cfg: PressureConfig) -> PressureTracker {
+    PressureTracker {
+        cfg: PressureConfig.sanitize(cfg),
+        ema_mspt_us: 0u32,
+        level: PRESSURE_GREEN,
+        below_streak: 0u16,
+        initialized: false,
+    }
+}
+
+/// Active server `/tick` run mode passed into `PressureTracker.update_tick_state`.
+@derive(Copy, Eq)
+pub enum TickRunMode {
+    Normal,
+    Frozen,
+    Sprinting,
+}
+
+/// Feeds one rolling tick-time sample (nanoseconds from `WorldTelemetry.avg_tick_time_ns`),
+/// scaling thresholds against the active server `tick_rate` (normally `20.0` TPS) and honoring
+/// `/tick freeze` and `/tick sprint` so non-standard tick modes never cause false pressure spikes.
+/// Returns `true` if `level` changed.
+@budget(max_heap_allocs: 0)
+pub fn PressureTracker.update_tick_state(
+    mut t: PressureTracker,
+    avg_tick_time_ns: i64,
+    tick_rate: f32,
+    mode: TickRunMode,
+) -> bool {
+    // While frozen or sprinting, hold pressure steady at GREEN and avoid poisoning the EMA.
+    if mode != .Normal {
+        let prev: u8 = t.level
+        t.level = PRESSURE_GREEN
+        t.below_streak = 0u16
+        return prev != t.level
+    }
+    // Scale sample to 20 TPS equivalent when a custom `/tick rate` is configured:
+    // e.g. at 40 TPS (25 ms budget), a 20 ms tick is 80% of budget -> 40 ms equivalent at 20 TPS.
+    let eff_ns: i64 = if std.f32.is_finite(tick_rate) && tick_rate > 0.5f32 && tick_rate != 20.0f32 {
+        let scale: f64 = tick_rate.to_f64() / 20.0f64
+        let raw_f: f64 = avg_tick_time_ns.to_f64() * scale
+        if raw_f <= 0.0f64 {
+            0i64
+        } else if raw_f >= 500_000_000.0f64 {
+            500_000_000i64
+        } else {
+            raw_f.to_i64()
+        }
+    } else {
+        avg_tick_time_ns
+    }
+    t.update_ns(eff_ns)
+}
+
+/// Feeds one rolling tick-time sample (nanoseconds from `WorldTelemetry.avg_tick_time_ns`).
+/// Returns `true` if `level` changed.
+@budget(max_heap_allocs: 0)
+pub fn PressureTracker.update_ns(mut t: PressureTracker, avg_tick_time_ns: i64) -> bool {
+    let sample_us: u32 = if avg_tick_time_ns <= 0i64 {
+        0u32
+    } else {
+        let us64: u64 = (avg_tick_time_ns / 1000i64).to_u64()
+        std.num.min(us64, 500_000u64).to_u32()
+    }
+    if !t.initialized {
+        t.ema_mspt_us = sample_us
+        t.initialized = true
+    } else {
+        // 3/8 new + 5/8 old EMA: responsive to sustained spikes, ignores single GC blips.
+        let blended: u64 = (t.ema_mspt_us.to_u64() * 5u64 + sample_us.to_u64() * 3u64) / 8u64
+        t.ema_mspt_us = blended.to_u32()
+    }
+
+    let prev: u8 = t.level
+    let target_up: u8 = if t.ema_mspt_us >= t.cfg.red_us {
+        PRESSURE_RED
+    } else if t.ema_mspt_us >= t.cfg.orange_us {
+        PRESSURE_ORANGE
+    } else if t.ema_mspt_us >= t.cfg.yellow_us {
+        PRESSURE_YELLOW
+    } else {
+        PRESSURE_GREEN
+    }
+
+    if target_up > t.level {
+        // Escalate immediately when sustained EMA crosses an upper band.
+        t.level = target_up
+        t.below_streak = 0u16
+        return t.level != prev
+    }
+
+    if t.level > PRESSURE_GREEN {
+        let release_thr: u32 = if t.level == PRESSURE_RED {
+            if t.cfg.red_us > t.cfg.hysteresis_us { t.cfg.red_us - t.cfg.hysteresis_us } else { 0u32 }
+        } else if t.level == PRESSURE_ORANGE {
+            if t.cfg.orange_us > t.cfg.hysteresis_us { t.cfg.orange_us - t.cfg.hysteresis_us } else { 0u32 }
+        } else {
+            if t.cfg.yellow_us > t.cfg.hysteresis_us { t.cfg.yellow_us - t.cfg.hysteresis_us } else { 0u32 }
+        }
+        if t.ema_mspt_us <= release_thr {
+            t.below_streak += 1u16
+            if t.below_streak >= t.cfg.release_hold_samples {
+                t.level -= 1u8
+                t.below_streak = 0u16
+            }
+        } else {
+            t.below_streak = 0u16
+        }
+    }
+    t.level != prev
+}
+
+/// Global coarse-tick stride for non-hot loaded chunks under current pressure.
+@budget(max_heap_allocs: 0)
+pub fn PressureTracker.global_stride(t: PressureTracker) -> u8 {
+    let raw: u8 = if t.level == PRESSURE_GREEN {
+        1u8
+    } else if t.level == PRESSURE_YELLOW {
+        1u8
+    } else if t.level == PRESSURE_ORANGE {
+        2u8
+    } else {
+        4u8
+    }
+    std.num.min(raw, t.cfg.max_chunk_stride)
+}
+
+/// Recommended coarse-tick stride for unloaded/background simulation under current pressure.
+/// Scales smoothly up to `cfg.max_unloaded_stride` under RED pressure.
+@budget(max_heap_allocs: 0)
+pub fn PressureTracker.unloaded_stride(t: PressureTracker) -> u8 {
+    let max_u: u8 = std.num.max(1u8, t.cfg.max_unloaded_stride)
+    if t.level == PRESSURE_GREEN {
+        std.num.min(2u8, max_u)
+    } else if t.level == PRESSURE_YELLOW {
+        std.num.min(std.num.max(4u8, max_u / 4u8), max_u)
+    } else if t.level == PRESSURE_ORANGE {
+        std.num.min(std.num.max(8u8, max_u / 2u8), max_u)
+    } else {
+        max_u
+    }
+}
+
+/// Global work-budget scale in Q8 (`256` = 1.0x, `192` = 0.75x, `128` = 0.5x, `64` = 0.25x).
+@budget(max_heap_allocs: 0)
+pub fn PressureTracker.budget_scale_q8(t: PressureTracker) -> u16 {
+    if t.level == PRESSURE_GREEN {
+        256u16
+    } else if t.level == PRESSURE_YELLOW {
+        192u16
+    } else if t.level == PRESSURE_ORANGE {
+        128u16
+    } else {
+        64u16
+    }
+}
+
+/// Per-chunk measured density and cooperative mod workload.
+@derive(Copy, Eq)
+pub struct ChunkHeat {
+    pub chunk: ChunkKey
+    pub entity_count: u16
+    pub be_count: u16
+    pub mod_work_units: u32
+    /// Normalized heat score in `0..=1000`.
+    pub heat_score: u16
+    pub last_tick: u64
+}
+
+/// Computes normalized chunk heat in `[0, 1000]`.
+@budget(max_heap_allocs: 0)
+pub fn compute_chunk_heat_score(
+    cfg: PressureConfig,
+    entity_count: u16,
+    be_count: u16,
+    mod_work_units: u32,
+) -> u16 {
+    let ent_t: u64 = std.num.max(8u64, cfg.hot_entity_threshold.to_u64())
+    let be_t: u64 = std.num.max(8u64, cfg.hot_be_threshold.to_u64())
+    let ent_part: u64 = std.num.min(600u64, (entity_count.to_u64() * 500u64) / ent_t)
+    let be_part: u64 = std.num.min(600u64, (be_count.to_u64() * 500u64) / be_t)
+    // 1000 reported work units adds 250 heat, capped at 400.
+    let work_part: u64 = std.num.min(400u64, (mod_work_units.to_u64() * 250u64) / 1000u64)
+    std.num.min(1000u64, ent_part + be_part + work_part).to_u16()
+}
+
+/// Computes effective stride and Q8 budget scale for a specific chunk given global pressure and heat.
+/// Quiet chunks stay at `stride = 1` in Green and Yellow; hot chunks shoulder the backoff first.
+@budget(max_heap_allocs: 0)
+pub fn resolve_chunk_stride_and_budget(
+    t: PressureTracker,
+    heat_score: u16,
+) -> (u8, u16) {
+    if t.level == PRESSURE_GREEN {
+        return (1u8, BUDGET_FULL_Q8)
+    }
+    let base_stride: u8 = t.global_stride()
+    let base_budget: u16 = t.budget_scale_q8()
+    let max_cs: u8 = std.num.max(1u8, t.cfg.max_chunk_stride)
+    let stride: u8 = if heat_score >= 750u16 {
+        if t.level == PRESSURE_RED {
+            max_cs
+        } else if t.level == PRESSURE_ORANGE {
+            std.num.min(max_cs, std.num.max(base_stride + 4u8, (max_cs * 3u8) / 4u8))
+        } else {
+            std.num.min(max_cs, std.num.max(base_stride + 3u8, max_cs / 2u8))
+        }
+    } else if heat_score >= 450u16 {
+        let extra: u8 = if t.level == PRESSURE_YELLOW { 1u8 } else { 2u8 }
+        std.num.min(max_cs, base_stride + extra)
+    } else {
+        base_stride
+    }
+    let budget: u16 = if heat_score >= 750u16 {
+        std.num.max(32u16, base_budget / 2u16)
+    } else if heat_score >= 450u16 {
+        std.num.max(48u16, (base_budget * 3u16) / 4u16)
+    } else {
+        base_budget
+    }
+    (std.num.max(1u8, stride), budget)
+}
+
+/// Map of active chunk heat records with stale eviction (`max_entries == 0` means uncapped).
+pub struct ChunkHeatTable {
+    priv entries: Map<ChunkKey, ChunkHeat>
+    priv max_entries: u64
+}
+
+pub fn ChunkHeatTable.new(max_entries: u64) -> ChunkHeatTable {
+    ChunkHeatTable {
+        entries: Map.new<ChunkKey, ChunkHeat>(),
+        max_entries,
+    }
+}
+
+/// Creates an uncapped `ChunkHeatTable` bounded naturally by chunk unloads and stale TTL pruning.
+pub fn ChunkHeatTable.unbounded() -> ChunkHeatTable {
+    ChunkHeatTable.new(0u64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ChunkHeatTable.len(tbl: ChunkHeatTable) -> u64 {
+    tbl.entries.len()
+}
+
+/// Records scanned vanilla entity and block-entity counts for `chunk`.
+pub fn ChunkHeatTable.record_scan(
+    mut tbl: ChunkHeatTable,
+    cfg: PressureConfig,
+    chunk: ChunkKey,
+    entity_count: u16,
+    be_count: u16,
+    now_tick: u64,
+) {
+    let prev_work: u32 = try {
+        tbl.entries.get(chunk)?.mod_work_units / 2u32
+    } catch {
+        std.NotFound { .. } => 0u32,
+    }
+    if entity_count == 0u16 && be_count == 0u16 && prev_work == 0u32 {
+        let _ = tbl.entries.remove(chunk)
+        return
+    }
+    if tbl.max_entries > 0u64 && !tbl.entries.contains(chunk) && tbl.entries.len() >= tbl.max_entries {
+        tbl.prune_stale(now_tick, 200u64)
+        if tbl.entries.len() >= tbl.max_entries {
+            return
+        }
+    }
+    let score: u16 = compute_chunk_heat_score(cfg, entity_count, be_count, prev_work)
+    let _ = tbl.entries.insert(chunk, ChunkHeat {
+        chunk,
+        entity_count,
+        be_count,
+        mod_work_units: prev_work,
+        heat_score: score,
+        last_tick: now_tick,
+    })
+}
+
+/// Accumulates cooperative mod-reported work units for `chunk`.
+pub fn ChunkHeatTable.record_mod_work(
+    mut tbl: ChunkHeatTable,
+    cfg: PressureConfig,
+    chunk: ChunkKey,
+    work_units: u32,
+    now_tick: u64,
+) {
+    if work_units == 0u32 {
+        return
+    }
+    let cur: ChunkHeat = tbl.entries.get(chunk) ?? ChunkHeat {
+        chunk,
+        entity_count: 0u16,
+        be_count: 0u16,
+        mod_work_units: 0u32,
+        heat_score: 0u16,
+        last_tick: now_tick,
+    }
+    if tbl.max_entries > 0u64 && !tbl.entries.contains(chunk) && tbl.entries.len() >= tbl.max_entries {
+        tbl.prune_stale(now_tick, 200u64)
+        if tbl.entries.len() >= tbl.max_entries {
+            return
+        }
+    }
+    let next_work: u32 = if 0xFFFF_FFFFu32 - cur.mod_work_units < work_units {
+        0xFFFF_FFFFu32
+    } else {
+        cur.mod_work_units + work_units
+    }
+    let score: u16 = compute_chunk_heat_score(cfg, cur.entity_count, cur.be_count, next_work)
+    let _ = tbl.entries.insert(chunk, ChunkHeat {
+        chunk,
+        entity_count: cur.entity_count,
+        be_count: cur.be_count,
+        mod_work_units: next_work,
+        heat_score: score,
+        last_tick: now_tick,
+    })
+}
+
+/// Removes a chunk record (e.g. on `HOOK_CHUNK_UNLOAD`).
+pub fn ChunkHeatTable.remove(mut tbl: ChunkHeatTable, chunk: ChunkKey) {
+    let _ = tbl.entries.remove(chunk)
+}
+
+/// Returns the heat record for `chunk`, if tracked.
+pub fn ChunkHeatTable.get(tbl: ChunkHeatTable, chunk: ChunkKey) -> Option<ChunkHeat> {
+    try {
+        .Some(tbl.entries.get(chunk)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Counts chunks whose `heat_score >= min_heat`.
+pub fn ChunkHeatTable.count_hot(tbl: ChunkHeatTable, min_heat: u16) -> u16 {
+    let n: u64 = 0u64
+    for (_, h) in tbl.entries.entries() {
+        if h.heat_score >= min_heat {
+            n += 1u64
+        }
+    }
+    std.num.min(n, 65535u64).to_u16()
+}
+
+/// Evicts entries not updated within `max_age_ticks`.
+pub fn ChunkHeatTable.prune_stale(mut tbl: ChunkHeatTable, now_tick: u64, max_age_ticks: u64) {
+    let drop_keys: Vec<ChunkKey> = Vec.new<ChunkKey>()
+    for (k, h) in tbl.entries.entries() {
+        if now_tick > h.last_tick && (now_tick - h.last_tick) > max_age_ticks {
+            drop_keys.push(k)
+        }
+    }
+    for i in 0u64..drop_keys.len() {
+        let _ = tbl.entries.remove(drop_keys[i])
+    }
+}
+
+/// Appends up to `limit` hottest chunks sorted descending by `heat_score` into `out`.
+pub fn ChunkHeatTable.top_hot(tbl: ChunkHeatTable, limit: u64, mut out: Vec<ChunkHeat>) -> u64 {
+    if limit == 0u64 {
+        return 0u64
+    }
+    let best: Vec<ChunkHeat> = Vec.with_capacity<ChunkHeat>(limit)
+    for (_, h) in tbl.entries.entries() {
+        if h.heat_score == 0u16 {
+            continue
+        }
+        // Insertion into bounded descending list (small `limit`, e.g. 5..16).
+        let pos: u64 = best.len()
+        while pos > 0u64 && h.heat_score > best[pos - 1u64].heat_score {
+            pos -= 1u64
+        }
+        if pos < limit {
+            if best.len() < limit {
+                best.push(h)
+            }
+            let shift: u64 = best.len() - 1u64
+            while shift > pos {
+                best[shift] = best[shift - 1u64]
+                shift -= 1u64
+            }
+            best[pos] = h
+        }
+    }
+    let added: u64 = best.len()
+    for i in 0u64..added {
+        out.push(best[i])
+    }
+    added
+}
+
+pub fn ChunkHeatTable.clear(mut tbl: ChunkHeatTable) {
+    tbl.entries.clear()
+}

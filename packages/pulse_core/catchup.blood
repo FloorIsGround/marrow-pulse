@@ -1,0 +1,128 @@
+namespace pulse_core
+
+// Exact O(1) analytical lazy catch-up math for unloaded or sleeping machines,
+// generators, and farms. Conservation-safe and zero-allocation.
+
+/// Result of advancing a discrete-cycle machine across `elapsed_ticks` in O(1).
+@derive(Copy, Eq)
+pub struct CatchupResult {
+    /// Completed craft/work cycles during the catch-up window.
+    pub cycles: u64
+    /// Carried partial progress in `[0, cycle_ticks)` for the next cycle.
+    pub remainder_ticks: u64
+    /// Clamped ticks actually simulated (bounded by `max_catchup_ticks`).
+    pub simulated_ticks: u64
+    /// `true` when progress stopped early because input ran dry or output filled up.
+    pub stalled: bool
+}
+
+/// Computes how many discrete cycles a machine completes over `elapsed_ticks`
+/// in O(1) without iterating per tick.
+///
+/// - `progress_ticks`: existing partial progress in `[0, cycle_ticks)`.
+/// - `cycle_ticks`: ticks per cycle (`0` returns zero cycles and `stalled = true`).
+/// - `max_cycles_by_input`: maximum cycles supported by available input/fuel.
+/// - `max_cycles_by_output`: maximum cycles supported by free output capacity.
+/// - `max_catchup_ticks`: upper cap on simulated ticks (`0` means uncapped).
+@budget(max_heap_allocs: 0)
+pub fn compute_catchup(
+    elapsed_ticks: u64,
+    progress_ticks: u64,
+    cycle_ticks: u64,
+    max_cycles_by_input: u64,
+    max_cycles_by_output: u64,
+    max_catchup_ticks: u64,
+) -> CatchupResult {
+    let sim_ticks: u64 = if max_catchup_ticks > 0u64 && elapsed_ticks > max_catchup_ticks {
+        max_catchup_ticks
+    } else {
+        elapsed_ticks
+    }
+    if cycle_ticks == 0u64 {
+        return CatchupResult {
+            cycles: 0u64,
+            remainder_ticks: 0u64,
+            simulated_ticks: sim_ticks,
+            stalled: true,
+        }
+    }
+    let cap_cycles: u64 = std.num.min(max_cycles_by_input, max_cycles_by_output)
+    let cur_prog: u64 = if progress_ticks >= cycle_ticks {
+        cycle_ticks - 1u64
+    } else {
+        progress_ticks
+    }
+    if cap_cycles == 0u64 {
+        return CatchupResult {
+            cycles: 0u64,
+            remainder_ticks: cur_prog,
+            simulated_ticks: sim_ticks,
+            stalled: true,
+        }
+    }
+    // Saturating addition guards against u64 overflow on extreme timestamps.
+    let total_ticks: u64 = if 0xFFFF_FFFF_FFFF_FFFFu64 - cur_prog < sim_ticks {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        cur_prog + sim_ticks
+    }
+    let time_cycles: u64 = total_ticks / cycle_ticks
+    if time_cycles >= cap_cycles {
+        // Consumed all available input or filled output; discard excess partial progress
+        // once stalled so the machine does not bank "free" progress while blocked.
+        let stalled: bool = time_cycles > cap_cycles || (total_ticks % cycle_ticks) > 0u64
+        return CatchupResult {
+            cycles: cap_cycles,
+            remainder_ticks: 0u64,
+            simulated_ticks: sim_ticks,
+            stalled,
+        }
+    }
+    CatchupResult {
+        cycles: time_cycles,
+        remainder_ticks: total_ticks % cycle_ticks,
+        simulated_ticks: sim_ticks,
+        stalled: false,
+    }
+}
+
+/// Computes O(1) catch-up production for continuous-rate generators/collectors
+/// (FE, fluid mB, EMC), clamping to `headroom` without overflow.
+@budget(max_heap_allocs: 0)
+pub fn compute_continuous_catchup(
+    elapsed_ticks: u64,
+    rate_per_tick: u64,
+    headroom: u64,
+    max_catchup_ticks: u64,
+) -> u64 {
+    if rate_per_tick == 0u64 || headroom == 0u64 {
+        return 0u64
+    }
+    let sim_ticks: u64 = if max_catchup_ticks > 0u64 && elapsed_ticks > max_catchup_ticks {
+        max_catchup_ticks
+    } else {
+        elapsed_ticks
+    }
+    if sim_ticks == 0u64 {
+        return 0u64
+    }
+    let max_ticks_before_cap: u64 = headroom / rate_per_tick
+    if sim_ticks > max_ticks_before_cap {
+        return headroom
+    }
+    let produced: u64 = sim_ticks * rate_per_tick
+    std.num.min(produced, headroom)
+}
+
+/// Scales a per-tick throughput value by a coarse-tick `stride` (`1..=255`) with saturation.
+@budget(max_heap_allocs: 0)
+pub fn scaled_batch_amount(base_per_tick: u64, stride: u8) -> u64 {
+    let k: u64 = if stride == 0u8 { 1u64 } else { stride.to_u64() }
+    if base_per_tick == 0u64 {
+        return 0u64
+    }
+    if base_per_tick > 0xFFFF_FFFF_FFFF_FFFFu64 / k {
+        return 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    base_per_tick * k
+}

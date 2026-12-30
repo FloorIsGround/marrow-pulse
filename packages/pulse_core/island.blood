@@ -1,0 +1,892 @@
+namespace pulse_core
+
+// Demand-driven declarative automation island engine with exact event-horizon jumping.
+//
+// Pure-Blood (zero Marrow SDK imports), aligned 1:1 with Marrow `PortBus` endpoint keys
+// and designed for strict single-owner persistence + exact tick-by-tick equivalence.
+//
+// Correctness theorem:
+//   `AutomationIsland.advance_exact(delta_ticks, max_events)` jumps strictly across
+//   constant-rate interior ticks (where conservative incident-capacity margins guarantee
+//   no `min(...)` clamp or processor state transition can flip) and executes the exact
+//   1-tick transition `step_one_tick()` on every boundary tick. It therefore guarantees
+//   100% bit-for-bit parity with running `step_one_tick()` `delta_ticks` times, while
+//   collapsing dormant/backpressured intervals in O(1) and stable linear regimes in
+//   O(constraint changes).
+
+/// Canonical resource domain IDs (compatible with Marrow `PortBus` domains).
+pub const DOMAIN_ENERGY: u64 = 1u64
+pub const DOMAIN_FLUID: u64 = 2u64
+pub const DOMAIN_ITEM: u64 = 3u64
+
+/// `PortBus`-aligned endpoint identity (`dim, x, y, z, face, domain`).
+@derive(Copy, Eq, Hash)
+pub struct SimPortKey {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub face: u8
+    pub domain: u64
+}
+
+/// Declarative automation node kind.
+@derive(Copy, Eq)
+pub enum NodeKind {
+    /// Finite storage buffer (battery, tank, chest/output buffer).
+    Buffer,
+    /// Resource generator with finite fuel (`stored`) or renewable source (`NODE_FLAG_RENEWABLE_SOURCE`)
+    /// producing into its internal output buffer (`secondary_stored` / `secondary_capacity`).
+    Producer,
+    /// Resource sink with finite demand (`stored` received out of `capacity`) and max `rate_per_tick`.
+    Consumer,
+    /// Discrete recipe processor: consumes `in_per_cycle` from `stored`, `energy_per_tick` from
+    /// `energy_stored` for `cycle_ticks` ticks, and emits `out_per_cycle` into `secondary_stored`.
+    Processor,
+    /// Unsupported third-party machine or unloaded world boundary: conservative pause (`0` supply/space).
+    ExternalBoundary,
+}
+
+pub const NODE_KIND_BUFFER: u8 = 0u8
+pub const NODE_KIND_PRODUCER: u8 = 1u8
+pub const NODE_KIND_CONSUMER: u8 = 2u8
+pub const NODE_KIND_PROCESSOR: u8 = 3u8
+pub const NODE_KIND_EXTERNAL_BOUNDARY: u8 = 4u8
+
+pub const NODE_FLAG_ENABLED: u8 = 1u8 << 0u8
+pub const NODE_FLAG_RENEWABLE_SOURCE: u8 = 1u8 << 1u8
+
+@budget(max_heap_allocs: 0)
+pub fn node_kind_from_u8(v: u8) -> Option<NodeKind> {
+    if v == NODE_KIND_BUFFER {
+        .Some(.Buffer)
+    } else if v == NODE_KIND_PRODUCER {
+        .Some(.Producer)
+    } else if v == NODE_KIND_CONSUMER {
+        .Some(.Consumer)
+    } else if v == NODE_KIND_PROCESSOR {
+        .Some(.Processor)
+    } else if v == NODE_KIND_EXTERNAL_BOUNDARY {
+        .Some(.ExternalBoundary)
+    } else {
+        .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn node_kind_to_u8(k: NodeKind) -> u8 {
+    match k {
+        .Buffer => NODE_KIND_BUFFER,
+        .Producer => NODE_KIND_PRODUCER,
+        .Consumer => NODE_KIND_CONSUMER,
+        .Processor => NODE_KIND_PROCESSOR,
+        .ExternalBoundary => NODE_KIND_EXTERNAL_BOUNDARY,
+    }
+}
+
+/// Declarative state and rules for one node inside an `AutomationIsland`.
+@derive(Eq)
+pub struct IslandNode {
+    pub id: u64
+    pub kind: NodeKind
+    pub flags: u8
+    pub domain: u64
+    /// Primary stored quantity:
+    /// - `Buffer`: current stored amount (`<= capacity`)
+    /// - `Producer`: remaining fuel energy/units (ignored when `NODE_FLAG_RENEWABLE_SOURCE` set)
+    /// - `Consumer`: total received so far (`<= capacity`)
+    /// - `Processor`: input buffer count (`<= capacity`)
+    pub stored: u64
+    pub capacity: u64
+    /// Secondary stored quantity:
+    /// - `Producer`: internal output buffer (`<= secondary_capacity`)
+    /// - `Processor`: output buffer (`<= secondary_capacity`)
+    pub secondary_stored: u64
+    pub secondary_capacity: u64
+    /// Internal energy buffer for `Processor` nodes (`<= energy_capacity`).
+    pub energy_stored: u64
+    pub energy_capacity: u64
+    /// Per-tick production/intake/export rate cap (`0` = uncapped on `Buffer`/`Consumer`).
+    pub rate_per_tick: u64
+    /// Recipe duration in ticks (`Processor` only).
+    pub cycle_ticks: u32
+    /// Partial recipe progress in `[0, cycle_ticks)` (`Processor` only).
+    pub progress_ticks: u32
+    /// Input consumed per completed cycle (`Processor` only).
+    pub in_per_cycle: u16
+    /// Output produced per completed cycle (`Processor` only).
+    pub out_per_cycle: u16
+    /// Energy consumed per active tick (`Processor` only).
+    pub energy_per_tick: u32
+}
+
+/// Directed resource transfer edge inside an `AutomationIsland`.
+@derive(Copy, Eq)
+pub struct IslandEdge {
+    pub from_id: u64
+    pub to_id: u64
+    pub domain: u64
+    /// Max units transferred per tick (`0` = unlimited).
+    pub max_rate_per_tick: u64
+    /// Optional `PortView.generation` snapshots for external mutation detection.
+    pub from_port_gen: u64
+    pub to_port_gen: u64
+}
+
+/// Summary returned by `AutomationIsland.advance_exact` / `settle`.
+@derive(Copy, Eq)
+pub struct IslandSettleResult {
+    /// Total simulation ticks advanced during this settlement call.
+    pub simulated_ticks: u64
+    /// Number of discrete solver steps/jumps executed (measures real CPU work).
+    pub events_executed: u32
+    /// `true` when the island reached `target_ticks` (not cut short by `max_events`).
+    pub completed: bool
+    /// `true` when the island reached a zero-flow steady state (stalled / backpressured / done).
+    pub stalled: bool
+}
+
+@derive(Copy, Eq)
+priv struct ResolvedEdge {
+    priv from_idx: u64
+    priv to_idx: u64
+    priv domain: u64
+    priv max_rate: u64
+}
+
+@derive(Copy, Eq)
+priv struct NodeSnapshot {
+    priv stored: u64
+    priv secondary_stored: u64
+    priv energy_stored: u64
+    priv progress_ticks: u32
+}
+
+@derive(Copy, Eq)
+priv struct NodeMargins {
+    priv max_in_s: u64
+    priv max_out_s: u64
+    priv max_in_sec: u64
+    priv max_out_sec: u64
+    priv max_in_e: u64
+    priv max_out_e: u64
+}
+
+/// Declarative multi-node automation graph supporting exact tick-by-tick and O(event-horizon) settlement.
+pub struct AutomationIsland {
+    pub island_id: u64
+    pub topology_rev: u64
+    pub last_settled_world_tick: u64
+    pub offscreen_eligible: bool
+    pub nodes: Vec<IslandNode>
+    pub edges: Vec<IslandEdge>
+    priv node_index: Map<u64, u64>
+    priv resolved_edges: Vec<ResolvedEdge>
+    priv margins: Vec<NodeMargins>
+    priv consumer_taken: Vec<u64>
+    priv snap_before: Vec<NodeSnapshot>
+}
+
+pub fn AutomationIsland.new(
+    island_id: u64,
+    topology_rev: u64,
+    last_settled_world_tick: u64,
+    offscreen_eligible: bool,
+) -> AutomationIsland {
+    AutomationIsland {
+        island_id,
+        topology_rev,
+        last_settled_world_tick,
+        offscreen_eligible,
+        nodes: Vec.new<IslandNode>(),
+        edges: Vec.new<IslandEdge>(),
+        node_index: Map.new<u64, u64>(),
+        resolved_edges: Vec.new<ResolvedEdge>(),
+        margins: Vec.new<NodeMargins>(),
+        consumer_taken: Vec.new<u64>(),
+        snap_before: Vec.new<NodeSnapshot>(),
+    }
+}
+
+/// Helper constructors for common node archetypes.
+pub fn island_buffer(id: u64, domain: u64, stored: u64, capacity: u64, rate_per_tick: u64) -> IslandNode {
+    IslandNode {
+        id,
+        kind: .Buffer,
+        flags: NODE_FLAG_ENABLED,
+        domain,
+        stored: std.num.min(stored, capacity),
+        capacity,
+        secondary_stored: 0u64,
+        secondary_capacity: 0u64,
+        energy_stored: 0u64,
+        energy_capacity: 0u64,
+        rate_per_tick,
+        cycle_ticks: 0u32,
+        progress_ticks: 0u32,
+        in_per_cycle: 0u16,
+        out_per_cycle: 0u16,
+        energy_per_tick: 0u32,
+    }
+}
+
+pub fn island_producer(
+    id: u64,
+    domain: u64,
+    fuel_remaining: u64,
+    renewable: bool,
+    buf_stored: u64,
+    buf_capacity: u64,
+    rate_per_tick: u64,
+) -> IslandNode {
+    let flags: u8 = NODE_FLAG_ENABLED | (if renewable { NODE_FLAG_RENEWABLE_SOURCE } else { 0u8 })
+    IslandNode {
+        id,
+        kind: .Producer,
+        flags,
+        domain,
+        stored: fuel_remaining,
+        capacity: fuel_remaining,
+        secondary_stored: std.num.min(buf_stored, buf_capacity),
+        secondary_capacity: buf_capacity,
+        energy_stored: 0u64,
+        energy_capacity: 0u64,
+        rate_per_tick,
+        cycle_ticks: 0u32,
+        progress_ticks: 0u32,
+        in_per_cycle: 0u16,
+        out_per_cycle: 0u16,
+        energy_per_tick: 0u32,
+    }
+}
+
+pub fn island_consumer(id: u64, domain: u64, received: u64, demand_cap: u64, rate_per_tick: u64) -> IslandNode {
+    IslandNode {
+        id,
+        kind: .Consumer,
+        flags: NODE_FLAG_ENABLED,
+        domain,
+        stored: std.num.min(received, demand_cap),
+        capacity: demand_cap,
+        secondary_stored: 0u64,
+        secondary_capacity: 0u64,
+        energy_stored: 0u64,
+        energy_capacity: 0u64,
+        rate_per_tick,
+        cycle_ticks: 0u32,
+        progress_ticks: 0u32,
+        in_per_cycle: 0u16,
+        out_per_cycle: 0u16,
+        energy_per_tick: 0u32,
+    }
+}
+
+pub fn island_external_boundary(id: u64, domain: u64) -> IslandNode {
+    IslandNode {
+        id,
+        kind: .ExternalBoundary,
+        flags: 0u8,
+        domain,
+        stored: 0u64,
+        capacity: 0u64,
+        secondary_stored: 0u64,
+        secondary_capacity: 0u64,
+        energy_stored: 0u64,
+        energy_capacity: 0u64,
+        rate_per_tick: 0u64,
+        cycle_ticks: 0u32,
+        progress_ticks: 0u32,
+        in_per_cycle: 0u16,
+        out_per_cycle: 0u16,
+        energy_per_tick: 0u32,
+    }
+}
+
+/// Adds or replaces a node in the island. Call `finalize_topology()` after all nodes/edges are added.
+pub fn AutomationIsland.upsert_node(mut isl: AutomationIsland, move node: IslandNode) {
+    let nid: u64 = node.id
+    let existing: Option<u64> = try {
+        .Some(isl.node_index.get(nid)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if existing is .Some(idx) {
+        isl.nodes[idx] = move node
+        return
+    }
+    let idx: u64 = isl.nodes.len()
+    isl.nodes.push(move node)
+    let _ = isl.node_index.insert(nid, idx)
+}
+
+/// Adds a directed transfer edge. Call `finalize_topology()` after adding all edges.
+pub fn AutomationIsland.add_edge(mut isl: AutomationIsland, edge: IslandEdge) {
+    isl.edges.push(edge)
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if 0xFFFF_FFFF_FFFF_FFFFu64 - a < b {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        a + b
+    }
+}
+
+priv fn edge_less(a: IslandEdge, b: IslandEdge) -> bool {
+    if a.from_id != b.from_id {
+        a.from_id < b.from_id
+    } else if a.to_id != b.to_id {
+        a.to_id < b.to_id
+    } else {
+        a.domain < b.domain
+    }
+}
+
+/// Resolves edge indices, sorts edges deterministically by `(from_id, to_id, domain)` for
+/// reproducible contention arbitration, and precomputes conservative per-node event-horizon margins.
+pub fn AutomationIsland.finalize_topology(mut isl: AutomationIsland) {
+    // Insertion sort edges deterministically by (from_id, to_id, domain).
+    let en: u64 = isl.edges.len()
+    let i: u64 = 1u64
+    while i < en {
+        let key: IslandEdge = isl.edges[i]
+        let j: u64 = i
+        while j > 0u64 && edge_less(key, isl.edges[j - 1u64]) {
+            isl.edges[j] = isl.edges[j - 1u64]
+            j -= 1u64
+        }
+        isl.edges[j] = key
+        i += 1u64
+    }
+
+    isl.resolved_edges.clear()
+    isl.resolved_edges.reserve(en)
+    for k in 0u64..en {
+        let e: IslandEdge = isl.edges[k]
+        let from_opt: Option<u64> = try { .Some(isl.node_index.get(e.from_id)?) } catch { std.NotFound { .. } => .None }
+        let to_opt: Option<u64> = try { .Some(isl.node_index.get(e.to_id)?) } catch { std.NotFound { .. } => .None }
+        if from_opt is .Some(fi) && to_opt is .Some(ti) && fi != ti {
+            isl.resolved_edges.push(ResolvedEdge {
+                from_idx: fi,
+                to_idx: ti,
+                domain: e.domain,
+                max_rate: e.max_rate_per_tick,
+            })
+        }
+    }
+
+    let nn: u64 = isl.nodes.len()
+    isl.margins.clear()
+    isl.margins.reserve(nn)
+    isl.consumer_taken.clear()
+    isl.consumer_taken.reserve(nn)
+    isl.snap_before.clear()
+    isl.snap_before.reserve(nn)
+    for n_i in 0u64..nn {
+        let nd: IslandNode = isl.nodes[n_i]
+        let m: NodeMargins = NodeMargins {
+            max_in_s: 0u64,
+            max_out_s: 0u64,
+            max_in_sec: 0u64,
+            max_out_sec: 0u64,
+            max_in_e: 0u64,
+            max_out_e: 0u64,
+        }
+        if nd.kind == .Producer {
+            m.max_out_s = nd.rate_per_tick
+            m.max_in_sec = nd.rate_per_tick
+        } else if nd.kind == .Consumer {
+            m.max_in_s = if nd.rate_per_tick > 0u64 { nd.rate_per_tick } else { nd.capacity }
+        } else if nd.kind == .Processor {
+            m.max_out_s = nd.in_per_cycle.to_u64()
+            m.max_in_sec = nd.out_per_cycle.to_u64()
+            m.max_out_e = nd.energy_per_tick.to_u64()
+        }
+        isl.margins.push(m)
+        isl.consumer_taken.push(0u64)
+        isl.snap_before.push(NodeSnapshot { stored: 0u64, secondary_stored: 0u64, energy_stored: 0u64, progress_ticks: 0u32 })
+    }
+
+    // Fold every resolved edge's transfer capacity into source outgoing / target incoming margins.
+    for e_i in 0u64..isl.resolved_edges.len() {
+        let re: ResolvedEdge = isl.resolved_edges[e_i]
+        let src: IslandNode = isl.nodes[re.from_idx]
+        let dst: IslandNode = isl.nodes[re.to_idx]
+        let erate: u64 = if re.max_rate > 0u64 {
+            re.max_rate
+        } else if src.kind == .Buffer && src.rate_per_tick > 0u64 {
+            src.rate_per_tick
+        } else {
+            // Uncapped edge: use conservative upper bound (source/target capacity).
+            std.num.max(std.num.max(src.capacity, src.secondary_capacity), std.num.max(dst.capacity, dst.energy_capacity))
+        }
+        if src.kind == .Buffer && src.domain == re.domain {
+            isl.margins[re.from_idx].max_out_s = sat_add_u64(isl.margins[re.from_idx].max_out_s, erate)
+        } else if (src.kind == .Producer || src.kind == .Processor) && src.domain == re.domain {
+            isl.margins[re.from_idx].max_out_sec = sat_add_u64(isl.margins[re.from_idx].max_out_sec, erate)
+        }
+        if dst.kind == .Buffer && dst.domain == re.domain {
+            isl.margins[re.to_idx].max_in_s = sat_add_u64(isl.margins[re.to_idx].max_in_s, erate)
+        } else if dst.kind == .Consumer && dst.domain == re.domain {
+            isl.margins[re.to_idx].max_in_s = sat_add_u64(isl.margins[re.to_idx].max_in_s, erate)
+        } else if dst.kind == .Processor {
+            if re.domain == DOMAIN_ENERGY && dst.energy_capacity > 0u64 {
+                isl.margins[re.to_idx].max_in_e = sat_add_u64(isl.margins[re.to_idx].max_in_e, erate)
+            } else if dst.domain == re.domain {
+                isl.margins[re.to_idx].max_in_s = sat_add_u64(isl.margins[re.to_idx].max_in_s, erate)
+            }
+        }
+    }
+}
+
+/// Looks up the current state of node `id` by ID.
+pub fn AutomationIsland.find_node_idx(isl: AutomationIsland, id: u64) -> Option<u64> {
+    try {
+        .Some(isl.node_index.get(id)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Executes ONE exact reference simulation tick (Phase A: generation, Phase B: deterministic
+/// edge transfer, Phase C: discrete recipe processing). Returns `true` if any `Processor`
+/// completed a recipe cycle on this tick.
+pub fn AutomationIsland.step_one_tick(mut isl: AutomationIsland) -> bool {
+    let nn: u64 = isl.nodes.len()
+    for i in 0u64..nn {
+        isl.consumer_taken[i] = 0u64
+    }
+
+    // Phase A: Producer generation (strict backpressure, zero wasted fuel when buffer full).
+    for i in 0u64..nn {
+        if isl.nodes[i].kind != .Producer || (isl.nodes[i].flags & NODE_FLAG_ENABLED) == 0u8 {
+            continue
+        }
+        let space: u64 = if isl.nodes[i].secondary_capacity > isl.nodes[i].secondary_stored {
+            isl.nodes[i].secondary_capacity - isl.nodes[i].secondary_stored
+        } else {
+            0u64
+        }
+        let renewable: bool = (isl.nodes[i].flags & NODE_FLAG_RENEWABLE_SOURCE) != 0u8
+        let avail: u64 = if renewable {
+            isl.nodes[i].rate_per_tick
+        } else {
+            std.num.min(isl.nodes[i].stored, isl.nodes[i].rate_per_tick)
+        }
+        let made: u64 = std.num.min(avail, space)
+        if made > 0u64 {
+            if !renewable {
+                isl.nodes[i].stored -= made
+            }
+            isl.nodes[i].secondary_stored += made
+        }
+    }
+
+    // Phase B: Deterministic resource transfers along edges (conservative on ExternalBoundary).
+    for e_i in 0u64..isl.resolved_edges.len() {
+        let re: ResolvedEdge = isl.resolved_edges[e_i]
+        let fi: u64 = re.from_idx
+        let ti: u64 = re.to_idx
+
+        // Source available output.
+        let src_kind: NodeKind = isl.nodes[fi].kind
+        let src_avail: u64 = if src_kind == .Buffer && isl.nodes[fi].domain == re.domain {
+            let s: u64 = isl.nodes[fi].stored
+            if isl.nodes[fi].rate_per_tick > 0u64 { std.num.min(s, isl.nodes[fi].rate_per_tick) } else { s }
+        } else if (src_kind == .Producer || src_kind == .Processor) && isl.nodes[fi].domain == re.domain {
+            isl.nodes[fi].secondary_stored
+        } else {
+            0u64
+        }
+        if src_avail == 0u64 {
+            continue
+        }
+
+        // Target available space.
+        let dst_kind: NodeKind = isl.nodes[ti].kind
+        let dst_is_energy: bool = false
+        let dst_avail: u64 = if dst_kind == .Buffer && isl.nodes[ti].domain == re.domain {
+            if isl.nodes[ti].capacity > isl.nodes[ti].stored {
+                isl.nodes[ti].capacity - isl.nodes[ti].stored
+            } else {
+                0u64
+            }
+        } else if dst_kind == .Consumer && isl.nodes[ti].domain == re.domain && (isl.nodes[ti].flags & NODE_FLAG_ENABLED) != 0u8 {
+            let rem_demand: u64 = if isl.nodes[ti].capacity > isl.nodes[ti].stored {
+                isl.nodes[ti].capacity - isl.nodes[ti].stored
+            } else {
+                0u64
+            }
+            if isl.nodes[ti].rate_per_tick > 0u64 {
+                let rem_rate: u64 = if isl.nodes[ti].rate_per_tick > isl.consumer_taken[ti] {
+                    isl.nodes[ti].rate_per_tick - isl.consumer_taken[ti]
+                } else {
+                    0u64
+                }
+                std.num.min(rem_demand, rem_rate)
+            } else {
+                rem_demand
+            }
+        } else if dst_kind == .Processor {
+            if re.domain == DOMAIN_ENERGY && isl.nodes[ti].energy_capacity > 0u64 {
+                dst_is_energy = true
+                if isl.nodes[ti].energy_capacity > isl.nodes[ti].energy_stored {
+                    isl.nodes[ti].energy_capacity - isl.nodes[ti].energy_stored
+                } else {
+                    0u64
+                }
+            } else if isl.nodes[ti].domain == re.domain {
+                if isl.nodes[ti].capacity > isl.nodes[ti].stored {
+                    isl.nodes[ti].capacity - isl.nodes[ti].stored
+                } else {
+                    0u64
+                }
+            } else {
+                0u64
+            }
+        } else {
+            0u64
+        }
+        if dst_avail == 0u64 {
+            continue
+        }
+
+        let moved: u64 = std.num.min(src_avail, dst_avail)
+        if re.max_rate > 0u64 {
+            moved = std.num.min(moved, re.max_rate)
+        }
+        if moved == 0u64 {
+            continue
+        }
+
+        // Atomic debit + credit (strict resource conservation).
+        if src_kind == .Buffer {
+            isl.nodes[fi].stored -= moved
+        } else {
+            isl.nodes[fi].secondary_stored -= moved
+        }
+        if dst_kind == .Buffer {
+            isl.nodes[ti].stored += moved
+        } else if dst_kind == .Consumer {
+            isl.nodes[ti].stored += moved
+            isl.consumer_taken[ti] += moved
+        } else if dst_is_energy {
+            isl.nodes[ti].energy_stored += moved
+        } else {
+            isl.nodes[ti].stored += moved
+        }
+    }
+
+    // Phase C: Discrete recipe processing (strict input/output/energy guards, zero waste).
+    let any_completed: bool = false
+    for i in 0u64..nn {
+        if isl.nodes[i].kind != .Processor || (isl.nodes[i].flags & NODE_FLAG_ENABLED) == 0u8 {
+            continue
+        }
+        let ct: u32 = isl.nodes[i].cycle_ticks
+        if ct == 0u32 {
+            continue
+        }
+        let need_in: u64 = isl.nodes[i].in_per_cycle.to_u64()
+        let need_out: u64 = isl.nodes[i].out_per_cycle.to_u64()
+        let need_e: u64 = isl.nodes[i].energy_per_tick.to_u64()
+        let out_space: u64 = if isl.nodes[i].secondary_capacity > isl.nodes[i].secondary_stored {
+            isl.nodes[i].secondary_capacity - isl.nodes[i].secondary_stored
+        } else {
+            0u64
+        }
+        if isl.nodes[i].stored >= need_in && out_space >= need_out && isl.nodes[i].energy_stored >= need_e {
+            isl.nodes[i].energy_stored -= need_e
+            if isl.nodes[i].progress_ticks < ct {
+                isl.nodes[i].progress_ticks += 1u32
+            }
+            if isl.nodes[i].progress_ticks >= ct {
+                isl.nodes[i].progress_ticks = 0u32
+                isl.nodes[i].stored -= need_in
+                isl.nodes[i].secondary_stored += need_out
+                any_completed = true
+            }
+        }
+    }
+    any_completed
+}
+
+priv fn safe_linear_steps(
+    after_val: u64,
+    before_val: u64,
+    cap: u64,
+    margin_in: u64,
+    margin_out: u64,
+    cap_enforced: bool,
+) -> u64 {
+    if after_val == before_val {
+        return 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    // Both pre-tick and post-tick values must be strictly interior so the probe tick itself
+    // was not boundary-clamped (e.g. partial transfer on a nearly-full or nearly-empty buffer).
+    if before_val < margin_out || after_val < margin_out {
+        return 0u64
+    }
+    if cap_enforced {
+        if cap < before_val || cap - before_val < margin_in {
+            return 0u64
+        }
+        if cap < after_val || cap - after_val < margin_in {
+            return 0u64
+        }
+    }
+    if after_val < before_val {
+        let dec: u64 = before_val - after_val
+        // Keep `after_val - k * dec >= margin_out` so no outgoing clamp can flip during the jump.
+        if after_val <= margin_out {
+            return 0u64
+        }
+        return (after_val - margin_out) / dec
+    }
+    // Increasing: keep `cap - (after_val + k * inc) >= margin_in`.
+    let inc: u64 = after_val - before_val
+    if !cap_enforced {
+        return 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    if cap <= after_val || cap - after_val <= margin_in {
+        return 0u64
+    }
+    (cap - after_val - margin_in) / inc
+}
+
+/// Computes the exact strict-interior jump horizon `H >= 0` from the post-tick-1 state `isl`
+/// relative to `snap_before` so that `f^H(S1) == S1 + H * (S1 - S0)` is guaranteed bit-for-bit exact.
+priv fn compute_safe_horizon(isl: AutomationIsland, max_jump: u64) -> u64 {
+    let h: u64 = max_jump
+    let nn: u64 = isl.nodes.len()
+    for i in 0u64..nn {
+        let nd: IslandNode = isl.nodes[i]
+        let sb: NodeSnapshot = isl.snap_before[i]
+        let mg: NodeMargins = isl.margins[i]
+
+        // 1. Primary `stored` margin.
+        let s_cap_enforced: bool = nd.kind != .Producer
+        let hs: u64 = safe_linear_steps(nd.stored, sb.stored, nd.capacity, mg.max_in_s, mg.max_out_s, s_cap_enforced)
+        if hs < h { h = hs }
+
+        // 2. Secondary `secondary_stored` margin.
+        let hsec: u64 = safe_linear_steps(
+            nd.secondary_stored,
+            sb.secondary_stored,
+            nd.secondary_capacity,
+            mg.max_in_sec,
+            mg.max_out_sec,
+            true,
+        )
+        if hsec < h { h = hsec }
+
+        // 3. Energy `energy_stored` margin.
+        let he: u64 = safe_linear_steps(
+            nd.energy_stored,
+            sb.energy_stored,
+            nd.energy_capacity,
+            mg.max_in_e,
+            mg.max_out_e,
+            true,
+        )
+        if he < h { h = he }
+
+        // 4. Processor cycle & stall-threshold invariance.
+        if nd.kind == .Processor && (nd.flags & NODE_FLAG_ENABLED) != 0u8 && nd.cycle_ticks > 0u32 {
+            let need_in: u64 = nd.in_per_cycle.to_u64()
+            let need_out: u64 = nd.out_per_cycle.to_u64()
+            let need_e: u64 = nd.energy_per_tick.to_u64()
+            if nd.progress_ticks > sb.progress_ticks {
+                // Processor is active: stop at least 1 tick before cycle completion.
+                let rem_p: u64 = if nd.progress_ticks < nd.cycle_ticks && nd.cycle_ticks - nd.progress_ticks > 1u32 {
+                    (nd.cycle_ticks - nd.progress_ticks - 1u32).to_u64()
+                } else {
+                    0u64
+                }
+                if rem_p < h { h = rem_p }
+                // Also ensure input, output headroom, and energy remain strictly sufficient.
+                if nd.stored < need_in || nd.energy_stored < need_e
+                    || nd.secondary_capacity < nd.secondary_stored
+                    || nd.secondary_capacity - nd.secondary_stored < need_out
+                {
+                    return 0u64
+                }
+            } else {
+                // Processor was stalled on tick 1: ensure it cannot un-stall during jump!
+                if nd.stored > sb.stored && nd.stored < need_in {
+                    let inc: u64 = nd.stored - sb.stored
+                    let until_in: u64 = (need_in - nd.stored - 1u64) / inc
+                    if until_in < h { h = until_in }
+                }
+                if nd.energy_stored > sb.energy_stored && nd.energy_stored < need_e {
+                    let inc: u64 = nd.energy_stored - sb.energy_stored
+                    let until_e: u64 = (need_e - nd.energy_stored - 1u64) / inc
+                    if until_e < h { h = until_e }
+                }
+                if nd.secondary_stored < sb.secondary_stored {
+                    let out_space: u64 = if nd.secondary_capacity > nd.secondary_stored {
+                        nd.secondary_capacity - nd.secondary_stored
+                    } else {
+                        0u64
+                    }
+                    if out_space < need_out {
+                        let dec: u64 = sb.secondary_stored - nd.secondary_stored
+                        let until_out: u64 = (need_out - out_space - 1u64) / dec
+                        if until_out < h { h = until_out }
+                    }
+                }
+            }
+        }
+
+        if h == 0u64 {
+            return 0u64
+        }
+    }
+    h
+}
+
+/// Advances the island by `delta_ticks` using exact event-horizon jumping, bounded by
+/// `max_events` (`0` = uncapped). Guaranteed 100% bit-for-bit identical to running
+/// `step_one_tick()` `result.simulated_ticks` times.
+pub fn AutomationIsland.advance_exact(
+    mut isl: AutomationIsland,
+    delta_ticks: u64,
+    max_events: u32,
+) -> IslandSettleResult {
+    if delta_ticks == 0u64 || isl.nodes.is_empty() {
+        return IslandSettleResult {
+            simulated_ticks: delta_ticks,
+            events_executed: 0u32,
+            completed: true,
+            stalled: isl.nodes.is_empty(),
+        }
+    }
+    if isl.margins.len() != isl.nodes.len() {
+        isl.finalize_topology()
+    }
+
+    let simulated: u64 = 0u64
+    let events: u32 = 0u32
+    let nn: u64 = isl.nodes.len()
+
+    while simulated < delta_ticks {
+        if max_events > 0u32 && events >= max_events {
+            return IslandSettleResult {
+                simulated_ticks: simulated,
+                events_executed: events,
+                completed: false,
+                stalled: false,
+            }
+        }
+
+        // Record pre-tick snapshot.
+        for i in 0u64..nn {
+            isl.snap_before[i] = NodeSnapshot {
+                stored: isl.nodes[i].stored,
+                secondary_stored: isl.nodes[i].secondary_stored,
+                energy_stored: isl.nodes[i].energy_stored,
+                progress_ticks: isl.nodes[i].progress_ticks,
+            }
+        }
+
+        let any_completed: bool = isl.step_one_tick()
+        simulated += 1u64
+        events += 1u32
+
+        // Check if entire island reached zero-flow steady state (f(S) == S).
+        let changed: bool = for i in 0u64..nn {
+            let sb: NodeSnapshot = isl.snap_before[i]
+            if isl.nodes[i].stored != sb.stored
+                || isl.nodes[i].secondary_stored != sb.secondary_stored
+                || isl.nodes[i].energy_stored != sb.energy_stored
+                || isl.nodes[i].progress_ticks != sb.progress_ticks
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !changed {
+            // Steady-state stall: remaining ticks are guaranteed no-ops in O(1).
+            return IslandSettleResult {
+                simulated_ticks: delta_ticks,
+                events_executed: events,
+                completed: true,
+                stalled: true,
+            }
+        }
+
+        // If no recipe completed on tick 1 and ticks remain, jump across strict interior linear horizon.
+        if !any_completed && simulated < delta_ticks {
+            let rem: u64 = delta_ticks - simulated
+            let jump: u64 = compute_safe_horizon(isl, rem)
+            if jump > 0u64 {
+                for i in 0u64..nn {
+                    let sb: NodeSnapshot = isl.snap_before[i]
+                    if isl.nodes[i].stored > sb.stored {
+                        isl.nodes[i].stored += (isl.nodes[i].stored - sb.stored) * jump
+                    } else if isl.nodes[i].stored < sb.stored {
+                        isl.nodes[i].stored -= (sb.stored - isl.nodes[i].stored) * jump
+                    }
+                    if isl.nodes[i].secondary_stored > sb.secondary_stored {
+                        isl.nodes[i].secondary_stored += (isl.nodes[i].secondary_stored - sb.secondary_stored) * jump
+                    } else if isl.nodes[i].secondary_stored < sb.secondary_stored {
+                        isl.nodes[i].secondary_stored -= (sb.secondary_stored - isl.nodes[i].secondary_stored) * jump
+                    }
+                    if isl.nodes[i].energy_stored > sb.energy_stored {
+                        isl.nodes[i].energy_stored += (isl.nodes[i].energy_stored - sb.energy_stored) * jump
+                    } else if isl.nodes[i].energy_stored < sb.energy_stored {
+                        isl.nodes[i].energy_stored -= (sb.energy_stored - isl.nodes[i].energy_stored) * jump
+                    }
+                    if isl.nodes[i].progress_ticks > sb.progress_ticks {
+                        isl.nodes[i].progress_ticks += ((isl.nodes[i].progress_ticks - sb.progress_ticks).to_u64() * jump).to_u32()
+                    }
+                }
+                simulated += jump
+            }
+        }
+    }
+
+    IslandSettleResult {
+        simulated_ticks: simulated,
+        events_executed: events,
+        completed: true,
+        stalled: false,
+    }
+}
+
+/// Demand-driven bounded settlement against `clock` enforcing zero retroactive credit.
+/// Updates `isl.last_settled_world_tick` atomically by `result.simulated_ticks`.
+pub fn AutomationIsland.settle(
+    mut isl: AutomationIsland,
+    clock: WorldSimClock,
+    saved_world_epoch: u64,
+    max_offscreen_ticks: u64,
+    max_events: u32,
+) -> IslandSettleResult {
+    let delta: u64 = compute_bounded_offscreen_delta(
+        clock,
+        saved_world_epoch,
+        isl.last_settled_world_tick,
+        isl.offscreen_eligible,
+        max_offscreen_ticks,
+    )
+    if delta == 0u64 {
+        if clock.world_sim_tick > isl.last_settled_world_tick {
+            isl.last_settled_world_tick = clock.world_sim_tick
+        }
+        return IslandSettleResult {
+            simulated_ticks: 0u64,
+            events_executed: 0u32,
+            completed: true,
+            stalled: false,
+        }
+    }
+    let res: IslandSettleResult = isl.advance_exact(delta, max_events)
+    if res.completed {
+        isl.last_settled_world_tick = clock.world_sim_tick
+    } else {
+        isl.last_settled_world_tick += res.simulated_ticks
+    }
+    res
+}

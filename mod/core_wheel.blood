@@ -1,0 +1,335 @@
+namespace pulse
+// Reproducibly exported from canonical `packages/pulse_core/wheel.blood` (MIT License).
+// Copyright (c) 2026 FloorIsGround. Do not edit by hand; re-run `tools/export-standalone.sh`.
+
+// Event-driven sleep/wake min-heap scheduler and phase-staggered coarse ticking.
+//
+// Machines sleep until their completion tick or an external PortIo / block / chunk
+// wake event, eliminating O(total_machines) idle polling on every server tick.
+
+/// Chunk coordinate key across dimensions.
+@derive(Copy, Eq, Hash)
+pub struct ChunkKey {
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+}
+
+/// Builds a `ChunkKey` from world block coordinates using arithmetic shift (`>> 4`).
+@budget(max_heap_allocs: 0)
+pub fn ChunkKey.from_block(dim: i32, x: i32, z: i32) -> ChunkKey {
+    ChunkKey { dim, cx: x >> 4i32, cz: z >> 4i32 }
+}
+
+/// SplitMix64 finalizer for uniform phase distribution across ticks.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn mix64(v: u64) -> u64 {
+    let z: u64 = v + 0x9E37_79B9_7F4A_7C15u64
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic phase bucket in `[0, stride)` for a chunk coordinate.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn chunk_phase(key: ChunkKey, stride: u8) -> u64 {
+    let k: u64 = if stride <= 1u8 { 1u64 } else { stride.to_u64() }
+    let raw: u64 = (key.dim.to_u64() << 42u64)
+        ^ (key.cx.to_u64() * 0x517C_C1B7_2722_0A95u64)
+        ^ (key.cz.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+    mix64(raw) % k
+}
+
+/// Deterministic phase bucket in `[0, stride)` for a specific block position so
+/// hundreds of machines in one chunk never fire on the same server tick.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn pos_phase(dim: i32, x: i32, y: i32, z: i32, stride: u8) -> u64 {
+    let k: u64 = if stride <= 1u8 { 1u64 } else { stride.to_u64() }
+    let raw: u64 = (dim.to_u64() << 48u64)
+        ^ (x.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (y.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+        ^ (z.to_u64() * 0x94D0_49BB_1331_11EBu64)
+    mix64(raw) % k
+}
+
+/// Returns `true` when an entity/machine with `phase_hash` should execute on `now_tick`
+/// under coarse-tick `stride`. `stride <= 1` always returns `true`.
+@budget(max_heap_allocs: 0)
+pub fn should_tick_phase(now_tick: u64, phase_hash: u64, stride: u8) -> bool {
+    if stride <= 1u8 {
+        return true
+    }
+    let k: u64 = stride.to_u64()
+    (now_tick % k) == (phase_hash % k)
+}
+
+/// One scheduled wakeup returned by `WakeScheduler.drain_due`.
+@derive(Copy, Eq)
+pub struct WakeEntry {
+    pub id: u64
+    pub wake_tick: u64
+    pub chunk: ChunkKey
+}
+
+@derive(Copy, Eq)
+priv struct HeapNode {
+    priv id: u64
+    priv wake_tick: u64
+    priv gen: u64
+    priv chunk: ChunkKey
+}
+
+/// Binary min-heap sleep/wake scheduler with O(log N) schedule/reschedule and lazy cancel.
+pub struct WakeScheduler {
+    priv heap: Vec<HeapNode>
+    priv active_gen: Map<u64, u64>
+    priv active_wake: Map<u64, u64>
+    priv active_chunk: Map<u64, ChunkKey>
+    priv next_gen: u64
+    priv live_count: u64
+}
+
+pub fn WakeScheduler.new() -> WakeScheduler {
+    WakeScheduler {
+        heap: Vec.new<HeapNode>(),
+        active_gen: Map.new<u64, u64>(),
+        active_wake: Map.new<u64, u64>(),
+        active_chunk: Map.new<u64, ChunkKey>(),
+        next_gen: 1u64,
+        live_count: 0u64,
+    }
+}
+
+/// Number of currently scheduled (non-cancelled) entries.
+@budget(max_heap_allocs: 0)
+pub fn WakeScheduler.len(s: WakeScheduler) -> u64 {
+    s.live_count
+}
+
+/// Returns `true` when no live entries are scheduled.
+@budget(max_heap_allocs: 0)
+pub fn WakeScheduler.is_empty(s: WakeScheduler) -> bool {
+    s.live_count == 0u64
+}
+
+/// Returns the scheduled wake tick of `id`, if currently scheduled.
+pub fn WakeScheduler.wake_tick_of(s: WakeScheduler, id: u64) -> Option<u64> {
+    try {
+        .Some(s.active_wake.get(id)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Returns `true` when `id` is currently scheduled.
+@budget(max_heap_allocs: 0)
+pub fn WakeScheduler.is_scheduled(s: WakeScheduler, id: u64) -> bool {
+    s.active_gen.contains(id)
+}
+
+priv fn heap_less(a: HeapNode, b: HeapNode) -> bool {
+    if a.wake_tick != b.wake_tick {
+        a.wake_tick < b.wake_tick
+    } else {
+        a.id < b.id
+    }
+}
+
+priv fn sift_up(mut heap: Vec<HeapNode>, idx_in: u64) {
+    let idx: u64 = idx_in
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) / 2u64
+        if heap_less(heap[idx], heap[parent]) {
+            let tmp: HeapNode = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn sift_down(mut heap: Vec<HeapNode>, idx_in: u64) {
+    let idx: u64 = idx_in
+    let n: u64 = heap.len()
+    while true {
+        let left: u64 = idx * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let right: u64 = left + 1u64
+        let best: u64 = if right < n && heap_less(heap[right], heap[left]) {
+            right
+        } else {
+            left
+        }
+        if heap_less(heap[best], heap[idx]) {
+            let tmp: HeapNode = heap[idx]
+            heap[idx] = heap[best]
+            heap[best] = tmp
+            idx = best
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<HeapNode>) -> Option<HeapNode> {
+    if heap.is_empty() {
+        return .None
+    }
+    let top: HeapNode = heap[0u64]
+    let last: HeapNode = heap.pop() ?? top
+    if !heap.is_empty() {
+        heap[0u64] = last
+        sift_down(mut heap, 0u64)
+    }
+    .Some(top)
+}
+
+/// Schedules or reschedules `id` to wake at `wake_tick` (associated with `chunk`).
+/// Rescheduling an existing `id` supersedes its previous wakeup in O(log N).
+pub fn WakeScheduler.schedule(mut s: WakeScheduler, id: u64, wake_tick: u64, chunk: ChunkKey) {
+    let was_present: bool = s.active_gen.contains(id)
+    let gen: u64 = s.next_gen
+    s.next_gen += 1u64
+    let _ = s.active_gen.insert(id, gen)
+    let _ = s.active_wake.insert(id, wake_tick)
+    let _ = s.active_chunk.insert(id, chunk)
+    if !was_present {
+        s.live_count += 1u64
+    }
+    s.heap.push(HeapNode { id, wake_tick, gen, chunk })
+    let last_idx: u64 = s.heap.len() - 1u64
+    sift_up(mut s.heap, last_idx)
+    // Compact stale tombstones lazily when heap bloats well past live entries.
+    if s.heap.len() > 256u64 && s.heap.len() > s.live_count * 4u64 {
+        s.compact()
+    }
+}
+
+/// Updates the chunk association of an already-scheduled `id` without changing its wake tick.
+pub fn WakeScheduler.update_chunk(mut s: WakeScheduler, id: u64, new_chunk: ChunkKey) -> bool {
+    let wt: u64 = try {
+        s.active_wake.get(id)?
+    } catch {
+        std.NotFound { .. } => return false,
+    }
+    s.schedule(id, wt, new_chunk)
+    true
+}
+
+/// Cancels any pending wakeup for `id`. Returns `true` if `id` was scheduled.
+pub fn WakeScheduler.cancel(mut s: WakeScheduler, id: u64) -> bool {
+    if s.active_gen.remove(id) is .Some(_) {
+        let _ = s.active_wake.remove(id)
+        let _ = s.active_chunk.remove(id)
+        if s.live_count > 0u64 {
+            s.live_count -= 1u64
+        }
+        return true
+    }
+    false
+}
+
+/// Pulls an already-scheduled `id` forward to `now_tick` (e.g. on `PortIo` or block edit).
+/// No-op if `id` is not currently scheduled.
+pub fn WakeScheduler.wake_now(mut s: WakeScheduler, id: u64, now_tick: u64) -> bool {
+    let chunk: ChunkKey = try {
+        s.active_chunk.get(id)?
+    } catch {
+        std.NotFound { .. } => return false,
+    }
+    s.schedule(id, now_tick, chunk)
+    true
+}
+
+/// Pulls all scheduled entries belonging to `chunk` forward to `now_tick` (e.g. on `HOOK_CHUNK_LOAD`).
+/// Returns the number of entries woken.
+pub fn WakeScheduler.wake_chunk(mut s: WakeScheduler, chunk: ChunkKey, now_tick: u64) -> u64 {
+    let to_wake: Vec<u64> = Vec.new<u64>()
+    for (id, c) in s.active_chunk.entries() {
+        if c == chunk {
+            to_wake.push(id)
+        }
+    }
+    let woken: u64 = to_wake.len()
+    for i in 0u64..woken {
+        s.schedule(to_wake[i], now_tick, chunk)
+    }
+    woken
+}
+
+/// Drains due entries whose `wake_tick <= now_tick` into `out` (appended in wake order).
+/// Pass `max_items == 0` for uncapped drain; non-zero `max_items` caps entries per tick
+/// so mass wake bursts smooth cleanly across ticks without spiking MSPT.
+/// Returns the number of entries appended to `out`.
+pub fn WakeScheduler.drain_due(
+    mut s: WakeScheduler,
+    now_tick: u64,
+    max_items: u64,
+    mut out: Vec<WakeEntry>,
+) -> u64 {
+    let drained: u64 = 0u64
+    let uncapped: bool = max_items == 0u64
+    while (uncapped || drained < max_items) && !s.heap.is_empty() {
+        if s.heap[0u64].wake_tick > now_tick {
+            break
+        }
+        let .Some(node) = heap_pop(mut s.heap) else { break }
+        let cur_gen: u64 = try {
+            s.active_gen.get(node.id)?
+        } catch {
+            std.NotFound { .. } => continue,
+        }
+        if cur_gen != node.gen {
+            continue
+        }
+        let _ = s.active_gen.remove(node.id)
+        let _ = s.active_wake.remove(node.id)
+        let _ = s.active_chunk.remove(node.id)
+        if s.live_count > 0u64 {
+            s.live_count -= 1u64
+        }
+        out.push(WakeEntry { id: node.id, wake_tick: node.wake_tick, chunk: node.chunk })
+        drained += 1u64
+    }
+    drained
+}
+
+/// Rebuilds the internal heap dropping superseded/cancelled tombstones.
+pub fn WakeScheduler.compact(mut s: WakeScheduler) {
+    let kept: Vec<HeapNode> = Vec.with_capacity<HeapNode>(s.live_count)
+    for i in 0u64..s.heap.len() {
+        let node: HeapNode = s.heap[i]
+        let alive: bool = try {
+            s.active_gen.get(node.id)? == node.gen
+        } catch {
+            std.NotFound { .. } => false,
+        }
+        if alive {
+            kept.push(node)
+        }
+    }
+    s.heap = move kept
+    if s.heap.len() > 1u64 {
+        let i: u64 = s.heap.len() / 2u64
+        while i > 0u64 {
+            i -= 1u64
+            sift_down(mut s.heap, i)
+        }
+    }
+}
+
+/// Drops all scheduled entries.
+pub fn WakeScheduler.clear(mut s: WakeScheduler) {
+    s.heap.clear()
+    s.active_gen.clear()
+    s.active_wake.clear()
+    s.active_chunk.clear()
+    s.live_count = 0u64
+}

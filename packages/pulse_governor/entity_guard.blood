@@ -1,0 +1,418 @@
+namespace pulse_governor
+
+// Strictly non-invasive vanilla mob path damper & high-pressure far-hibernation
+// upgraded for Marrow v0.3.25.
+//
+// Safety invariants (enforced BEFORE both stuck-path damping AND far hibernation):
+// 1. NEVER touches players, dead entities, non-mobs, bosses, villagers/traders,
+//    creepers (Creeper uses swelling rather than `entity_fuse`), iron golems, bees,
+//    tamed mobs, custom-named mobs, leashed mobs, ridden mobs, airborne mobs (for hibernation),
+//    primed TNT/sulfur/minecart-TNT (`entity_fuse > 0`), freezing mobs (`entity_frozen_ticks > 0`),
+//    burning mobs (`entity_fire_ticks > 0`), or mobs in water/lava/fire/hurt.
+// 2. Stuck-path damping ONLY triggers at Pressure >= YELLOW, outside close combat range
+//    (> 12 blocks), and ONLY when `!nav.reaches_target` (never on valid reachable paths).
+// 3. ENT_CTRL_NO_AI far-hibernation ONLY triggers at Pressure >= ORANGE, for stationary
+//    grounded mobs >= `hibernate_min_dist` from every online player, with no active target
+//    or anger, and wakes INSTANTLY on player approach, combat damage, entity interact,
+//    nearby block edit, chunk unload, pressure recovery to GREEN, `/tick freeze`/`sprint`,
+//    or server shutdown. Failed `entity_set_flags` clears retain tracking for retry.
+
+priv const CLOSE_COMBAT_DIST_SQ: f64 = 144.0f64
+priv const STUCK_MOVE_EPS_SQ: f64 = 0.0625f64
+priv const STATIONARY_VEL_SQ: f64 = 0.0025f64
+
+/// Precomputed canonical `xxh64("ns:path", 0)` hashes for protected entity types.
+@derive(Eq)
+pub struct EntityHashes {
+    pub xp_orb: u64
+    pub villager: u64
+    pub wandering_trader: u64
+    pub ender_dragon: u64
+    pub wither: u64
+    pub warden: u64
+    pub elder_guardian: u64
+    pub iron_golem: u64
+    pub bee: u64
+    pub creeper: u64
+}
+
+pub fn EntityHashes.init() -> EntityHashes {
+    EntityHashes {
+        xp_orb: marrow.service_hash("minecraft:experience_orb"),
+        villager: marrow.service_hash("minecraft:villager"),
+        wandering_trader: marrow.service_hash("minecraft:wandering_trader"),
+        ender_dragon: marrow.service_hash("minecraft:ender_dragon"),
+        wither: marrow.service_hash("minecraft:wither"),
+        warden: marrow.service_hash("minecraft:warden"),
+        elder_guardian: marrow.service_hash("minecraft:elder_guardian"),
+        iron_golem: marrow.service_hash("minecraft:iron_golem"),
+        bee: marrow.service_hash("minecraft:bee"),
+        creeper: marrow.service_hash("minecraft:creeper"),
+    }
+}
+
+@derive(Copy)
+pub struct PlayerAnchor {
+    pub id: u32
+    pub dim: i32
+    pub pos: marrow.Vec3d
+}
+
+@derive(Copy)
+pub struct StuckTrack {
+    pub last_pos: marrow.Vec3d
+    pub target_x: i32
+    pub target_y: i32
+    pub target_z: i32
+    pub stuck_hits: u8
+    pub last_seen_tick: u64
+}
+
+@derive(Copy)
+pub struct HibernatedMob {
+    pub id: ai.EntityId
+    pub dim: i32
+    pub pos: marrow.Vec3d
+    pub chunk: pulse_core.ChunkKey
+    pub since_tick: u64
+    /// Set to `true` when an earlier wake attempt failed so `maintain_hibernated` retries every tick.
+    pub pending_wake: bool
+}
+
+priv fn dist_sq(a: marrow.Vec3d, b: marrow.Vec3d) -> f64 {
+    let dx: f64 = a.x - b.x
+    let dy: f64 = a.y - b.y
+    let dz: f64 = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn min_player_dist_sq(dim: i32, pos: marrow.Vec3d, players: [PlayerAnchor]) -> f64 {
+    let best: f64 = 1.0e18f64
+    for i in 0u64..players.len() {
+        if players[i].dim != dim {
+            continue
+        }
+        let d2: f64 = dist_sq(pos, players[i].pos)
+        if d2 < best {
+            best = d2
+        }
+    }
+    best
+}
+
+/// Returns `true` when `type_hash` is a boss, villager, creeper, or special utility mob.
+@budget(max_heap_allocs: 0)
+priv fn is_protected_type(h: EntityHashes, type_hash: u64) -> bool {
+    type_hash == h.villager
+        || type_hash == h.wandering_trader
+        || type_hash == h.ender_dragon
+        || type_hash == h.wither
+        || type_hash == h.warden
+        || type_hash == h.elder_guardian
+        || type_hash == h.iron_golem
+        || type_hash == h.bee
+        || type_hash == h.creeper
+}
+
+/// Checks whether a live entity satisfies every safety invariant for non-invasive governance.
+priv fn is_governable_mob(h: EntityHashes, eid: ai.EntityId, info: marrow.EntityInfo) -> bool needs { marrow.WorldRead } {
+    if (info.flags & marrow.ENTITY_FLAG_MOB) == 0u32 {
+        return false
+    }
+    let unsafe_flags: u32 = marrow.ENTITY_FLAG_PLAYER
+        | marrow.ENTITY_FLAG_DEAD
+        | marrow.ENTITY_FLAG_TAMED
+        | marrow.ENTITY_FLAG_HURT
+        | marrow.ENTITY_FLAG_ON_FIRE
+        | marrow.ENTITY_FLAG_IN_WATER
+        | marrow.ENTITY_FLAG_IN_LAVA
+        | marrow.ENTITY_FLAG_SWIMMING
+    if (info.flags & unsafe_flags) != 0u32 {
+        return false
+    }
+    if is_protected_type(h, info.type_hash) {
+        return false
+    }
+    if marrow.WorldRead.entity_fuse(eid) > 0i32 {
+        return false
+    }
+    if marrow.WorldRead.entity_frozen_ticks(eid) > 0i32 {
+        return false
+    }
+    if marrow.WorldRead.entity_fire_ticks(eid) > 0i32 {
+        return false
+    }
+    if !ai.EntityId.is_null(marrow.WorldRead.entity_leash_holder(eid)) {
+        return false
+    }
+    let riders: [ai.EntityId; 1] = [ai.ENTITY_NULL; 1]
+    if marrow.WorldRead.entity_passengers(eid, mut riders) > 0u32 {
+        return false
+    }
+    let name_buf: [u8; 4] = [0u8; 4]
+    if marrow.WorldRead.entity_custom_name(eid, mut name_buf) > 0i64 {
+        return false
+    }
+    true
+}
+
+/// Wakes a single hibernated mob immediately, clearing `ENT_CTRL_NO_AI`.
+/// Retains the tracking entry if `entity_set_flags` fails on a still-live entity so the next
+/// tick retries instead of leaking a permanently `NoAi` mob.
+pub fn wake_entity(mut st: GovernorState, entity_bits: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let rec: HibernatedMob = try {
+        st.hibernated.get(entity_bits)?
+    } catch {
+        std.NotFound { .. } => return false,
+    }
+    if marrow.WorldWrite.entity_set_flags(rec.id, 0u32, marrow.ENT_CTRL_NO_AI) {
+        let _ = st.hibernated.remove(entity_bits)
+        st.wakes_total += 1u64
+        return true
+    }
+    // Only drop the entry if the entity no longer exists; otherwise mark `pending_wake` so
+    // `maintain_hibernated` retries every tick until `ENT_CTRL_NO_AI` is cleared.
+    if marrow.WorldRead.entity_get(rec.id) is .None {
+        let _ = st.hibernated.remove(entity_bits)
+    } else if !rec.pending_wake {
+        let updated: HibernatedMob = HibernatedMob { pending_wake: true, ..rec }
+        let _ = st.hibernated.insert(entity_bits, updated)
+    }
+    false
+}
+
+/// Wakes every hibernated mob in `chunk` (e.g. on `HOOK_CHUNK_UNLOAD` or block edits).
+pub fn wake_chunk_mobs(mut st: GovernorState, chunk: pulse_core.ChunkKey) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ids: Vec<u64> = Vec.new<u64>()
+    for (bits, rec) in st.hibernated.entries() {
+        if rec.chunk == chunk {
+            ids.push(bits)
+        }
+    }
+    let woken: u64 = 0u64
+    for i in 0u64..ids.len() {
+        if wake_entity(mut st, ids[i]) {
+            woken += 1u64
+        }
+    }
+    woken
+}
+
+/// Wakes any hibernated mob within `radius` blocks of `(dim, x, y, z)` (e.g. block break/place).
+pub fn wake_near_block(mut st: GovernorState, dim: i32, x: i32, y: i32, z: i32, radius: f64) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let center: marrow.Vec3d = marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64() + 0.5f64, z: z.to_f64() + 0.5f64 }
+    let r2: f64 = radius * radius
+    let ids: Vec<u64> = Vec.new<u64>()
+    for (bits, rec) in st.hibernated.entries() {
+        if rec.dim == dim && dist_sq(rec.pos, center) <= r2 {
+            ids.push(bits)
+        }
+    }
+    let woken: u64 = 0u64
+    for i in 0u64..ids.len() {
+        if wake_entity(mut st, ids[i]) {
+            woken += 1u64
+        }
+    }
+    woken
+}
+
+/// Wakes all hibernated mobs (used on MSPT recovery to GREEN, `/tpsgov wake`, or shutdown).
+pub fn wake_all_mobs(mut st: GovernorState) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ids: Vec<u64> = Vec.new<u64>()
+    for (bits, _) in st.hibernated.entries() {
+        ids.push(bits)
+    }
+    let woken: u64 = 0u64
+    for i in 0u64..ids.len() {
+        if wake_entity(mut st, ids[i]) {
+            woken += 1u64
+        }
+    }
+    woken
+}
+
+/// Checks already-hibernated mobs each tick and wakes any mob that is now near a player,
+/// hurt, airborne, in fluid, freezing/burning, dead, or when pressure drops back to GREEN.
+pub fn maintain_hibernated(mut st: GovernorState, players: [PlayerAnchor]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.hibernated.is_empty() {
+        return
+    }
+    if !st.cfg.enabled
+        || !st.cfg.far_hibernate_enabled
+        || st.pressure.level == pulse_core.PRESSURE_GREEN
+        || (st.tick_flags & (pulse_core.GOV_FLAG_FROZEN | pulse_core.GOV_FLAG_SPRINTING)) != 0u8
+    {
+        let _ = wake_all_mobs(mut st)
+        return
+    }
+    let wake_d: f64 = st.cfg.hibernate_wake_dist.to_f64()
+    let wake_d2: f64 = wake_d * wake_d
+    let to_wake: Vec<u64> = Vec.new<u64>()
+    let to_drop: Vec<u64> = Vec.new<u64>()
+
+    for (bits, rec) in st.hibernated.entries() {
+        let .Some(info) = marrow.WorldRead.entity_get(rec.id) else {
+            to_drop.push(bits)
+            continue
+        }
+        let unsafe_now: bool = (info.flags & (marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_HURT | marrow.ENTITY_FLAG_ON_FIRE | marrow.ENTITY_FLAG_IN_WATER | marrow.ENTITY_FLAG_IN_LAVA)) != 0u32
+            || (info.flags & marrow.ENTITY_FLAG_ON_GROUND) == 0u32
+            || marrow.WorldRead.entity_fuse(rec.id) > 0i32
+            || marrow.WorldRead.entity_frozen_ticks(rec.id) > 0i32
+            || marrow.WorldRead.entity_fire_ticks(rec.id) > 0i32
+        if rec.pending_wake || unsafe_now || min_player_dist_sq(info.dim, info.pos, players) <= wake_d2 {
+            to_wake.push(bits)
+        }
+    }
+    for i in 0u64..to_drop.len() {
+        let _ = st.hibernated.remove(to_drop[i])
+    }
+    for i in 0u64..to_wake.len() {
+        let _ = wake_entity(mut st, to_wake[i])
+    }
+}
+
+/// Evaluates one scanned mob for stuck-path damping (Yellow+) and strict-invariant far
+/// hibernation (Orange+). All safety invariants run BEFORE any damping or hibernation action.
+pub fn inspect_mob(
+    mut st: GovernorState,
+    eid: ai.EntityId,
+    info: marrow.EntityInfo,
+    players: [PlayerAnchor],
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let level: u8 = st.pressure.level
+    if level == pulse_core.PRESSURE_GREEN {
+        return false
+    }
+    if st.hibernated.contains(eid.bits) {
+        return false
+    }
+    let d2: f64 = min_player_dist_sq(info.dim, info.pos, players)
+    // Never touch mobs within close player interaction / combat distance.
+    if d2 <= CLOSE_COMBAT_DIST_SQ {
+        let _ = st.stuck_nav.remove(eid.bits)
+        return false
+    }
+    // Enforce ALL protected-type and hazard invariants up front before damping OR hibernation.
+    if !is_governable_mob(st.hashes, eid, info) {
+        let _ = st.stuck_nav.remove(eid.bits)
+        return false
+    }
+
+    // 1. Stuck-path damping (Yellow+): ONLY damps truly unreachable paths (`!nav.reaches_target`).
+    if st.cfg.stuck_path_damping {
+        let empty_nodes: [marrow.Vec3i; 0] = []
+        if marrow.WorldRead.entity_navigation(eid, mut empty_nodes) is .Some(nav) {
+            if nav.following && nav.has_target && !nav.reaches_target {
+                let prev_opt: Option<StuckTrack> = try {
+                    .Some(st.stuck_nav.get(eid.bits)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+                let stuck_now: bool = if prev_opt is .Some(prev) {
+                    let same_goal: bool = prev.target_x == nav.target_x && prev.target_y == nav.target_y && prev.target_z == nav.target_z
+                    let moved2: f64 = dist_sq(prev.last_pos, info.pos)
+                    let hits: u8 = if same_goal && moved2 < STUCK_MOVE_EPS_SQ {
+                        if prev.stuck_hits < 255u8 { prev.stuck_hits + 1u8 } else { 255u8 }
+                    } else {
+                        1u8
+                    }
+                    let _ = st.stuck_nav.insert(eid.bits, StuckTrack {
+                        last_pos: info.pos,
+                        target_x: nav.target_x,
+                        target_y: nav.target_y,
+                        target_z: nav.target_z,
+                        stuck_hits: hits,
+                        last_seen_tick: st.tick,
+                    })
+                    hits >= 2u8
+                } else {
+                    let _ = st.stuck_nav.insert(eid.bits, StuckTrack {
+                        last_pos: info.pos,
+                        target_x: nav.target_x,
+                        target_y: nav.target_y,
+                        target_z: nav.target_z,
+                        stuck_hits: 1u8,
+                        last_seen_tick: st.tick,
+                    })
+                    false
+                }
+
+                if stuck_now {
+                    if marrow.WorldWrite.entity_stop_navigation(eid) {
+                        st.stuck_paths_damped += 1u64
+                        let tgt: ai.EntityId = marrow.WorldRead.entity_target(eid)
+                        if !ai.EntityId.is_null(tgt) {
+                            let _ = marrow.WorldWrite.entity_set_target(
+                                eid,
+                                ai.ENTITY_NULL,
+                                tgt,
+                                st.cfg.stuck_cooldown_ticks,
+                            )
+                        }
+                        let _ = st.stuck_nav.remove(eid.bits)
+                        return true
+                    }
+                }
+            } else {
+                let _ = st.stuck_nav.remove(eid.bits)
+            }
+        }
+    }
+
+    // 2. Strict-invariant far hibernation (Orange+ only, grounded, stationary, no target/anger, far from all players).
+    if level >= pulse_core.PRESSURE_ORANGE && st.cfg.far_hibernate_enabled {
+        let min_d: f64 = st.cfg.hibernate_min_dist.to_f64()
+        if d2 < min_d * min_d {
+            return false
+        }
+        if (info.flags & marrow.ENTITY_FLAG_ON_GROUND) == 0u32 {
+            return false
+        }
+        let speed2: f64 = info.vel.x * info.vel.x + info.vel.y * info.vel.y + info.vel.z * info.vel.z
+        if speed2 > STATIONARY_VEL_SQ {
+            return false
+        }
+        if !ai.EntityId.is_null(marrow.WorldRead.entity_target(eid)) {
+            return false
+        }
+        if marrow.WorldRead.entity_anger(eid) is .Some(ang) {
+            if ang.remaining_ticks > 0i32 {
+                return false
+            }
+        }
+        if marrow.WorldWrite.entity_set_flags(eid, marrow.ENT_CTRL_NO_AI, 0u32) {
+            let chunk: pulse_core.ChunkKey = pulse_core.ChunkKey.from_block(
+                info.dim,
+                std.f64.floor(info.pos.x).to_i32(),
+                std.f64.floor(info.pos.z).to_i32(),
+            )
+            let _ = st.hibernated.insert(eid.bits, HibernatedMob {
+                id: eid,
+                dim: info.dim,
+                pos: info.pos,
+                chunk,
+                since_tick: st.tick,
+                pending_wake: false,
+            })
+            st.hibernations_total += 1u64
+            return true
+        }
+    }
+
+    false
+}
+
+/// Evicts stale stuck-navigation entries for mobs no longer scanned.
+pub fn prune_stuck_tracks(mut st: GovernorState, max_age_ticks: u64) {
+    let drop_ids: Vec<u64> = Vec.new<u64>()
+    for (bits, rec) in st.stuck_nav.entries() {
+        if st.tick > rec.last_seen_tick && (st.tick - rec.last_seen_tick) > max_age_ticks {
+            drop_ids.push(bits)
+        }
+    }
+    for i in 0u64..drop_ids.len() {
+        let _ = st.stuck_nav.remove(drop_ids[i])
+    }
+}

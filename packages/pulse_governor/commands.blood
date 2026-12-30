@@ -1,0 +1,69 @@
+namespace pulse_governor
+
+// Diagnostic and operator commands: `/tpsgov status | hot [n] | wake | help`.
+
+priv fn pressure_label(level: u8) -> str {
+    if level == pulse_core.PRESSURE_GREEN {
+        "GREEN"
+    } else if level == pulse_core.PRESSURE_YELLOW {
+        "YELLOW"
+    } else if level == pulse_core.PRESSURE_ORANGE {
+        "ORANGE"
+    } else {
+        "RED"
+    }
+}
+
+priv fn format_mspt(us: u32) -> str {
+    let whole: u32 = us / 1000u32
+    let tenths: u32 = (us % 1000u32) / 100u32
+    "${whole}.${tenths}ms"
+}
+
+pub fn dispatch_command(
+    mut st: GovernorState,
+    perm: u8,
+    words: Vec<str>,
+) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if words.len() < 2u64 || words[1u64] == "status" {
+        let s: pulse_core.GovernorStatus = current_status(st)
+        let mode: str = if (s.flags & pulse_core.GOV_FLAG_FROZEN) != 0u8 {
+            " FROZEN"
+        } else if (s.flags & pulse_core.GOV_FLAG_SPRINTING) != 0u8 {
+            " SPRINT"
+        } else {
+            ""
+        }
+        return "TPSGov [${pressure_label(s.pressure_level)}${mode}] mspt=${format_mspt(s.avg_mspt_us)} stride=${s.global_stride}x unloaded=${s.unloaded_stride}x hot_chunks=${s.hot_chunk_count} hib=${st.hibernated.len()} damped=${st.stuck_paths_damped} xp_merged=${st.xp_orbs_merged}"
+    }
+    let sub: str = words[1u64].clone()
+    if sub == "hot" {
+        let limit: u64 = if words.len() >= 3u64 {
+            let n: u64 = std.num.parse_u64(words[2u64]) ?? 5u64
+            std.num.max(1u64, std.num.min(n, 10u64))
+        } else {
+            5u64
+        }
+        let top: Vec<pulse_core.ChunkHeat> = Vec.new<pulse_core.ChunkHeat>()
+        let count: u64 = st.chunks.top_hot(limit, mut top)
+        if count == 0u64 {
+            return "TPSGov: no hot chunks recorded yet."
+        }
+        let msg: str = "TPSGov hot chunks (${count}):"
+        for i in 0u64..count {
+            let h: pulse_core.ChunkHeat = top[i]
+            let (stride, _) = pulse_core.resolve_chunk_stride_and_budget(st.pressure, h.heat_score)
+            msg = "${msg} [${h.chunk.dim}:${h.chunk.cx},${h.chunk.cz} heat=${h.heat_score} ent=${h.entity_count} be=${h.be_count} ${stride}x]"
+        }
+        return msg
+    }
+    if sub == "wake" {
+        if perm < 2u8 {
+            return "TPSGov: operator permission (level 2) required."
+        }
+        let woken: u64 = wake_all_mobs(mut st)
+        st.stuck_nav.clear()
+        return "TPSGov: woke ${woken} hibernated mobs and cleared stuck-path trackers."
+    }
+    "Usage: /tpsgov status | hot [1..10] | wake | help"
+}

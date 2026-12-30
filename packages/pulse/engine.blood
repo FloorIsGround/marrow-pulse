@@ -1,0 +1,843 @@
+namespace pulse
+
+// Pure-Blood per-caller partitioned runtime scheduler & demand-driven island engine
+// for `blood_marrow.sim_sched_host.v1` (v1 ops 1..5 + additive v2 ops 6..9).
+//
+// Backed directly by:
+//   - `pulse_core.WakeScheduler` (exact one-shot deadlines, op2/op4)
+//   - `pulse_core.SimTickLedger` (periodic active/UI-pinned nodes)
+//   - `pulse_core.WorldSimClock` (durable persisted world simulation clock, op6)
+//   - `pulse_core.AutomationIsland` (exact event-horizon declarative islands, op7..op9)
+
+/// Snapshot of host server-tick state passed into `SimHostEngine.sync_clock`.
+@derive(Copy, Eq)
+pub struct HostClockSample {
+    pub host_tick: u64
+    pub runs_normally: bool
+    pub frozen_flag: bool
+    pub sprinting_flag: bool
+}
+
+/// Source context for `sync_clock`.
+@derive(Copy, Eq)
+pub enum ClockSyncSource {
+    ServerTickHook,
+    ServiceCall,
+}
+
+@derive(Copy, Eq)
+priv struct OneshotMeta {
+    priv chunk: pulse_core.ChunkKey
+    priv armed_tick: u64
+    priv headless_unloaded: bool
+}
+
+@derive(Copy, Eq)
+priv struct ParkedOneshot {
+    priv id: u64
+    priv armed_tick: u64
+}
+
+priv struct CallerPartition {
+    priv slot: u32
+    priv oneshot: pulse_core.WakeScheduler
+    priv oneshot_meta: Map<u64, OneshotMeta>
+    priv parked_oneshot: Map<pulse_core.ChunkKey, Vec<ParkedOneshot>>
+    priv chunk_vis: Map<pulse_core.ChunkKey, pulse_core.ChunkVisibility>
+    priv ledger: pulse_core.SimTickLedger
+    priv islands: Vec<pulse_core.AutomationIsland>
+    priv island_idx: Map<u64, u64>
+    priv scratch_wakes: Vec<pulse_core.WakeEntry>
+    priv scratch_steps: Vec<pulse_core.SimStep>
+    priv scratch_items: Vec<DueItem>
+}
+
+priv fn CallerPartition.new(slot: u32) -> CallerPartition {
+    CallerPartition {
+        slot,
+        oneshot: pulse_core.WakeScheduler.new(),
+        oneshot_meta: Map.new<u64, OneshotMeta>(),
+        parked_oneshot: Map.new<pulse_core.ChunkKey, Vec<ParkedOneshot>>(),
+        chunk_vis: Map.new<pulse_core.ChunkKey, pulse_core.ChunkVisibility>(),
+        ledger: pulse_core.SimTickLedger.new(),
+        islands: Vec.new<pulse_core.AutomationIsland>(),
+        island_idx: Map.new<u64, u64>(),
+        scratch_wakes: Vec.new<pulse_core.WakeEntry>(),
+        scratch_steps: Vec.new<pulse_core.SimStep>(),
+        scratch_items: Vec.new<DueItem>(),
+    }
+}
+
+/// Multi-caller partitioned scheduler & automation-island engine.
+pub struct SimHostEngine {
+    pub sim_tick: u64
+    pub last_host_tick: u64
+    pub clock_seen: bool
+    pub last_runs_normally: bool
+    pub tick_flags: u8
+    pub instance_epoch: u32
+    pub world_clock: pulse_core.WorldSimClock
+    pub world_clock_loaded: bool
+    pub clock_dirty: bool
+    pub last_saved_world_tick: u64
+    priv partitions: Vec<CallerPartition>
+    priv slot_to_idx: Map<u32, u64>
+    priv standalone_client: pulse_core.GovernorClient
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn derive_instance_epoch(wall_ns: u64, unix_s: i64) -> u32 {
+    let z: u64 = wall_ns ^ (unix_s.to_u64() * 0x9E37_79B9_7F4A_7C15u64) ^ 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z = z ^ (z >> 31u64)
+    let ep: u32 = ((z ^ (z >> 32u64)) & 0xFFFF_FFFFu64).to_u32()
+    if ep == 0u32 { 1u32 } else { ep }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn derive_pos_hash(caller_slot: u32, node_id: u64) -> u64 {
+    let z: u64 = node_id ^ ((caller_slot.to_u64() + 1u64) * 0x9E37_79B9_7F4A_7C15u64)
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+pub fn SimHostEngine.new(instance_epoch: u32) -> SimHostEngine {
+    let ep: u32 = if instance_epoch == 0u32 { 1u32 } else { instance_epoch }
+    SimHostEngine {
+        sim_tick: 0u64,
+        last_host_tick: 0u64,
+        clock_seen: false,
+        last_runs_normally: true,
+        tick_flags: 0u8,
+        instance_epoch: ep,
+        world_clock: pulse_core.WorldSimClock.new(ep.to_u64()),
+        world_clock_loaded: false,
+        clock_dirty: false,
+        last_saved_world_tick: 0u64,
+        partitions: Vec.new<CallerPartition>(),
+        slot_to_idx: Map.new<u32, u64>(),
+        standalone_client: pulse_core.GovernorClient.new(),
+    }
+}
+
+/// Restores persisted world clock on genuine `HOOK_WORLD_LOAD`, clearing ephemeral per-world
+/// caller partitions so world swaps never leak state between worlds.
+pub fn SimHostEngine.load_world_clock(mut e: SimHostEngine, clk: pulse_core.WorldSimClock) {
+    e.world_clock = clk
+    e.world_clock_loaded = true
+    e.clock_dirty = false
+    e.last_saved_world_tick = clk.world_sim_tick
+    e.sim_tick = 0u64
+    e.clock_seen = false
+    e.partitions.clear()
+    e.slot_to_idx.clear()
+}
+
+/// Lazily initializes `world_clock` when a synthetic host ticks without firing `HOOK_WORLD_LOAD`,
+/// preserving any caller partitions already bound in the current session.
+pub fn SimHostEngine.attach_world_clock(mut e: SimHostEngine, clk: pulse_core.WorldSimClock) {
+    e.world_clock = clk
+    e.world_clock_loaded = true
+    e.clock_dirty = false
+    e.last_saved_world_tick = clk.world_sim_tick
+}
+
+/// Synchronizes both session `sim_tick` (v1) and durable `world_clock.world_sim_tick` (v2)
+/// from the live host server tick sample, immune to mod hook ordering.
+@budget(max_heap_allocs: 0)
+pub fn SimHostEngine.sync_clock(
+    mut e: SimHostEngine,
+    sample: HostClockSample,
+    source: ClockSyncSource,
+) {
+    let flags: u8 = (if sample.frozen_flag { pulse_core.GOV_FLAG_FROZEN } else { 0u8 })
+        | (if sample.sprinting_flag { pulse_core.GOV_FLAG_SPRINTING } else { 0u8 })
+    e.tick_flags = flags
+    e.last_runs_normally = sample.runs_normally
+    e.standalone_client.status.flags = flags
+
+    if !e.clock_seen {
+        if sample.host_tick == 0u64 && source == .ServiceCall {
+            return
+        }
+        e.clock_seen = true
+        e.last_host_tick = sample.host_tick
+        if sample.runs_normally {
+            e.sim_tick += 1u64
+            let _ = e.world_clock.advance(true)
+            e.clock_dirty = true
+        }
+    } else if sample.host_tick != e.last_host_tick {
+        e.last_host_tick = sample.host_tick
+        if sample.runs_normally {
+            e.sim_tick += 1u64
+            let _ = e.world_clock.advance(true)
+            e.clock_dirty = true
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SimHostEngine.caller_count(e: SimHostEngine) -> u64 {
+    e.partitions.len()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SimHostEngine.is_caller_bound(e: SimHostEngine, caller_slot: u32) -> bool {
+    e.slot_to_idx.contains(caller_slot)
+}
+
+priv fn find_caller_idx(e: SimHostEngine, caller_slot: u32) -> Option<u64> {
+    try {
+        .Some(e.slot_to_idx.get(caller_slot)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn ensure_caller_idx(mut e: SimHostEngine, caller_slot: u32) -> u64 {
+    if find_caller_idx(e, caller_slot) is .Some(idx) {
+        return idx
+    }
+    let idx: u64 = e.partitions.len()
+    e.partitions.push(CallerPartition.new(caller_slot))
+    let _ = e.slot_to_idx.insert(caller_slot, idx)
+    idx
+}
+
+priv fn part_chunk_vis(p: CallerPartition, chunk: pulse_core.ChunkKey) -> pulse_core.ChunkVisibility {
+    try {
+        p.chunk_vis.get(chunk)?
+    } catch {
+        std.NotFound { .. } => .LoadedObserved,
+    }
+}
+
+priv fn take_oneshot_meta(
+    mut p: CallerPartition,
+    id: u64,
+    fallback_chunk: pulse_core.ChunkKey,
+    now_tick: u64,
+) -> OneshotMeta {
+    match p.oneshot_meta.remove(id) {
+        .Some(m) => m,
+        .None => OneshotMeta { chunk: fallback_chunk, armed_tick: now_tick, headless_unloaded: false },
+    }
+}
+
+priv fn park_oneshot(mut p: CallerPartition, chunk: pulse_core.ChunkKey, entry: ParkedOneshot) {
+    let list: Vec<ParkedOneshot> = try {
+        p.parked_oneshot.get(chunk)?
+    } catch {
+        std.NotFound { .. } => Vec.new<ParkedOneshot>(),
+    }
+    list.push(entry)
+    let _ = p.parked_oneshot.insert(chunk, move list)
+}
+
+priv fn remove_parked_oneshot(mut p: CallerPartition, id: u64) {
+    if p.parked_oneshot.is_empty() {
+        return
+    }
+    let empty_chunks: Vec<pulse_core.ChunkKey> = Vec.new<pulse_core.ChunkKey>()
+    let updated_chunks: Vec<(pulse_core.ChunkKey, Vec<ParkedOneshot>)> = Vec.new<(pulse_core.ChunkKey, Vec<ParkedOneshot>)>()
+    for (ck, list) in p.parked_oneshot.entries() {
+        let kept: Vec<ParkedOneshot> = Vec.with_capacity<ParkedOneshot>(list.len())
+        let changed: bool = false
+        for i in 0u64..list.len() {
+            if list[i].id == id {
+                changed = true
+            } else {
+                kept.push(list[i])
+            }
+        }
+        if changed {
+            if kept.is_empty() {
+                empty_chunks.push(ck)
+            } else {
+                updated_chunks.push((ck, move kept))
+            }
+        }
+    }
+    for i in 0u64..empty_chunks.len() {
+        let _ = p.parked_oneshot.remove(empty_chunks[i])
+    }
+    for i in 0u64..updated_chunks.len() {
+        let ck: pulse_core.ChunkKey = updated_chunks[i].0
+        let list: Vec<ParkedOneshot> = updated_chunks[i].1.clone()
+        let _ = p.parked_oneshot.insert(ck, move list)
+    }
+}
+
+priv fn ack_vec(status: u16) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let _ = encode_hdr(mut out.view_of_mut(), status)
+    out
+}
+
+priv fn batch_ack_vec(status: u16, count: u32) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let _ = encode_batch_ack(mut out.view_of_mut(), status, count)
+    out
+}
+
+priv fn drain_hdr_vec(status: u16, count: u16, tick_flags: u8, sim_tick: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(DRAIN_RESP_HDR_BYTES)
+    for _ in 0u64..DRAIN_RESP_HDR_BYTES {
+        out.push(0u8)
+    }
+    let _ = encode_drain_resp_hdr(mut out.view_of_mut(), status, count, tick_flags, sim_tick)
+    out
+}
+
+priv fn settle_hdr_vec(h: IslandSettleRespHdr) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(ISLAND_SETTLE_RESP_HDR_BYTES)
+    for _ in 0u64..ISLAND_SETTLE_RESP_HDR_BYTES {
+        out.push(0u8)
+    }
+    let _ = encode_island_settle_resp_hdr(mut out.view_of_mut(), h)
+    out
+}
+
+priv fn handle_ping(e: SimHostEngine, req: [u8]) -> Vec<u8> {
+    let code: u16 = validate_empty_req(req)
+    if code != STATUS_OK {
+        return ack_vec(code)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(PING_RESP_BYTES)
+    for _ in 0u64..PING_RESP_BYTES {
+        out.push(0u8)
+    }
+    let _ = encode_ping_resp(mut out.view_of_mut(), e.tick_flags, e.instance_epoch, e.sim_tick)
+    out
+}
+
+priv fn handle_world_clock(e: SimHostEngine, req: [u8]) -> Vec<u8> {
+    let code: u16 = validate_empty_req(req)
+    if code != STATUS_OK {
+        return ack_vec(code)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(WORLD_CLOCK_RESP_BYTES)
+    for _ in 0u64..WORLD_CLOCK_RESP_BYTES {
+        out.push(0u8)
+    }
+    let cflags: u8 = (if e.world_clock_loaded { CLOCK_FLAG_PERSISTED_LOADED } else { 0u8 })
+        | (if e.last_runs_normally { CLOCK_FLAG_RUNS_NORMALLY } else { 0u8 })
+    let _ = encode_world_clock_resp(mut out.view_of_mut(), e.tick_flags, cflags, e.world_clock)
+    out
+}
+
+priv fn handle_reset(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    let code: u16 = validate_empty_req(req)
+    if code != STATUS_OK {
+        return ack_vec(code)
+    }
+    let idx: u64 = ensure_caller_idx(mut e, caller_slot)
+    e.partitions[idx].oneshot.clear()
+    e.partitions[idx].oneshot_meta.clear()
+    e.partitions[idx].parked_oneshot.clear()
+    e.partitions[idx].chunk_vis.clear()
+    e.partitions[idx].ledger.clear()
+    e.partitions[idx].islands.clear()
+    e.partitions[idx].island_idx.clear()
+    ack_vec(STATUS_OK)
+}
+
+priv fn handle_batch_upsert(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    if req.len() < HDR_BYTES {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    if wire.get_u16_le(req, 0u64) != SIM_HOST_PROTO_VERSION {
+        return ack_vec(STATUS_BAD_VERSION)
+    }
+    let count: u64 = wire.get_u16_le(req, 2u64).to_u64()
+    if count > MAX_BATCH_UPSERT_RECS {
+        return ack_vec(STATUS_OVER_LIMIT)
+    }
+    let expected_len: u64 = HDR_BYTES + count * UPSERT_REC_BYTES
+    if req.len() != expected_len {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+
+    for i in 0u64..count {
+        let off: u64 = HDR_BYTES + i * UPSERT_REC_BYTES
+        let action: u8 = req[off + 28u64]
+        let reserved: u16 = wire.get_u16_le(req, off + 30u64)
+        if action > ACTION_SET_UI_PIN {
+            return ack_vec(STATUS_UNKNOWN_OP)
+        }
+        if reserved != 0u16 {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+    }
+
+    let idx: u64 = ensure_caller_idx(mut e, caller_slot)
+    let now_tick: u64 = e.sim_tick
+    for i in 0u64..count {
+        let off: u64 = HDR_BYTES + i * UPSERT_REC_BYTES
+        let .Some(rec) = decode_upsert_record(req, off) else {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+        let headless: bool = (rec.flags & UPSERT_FLAG_HEADLESS_UNLOADED) != 0u8
+        let pinned: bool = (rec.flags & UPSERT_FLAG_UI_PINNED) != 0u8
+
+        if rec.action == ACTION_SLEEP_UNTIL {
+            let _ = e.partitions[idx].ledger.unregister(rec.node_id)
+            remove_parked_oneshot(mut e.partitions[idx], rec.node_id)
+            e.partitions[idx].oneshot.schedule(rec.node_id, rec.wake_tick, rec.chunk)
+            let _ = e.partitions[idx].oneshot_meta.insert(
+                rec.node_id,
+                OneshotMeta { chunk: rec.chunk, armed_tick: now_tick, headless_unloaded: headless },
+            )
+        } else if rec.action == ACTION_CANCEL {
+            let _ = e.partitions[idx].oneshot.cancel(rec.node_id)
+            let _ = e.partitions[idx].oneshot_meta.remove(rec.node_id)
+            remove_parked_oneshot(mut e.partitions[idx], rec.node_id)
+            let _ = e.partitions[idx].ledger.unregister(rec.node_id)
+        } else if rec.action == ACTION_WAKE_NOW {
+            if e.partitions[idx].oneshot.is_scheduled(rec.node_id) {
+                let _ = e.partitions[idx].oneshot.wake_now(rec.node_id, now_tick)
+            } else {
+                let _ = e.partitions[idx].ledger.wake_now(rec.node_id, now_tick)
+            }
+        } else if rec.action == ACTION_UPSERT_ACTIVE {
+            let _ = e.partitions[idx].oneshot.cancel(rec.node_id)
+            let _ = e.partitions[idx].oneshot_meta.remove(rec.node_id)
+            remove_parked_oneshot(mut e.partitions[idx], rec.node_id)
+            let ph: u64 = derive_pos_hash(caller_slot, rec.node_id)
+            e.partitions[idx].ledger.register(rec.node_id, rec.chunk, ph, now_tick, headless)
+            if pinned {
+                let _ = e.partitions[idx].ledger.set_ui_pinned(rec.node_id, true, now_tick)
+            }
+        } else if rec.action == ACTION_SET_UI_PIN {
+            let _ = e.partitions[idx].ledger.set_ui_pinned(rec.node_id, pinned, now_tick)
+        }
+    }
+
+    batch_ack_vec(STATUS_OK, count.to_u32())
+}
+
+priv fn handle_batch_chunk_vis(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    if req.len() < HDR_BYTES {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    if wire.get_u16_le(req, 0u64) != SIM_HOST_PROTO_VERSION {
+        return ack_vec(STATUS_BAD_VERSION)
+    }
+    let count: u64 = wire.get_u16_le(req, 2u64).to_u64()
+    if count > MAX_BATCH_CHUNK_VIS_RECS {
+        return ack_vec(STATUS_OVER_LIMIT)
+    }
+    let expected_len: u64 = HDR_BYTES + count * CHUNK_VIS_REC_BYTES
+    if req.len() != expected_len {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+
+    for i in 0u64..count {
+        let off: u64 = HDR_BYTES + i * CHUNK_VIS_REC_BYTES
+        if decode_chunk_vis_record(req, off) is .None {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+    }
+
+    let idx: u64 = ensure_caller_idx(mut e, caller_slot)
+    let now_tick: u64 = e.sim_tick
+    for i in 0u64..count {
+        let off: u64 = HDR_BYTES + i * CHUNK_VIS_REC_BYTES
+        let .Some(rec) = decode_chunk_vis_record(req, off) else {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+        let prev: pulse_core.ChunkVisibility = part_chunk_vis(e.partitions[idx], rec.chunk)
+        if rec.vis == .LoadedObserved {
+            let _ = e.partitions[idx].chunk_vis.remove(rec.chunk)
+        } else {
+            let _ = e.partitions[idx].chunk_vis.insert(rec.chunk, rec.vis)
+        }
+        e.partitions[idx].ledger.set_chunk_visibility(rec.chunk, rec.vis, now_tick)
+
+        if prev == .Unloaded && rec.vis != .Unloaded {
+            if e.partitions[idx].parked_oneshot.remove(rec.chunk) is .Some(parked) {
+                for j in 0u64..parked.len() {
+                    let pe: ParkedOneshot = parked[j]
+                    e.partitions[idx].oneshot.schedule(pe.id, now_tick, rec.chunk)
+                    let _ = e.partitions[idx].oneshot_meta.insert(
+                        pe.id,
+                        OneshotMeta { chunk: rec.chunk, armed_tick: pe.armed_tick, headless_unloaded: false },
+                    )
+                }
+            }
+        }
+    }
+
+    batch_ack_vec(STATUS_OK, count.to_u32())
+}
+
+priv fn handle_drain_due(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    let (code, dreq): (u16, DrainRequest) = decode_drain_req(req)
+    if code != STATUS_OK {
+        return ack_vec(code)
+    }
+    let now_tick: u64 = e.sim_tick
+    let .Some(idx) = find_caller_idx(e, caller_slot) else {
+        return drain_hdr_vec(STATUS_NEEDS_RESYNC, 0u16, e.tick_flags, now_tick)
+    }
+    if (e.tick_flags & pulse_core.GOV_FLAG_FROZEN) != 0u8 || !e.last_runs_normally {
+        return drain_hdr_vec(STATUS_OK, 0u16, e.tick_flags, now_tick)
+    }
+
+    let zero_unloaded_catchup: bool = (dreq.flags & DRAIN_FLAG_ZERO_UNLOADED_CATCHUP) != 0u16
+    let eff_cap: u64 = if dreq.max_steps == 0u32 {
+        MAX_DRAIN_WIRE_ITEMS
+    } else {
+        std.num.min(dreq.max_steps.to_u64(), MAX_DRAIN_WIRE_ITEMS)
+    }
+
+    e.partitions[idx].scratch_items.clear()
+    let emitted: u64 = 0u64
+
+    while emitted < eff_cap && !e.partitions[idx].oneshot.is_empty() {
+        let want: u64 = eff_cap - emitted
+        e.partitions[idx].scratch_wakes.clear()
+        let got: u64 = e.partitions[idx].oneshot.drain_due(now_tick, want, mut e.partitions[idx].scratch_wakes)
+        if got == 0u64 {
+            break
+        }
+        for i in 0u64..got {
+            let we: pulse_core.WakeEntry = e.partitions[idx].scratch_wakes[i]
+            let meta: OneshotMeta = take_oneshot_meta(mut e.partitions[idx], we.id, we.chunk, now_tick)
+            let vis: pulse_core.ChunkVisibility = part_chunk_vis(e.partitions[idx], we.chunk)
+            if vis == .Unloaded && !meta.headless_unloaded {
+                if zero_unloaded_catchup {
+                    continue
+                }
+                park_oneshot(mut e.partitions[idx], we.chunk, ParkedOneshot { id: we.id, armed_tick: meta.armed_tick })
+                continue
+            }
+            let elapsed: u64 = if now_tick >= meta.armed_tick { now_tick - meta.armed_tick } else { 0u64 }
+            let iflags: u8 = (if vis != .Unloaded { ITEM_FLAG_LOADED } else { 0u8 })
+                | (if vis == .LoadedObserved { ITEM_FLAG_OBSERVED } else { 0u8 })
+                | ITEM_FLAG_WOKE_FROM_SLEEP
+            e.partitions[idx].scratch_items.push(DueItem {
+                node_id: we.id,
+                elapsed_ticks: elapsed,
+                budget_scale_q8: pulse_core.BUDGET_FULL_Q8,
+                stride: 1u8,
+                item_flags: iflags,
+            })
+            emitted += 1u64
+        }
+    }
+
+    if emitted < eff_cap && e.partitions[idx].ledger.len() > 0u64 {
+        let rem: u64 = eff_cap - emitted
+        e.partitions[idx].scratch_steps.clear()
+        let got_l: u64 = e.partitions[idx].ledger.collect_due(
+            now_tick,
+            e.standalone_client,
+            rem,
+            mut e.partitions[idx].scratch_steps,
+        )
+        for i in 0u64..got_l {
+            let stp: pulse_core.SimStep = e.partitions[idx].scratch_steps[i]
+            let elapsed: u64 = if zero_unloaded_catchup {
+                std.num.min(stp.elapsed_ticks, stp.stride.to_u64())
+            } else {
+                stp.elapsed_ticks
+            }
+            let iflags: u8 = (if stp.loaded { ITEM_FLAG_LOADED } else { 0u8 })
+                | (if stp.observed { ITEM_FLAG_OBSERVED } else { 0u8 })
+            e.partitions[idx].scratch_items.push(DueItem {
+                node_id: stp.id,
+                elapsed_ticks: elapsed,
+                budget_scale_q8: stp.budget_scale_q8,
+                stride: stp.stride,
+                item_flags: iflags,
+            })
+            emitted += 1u64
+        }
+    }
+
+    let total_bytes: u64 = DRAIN_RESP_HDR_BYTES + emitted * DRAIN_ITEM_BYTES
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
+    for _ in 0u64..total_bytes {
+        out.push(0u8)
+    }
+    let _ = encode_drain_resp_hdr(mut out.view_of_mut(), STATUS_OK, emitted.to_u16(), e.tick_flags, now_tick)
+    for i in 0u64..emitted {
+        let off: u64 = DRAIN_RESP_HDR_BYTES + i * DRAIN_ITEM_BYTES
+        let _ = encode_due_item(mut out.view_of_mut(), off, e.partitions[idx].scratch_items[i])
+    }
+    out
+}
+
+priv fn handle_island_upsert(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    if req.len() < ISLAND_UPSERT_HDR_BYTES {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    if wire.get_u16_le(req, 0u64) != SIM_HOST_PROTO_VERSION {
+        return ack_vec(STATUS_BAD_VERSION)
+    }
+    let flags: u16 = wire.get_u16_le(req, 2u64)
+    let island_id: u64 = wire.get_u64_le(req, 4u64)
+    let topology_rev: u64 = wire.get_u64_le(req, 12u64)
+    let node_count: u64 = wire.get_u16_le(req, 20u64).to_u64()
+    let edge_count: u64 = wire.get_u16_le(req, 22u64).to_u64()
+    if node_count > MAX_ISLAND_NODES_PER_RPC || edge_count > MAX_ISLAND_EDGES_PER_RPC {
+        return ack_vec(STATUS_OVER_LIMIT)
+    }
+    let expected_len: u64 = ISLAND_UPSERT_HDR_BYTES
+        + node_count * ISLAND_NODE_WIRE_BYTES
+        + edge_count * ISLAND_EDGE_WIRE_BYTES
+    if req.len() != expected_len {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+
+    // Atomic validation before mutating state.
+    let nodes_off: u64 = ISLAND_UPSERT_HDR_BYTES
+    let edges_off: u64 = nodes_off + node_count * ISLAND_NODE_WIRE_BYTES
+    for i in 0u64..node_count {
+        if decode_island_node_wire(req, nodes_off + i * ISLAND_NODE_WIRE_BYTES) is .None {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+    }
+    for i in 0u64..edge_count {
+        if decode_island_edge_wire(req, edges_off + i * ISLAND_EDGE_WIRE_BYTES) is .None {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+    }
+
+    let offscreen_eligible: bool = (flags & ISLAND_FLAG_OFFSCREEN_ELIGIBLE) != 0u16
+    let now_world_tick: u64 = e.world_clock.world_sim_tick
+    let isl: pulse_core.AutomationIsland = pulse_core.AutomationIsland.new(
+        island_id,
+        topology_rev,
+        now_world_tick,
+        offscreen_eligible,
+    )
+    for i in 0u64..node_count {
+        let .Some(nd) = decode_island_node_wire(req, nodes_off + i * ISLAND_NODE_WIRE_BYTES) else {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+        isl.upsert_node(move nd)
+    }
+    for i in 0u64..edge_count {
+        let .Some(ed) = decode_island_edge_wire(req, edges_off + i * ISLAND_EDGE_WIRE_BYTES) else {
+            return ack_vec(STATUS_BAD_LENGTH)
+        }
+        isl.add_edge(ed)
+    }
+    isl.finalize_topology()
+
+    let c_idx: u64 = ensure_caller_idx(mut e, caller_slot)
+    let existing: Option<u64> = try {
+        .Some(e.partitions[c_idx].island_idx.get(island_id)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if existing is .Some(i_pos) {
+        e.partitions[c_idx].islands[i_pos] = move isl
+    } else {
+        let i_pos: u64 = e.partitions[c_idx].islands.len()
+        e.partitions[c_idx].islands.push(move isl)
+        let _ = e.partitions[c_idx].island_idx.insert(island_id, i_pos)
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(ISLAND_UPSERT_RESP_BYTES)
+    for _ in 0u64..ISLAND_UPSERT_RESP_BYTES {
+        out.push(0u8)
+    }
+    wire.put_u16_le(mut out.view_of_mut(), 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut out.view_of_mut(), 2u64, STATUS_OK)
+    wire.put_u64_le(mut out.view_of_mut(), 4u64, now_world_tick)
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, (node_count + edge_count).to_u32())
+    out
+}
+
+priv fn handle_island_settle(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    let (code, sreq): (u16, IslandSettleRequest) = decode_island_settle_req(req)
+    if code != STATUS_OK {
+        return ack_vec(code)
+    }
+    let .Some(c_idx) = find_caller_idx(e, caller_slot) else {
+        return settle_hdr_vec(IslandSettleRespHdr {
+            status: STATUS_NOT_FOUND,
+            node_count: 0u16,
+            settle_flags: 0u8,
+            tick_flags: e.tick_flags,
+            settled_world_tick: e.world_clock.world_sim_tick,
+            simulated_ticks: 0u64,
+            settlement_seq: e.world_clock.settlement_seq,
+            events_executed: 0u32,
+        })
+    }
+    let i_pos_opt: Option<u64> = try {
+        .Some(e.partitions[c_idx].island_idx.get(sreq.island_id)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(i_pos) = i_pos_opt else {
+        return settle_hdr_vec(IslandSettleRespHdr {
+            status: STATUS_NOT_FOUND,
+            node_count: 0u16,
+            settle_flags: 0u8,
+            tick_flags: e.tick_flags,
+            settled_world_tick: e.world_clock.world_sim_tick,
+            simulated_ticks: 0u64,
+            settlement_seq: e.world_clock.settlement_seq,
+            events_executed: 0u32,
+        })
+    }
+
+    if sreq.expected_topology_rev != 0u64
+        && sreq.expected_topology_rev != e.partitions[c_idx].islands[i_pos].topology_rev
+    {
+        return settle_hdr_vec(IslandSettleRespHdr {
+            status: STATUS_TOPOLOGY_MISMATCH,
+            node_count: 0u16,
+            settle_flags: 0u8,
+            tick_flags: e.tick_flags,
+            settled_world_tick: e.partitions[c_idx].islands[i_pos].last_settled_world_tick,
+            simulated_ticks: 0u64,
+            settlement_seq: e.world_clock.settlement_seq,
+            events_executed: 0u32,
+        })
+    }
+
+    let respect_freeze: bool = (sreq.flags & SETTLE_FLAG_RESPECT_FREEZE) != 0u16
+    if respect_freeze && ((e.tick_flags & pulse_core.GOV_FLAG_FROZEN) != 0u8 || !e.last_runs_normally) {
+        return settle_hdr_vec(IslandSettleRespHdr {
+            status: STATUS_OK,
+            node_count: 0u16,
+            settle_flags: 0u8,
+            tick_flags: e.tick_flags,
+            settled_world_tick: e.partitions[c_idx].islands[i_pos].last_settled_world_tick,
+            simulated_ticks: 0u64,
+            settlement_seq: e.world_clock.settlement_seq,
+            events_executed: 0u32,
+        })
+    }
+
+    let res: pulse_core.IslandSettleResult = e.partitions[c_idx].islands[i_pos].settle(
+        e.world_clock,
+        e.world_clock.world_epoch,
+        sreq.max_offscreen_ticks,
+        sreq.max_events,
+    )
+    let seq: u64 = e.world_clock.next_settlement_seq()
+    e.clock_dirty = true
+
+    let nn: u64 = e.partitions[c_idx].islands[i_pos].nodes.len()
+    let total_bytes: u64 = ISLAND_SETTLE_RESP_HDR_BYTES + nn * ISLAND_SETTLED_NODE_BYTES
+    let out: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
+    for _ in 0u64..total_bytes {
+        out.push(0u8)
+    }
+    let sflags: u8 = (if res.completed { SETTLE_RESP_FLAG_COMPLETED } else { 0u8 })
+        | (if res.stalled { SETTLE_RESP_FLAG_STALLED } else { 0u8 })
+    let _ = encode_island_settle_resp_hdr(
+        mut out.view_of_mut(),
+        IslandSettleRespHdr {
+            status: STATUS_OK,
+            node_count: nn.to_u16(),
+            settle_flags: sflags,
+            tick_flags: e.tick_flags,
+            settled_world_tick: e.partitions[c_idx].islands[i_pos].last_settled_world_tick,
+            simulated_ticks: res.simulated_ticks,
+            settlement_seq: seq,
+            events_executed: res.events_executed,
+        },
+    )
+    for i in 0u64..nn {
+        let off: u64 = ISLAND_SETTLE_RESP_HDR_BYTES + i * ISLAND_SETTLED_NODE_BYTES
+        let _ = encode_island_settled_node(
+            mut out.view_of_mut(),
+            off,
+            IslandSettledNode {
+                id: e.partitions[c_idx].islands[i_pos].nodes[i].id,
+                stored: e.partitions[c_idx].islands[i_pos].nodes[i].stored,
+                secondary_stored: e.partitions[c_idx].islands[i_pos].nodes[i].secondary_stored,
+                energy_stored: e.partitions[c_idx].islands[i_pos].nodes[i].energy_stored,
+                progress_ticks: e.partitions[c_idx].islands[i_pos].nodes[i].progress_ticks.to_u64(),
+            },
+        )
+    }
+    out
+}
+
+priv fn handle_island_remove(mut e: SimHostEngine, caller_slot: u32, req: [u8]) -> Vec<u8> {
+    if req.len() != ISLAND_REMOVE_REQ_BYTES {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    if wire.get_u16_le(req, 0u64) != SIM_HOST_PROTO_VERSION {
+        return ack_vec(STATUS_BAD_VERSION)
+    }
+    if wire.get_u16_le(req, 2u64) != 0u16 {
+        return ack_vec(STATUS_BAD_LENGTH)
+    }
+    let island_id: u64 = wire.get_u64_le(req, 4u64)
+    let .Some(c_idx) = find_caller_idx(e, caller_slot) else {
+        return ack_vec(STATUS_OK)
+    }
+    let pos_opt: Option<u64> = try {
+        .Some(e.partitions[c_idx].island_idx.get(island_id)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(pos) = pos_opt else {
+        return ack_vec(STATUS_OK)
+    }
+    let _ = e.partitions[c_idx].island_idx.remove(island_id)
+    let last_idx: u64 = e.partitions[c_idx].islands.len() - 1u64
+    let popped: pulse_core.AutomationIsland = try {
+        e.partitions[c_idx].islands.pop()?
+    } catch {
+        std.NotFound { .. } => return ack_vec(STATUS_OK),
+    }
+    if pos != last_idx {
+        let moved_id: u64 = popped.island_id
+        e.partitions[c_idx].islands[pos] = move popped
+        let _ = e.partitions[c_idx].island_idx.insert(moved_id, pos)
+    }
+    ack_vec(STATUS_OK)
+}
+
+/// Dispatches one `blood_marrow.sim_sched_host.v1` / v2 RPC for `caller_slot`.
+pub fn SimHostEngine.handle_call(
+    mut e: SimHostEngine,
+    caller_slot: u32,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> {
+    if op == OP_PING_STATUS {
+        return handle_ping(e, req)
+    }
+    if op == OP_BATCH_UPSERT {
+        return handle_batch_upsert(mut e, caller_slot, req)
+    }
+    if op == OP_BATCH_CHUNK_VIS {
+        return handle_batch_chunk_vis(mut e, caller_slot, req)
+    }
+    if op == OP_DRAIN_DUE {
+        return handle_drain_due(mut e, caller_slot, req)
+    }
+    if op == OP_RESET_CALLER {
+        return handle_reset(mut e, caller_slot, req)
+    }
+    if op == OP_WORLD_CLOCK {
+        return handle_world_clock(e, req)
+    }
+    if op == OP_ISLAND_UPSERT {
+        return handle_island_upsert(mut e, caller_slot, req)
+    }
+    if op == OP_ISLAND_SETTLE {
+        return handle_island_settle(mut e, caller_slot, req)
+    }
+    if op == OP_ISLAND_REMOVE {
+        return handle_island_remove(mut e, caller_slot, req)
+    }
+    ack_vec(STATUS_UNKNOWN_OP)
+}
