@@ -1,0 +1,461 @@
+namespace pulse_vanilla
+
+// Pure-Blood vanilla automation planner & slot-diff engine for `pulse-vanilla`.
+//
+// Translates vanilla Chests, Barrels, Hoppers, Furnaces, Blast Furnaces, and Smokers
+// in an unloading chunk into a `FactoryBuilder` subgraph (with exact
+// vanilla hopper 8-tick transfer cadence, sided furnace input/fuel/output slot masks,
+// burn-time ignition + `litTime` decay, and exposed cross-mod/cross-chunk boundary ports).
+
+pub const VKIND_CONTAINER: u8 = 0u8
+pub const VKIND_HOPPER: u8 = 1u8
+pub const VKIND_FURNACE: u8 = 2u8
+pub const VKIND_BLAST_FURNACE: u8 = 3u8
+pub const VKIND_SMOKER: u8 = 4u8
+
+pub const VANILLA_HOPPER_INTERVAL: u32 = 8u32
+pub const VANILLA_BURN_INTERNAL_KEY: u64 = 0x5641_4E42_5552_4E01u64
+
+@derive(Copy, Eq, Hash)
+pub struct BlockPos {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+@derive(Copy, Eq, Hash)
+pub struct ChunkId {
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn chunk_of_pos(p: BlockPos) -> ChunkId {
+    ChunkId {
+        dim: p.dim,
+        cx: p.x >> 4i32,
+        cz: p.z >> 4i32,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn subgraph_id_for_chunk(c: ChunkId) -> u64 {
+    let h: u64 = (c.dim.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (c.cx.to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+        ^ (c.cz.to_u64() * 0x94D0_49BB_1331_11EBu64)
+        ^ 0x5056_414E_494C_4C41u64
+    if h == 0u64 { 1u64 } else { h }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn step_pos(p: BlockPos, face: u8) -> Option<BlockPos> {
+    if face == 0u8 {
+        if p.y == -2_147_483_648i32 { return .None }
+        .Some(BlockPos { dim: p.dim, x: p.x, y: p.y - 1i32, z: p.z })
+    } else if face == 1u8 {
+        if p.y == 2_147_483_647i32 { return .None }
+        .Some(BlockPos { dim: p.dim, x: p.x, y: p.y + 1i32, z: p.z })
+    } else if face == 2u8 {
+        if p.z == -2_147_483_648i32 { return .None }
+        .Some(BlockPos { dim: p.dim, x: p.x, y: p.y, z: p.z - 1i32 })
+    } else if face == 3u8 {
+        if p.z == 2_147_483_647i32 { return .None }
+        .Some(BlockPos { dim: p.dim, x: p.x, y: p.y, z: p.z + 1i32 })
+    } else if face == 4u8 {
+        if p.x == -2_147_483_648i32 { return .None }
+        .Some(BlockPos { dim: p.dim, x: p.x - 1i32, y: p.y, z: p.z })
+    } else if face == 5u8 {
+        if p.x == 2_147_483_647i32 { return .None }
+        .Some(BlockPos { dim: p.dim, x: p.x + 1i32, y: p.y, z: p.z })
+    } else {
+        .None
+    }
+}
+
+/// Snapshot of one inventory slot on a vanilla container/hopper/furnace.
+@derive(Copy, Eq)
+pub struct VanillaSlotSnap {
+    pub slot_id: u16
+    pub item_hash: u64
+    pub meta_id: u32
+    pub amount: u64
+    pub max_stack: u64
+}
+
+/// Resolved cooking + fuel recipe metadata for a vanilla furnace/blast furnace/smoker.
+@derive(Eq)
+pub struct VanillaFurnaceRecipe {
+    pub has_recipe: bool
+    pub in_hash: u64
+    pub in_meta: u32
+    pub out_hash: u64
+    pub out_meta: u32
+    pub out_count: u64
+    pub cook_ticks: u32
+    pub cook_progress: u32
+    pub has_fuel_rule: bool
+    pub fuel_hash: u64
+    pub fuel_meta: u32
+    pub fuel_burn_ticks: u64
+    pub burn_remaining: u64
+}
+
+pub fn empty_furnace_recipe() -> VanillaFurnaceRecipe {
+    VanillaFurnaceRecipe {
+        has_recipe: false,
+        in_hash: 0u64,
+        in_meta: 0u32,
+        out_hash: 0u64,
+        out_meta: 0u32,
+        out_count: 0u64,
+        cook_ticks: 200u32,
+        cook_progress: 0u32,
+        has_fuel_rule: false,
+        fuel_hash: 0u64,
+        fuel_meta: 0u32,
+        fuel_burn_ticks: 0u64,
+        burn_remaining: 0u64,
+    }
+}
+
+/// Live snapshot of one vanilla automation block inside an unloading chunk.
+pub struct VanillaBlockSnap {
+    pub node_id: u64
+    pub pos: BlockPos
+    pub kind: u8
+    /// Facing face (`0..=5`) for hoppers; unused for containers/furnaces.
+    pub facing: u8
+    /// `false` when a hopper is redstone-locked (`enabled=false`).
+    pub active: bool
+    pub slots: Vec<VanillaSlotSnap>
+    pub furnace: VanillaFurnaceRecipe
+}
+
+/// One concrete slot mutation to apply to live vanilla storage via `WorldWrite.storage_transfer_ex`.
+@derive(Copy, Eq)
+pub struct SlotTransferOp {
+    pub pos: BlockPos
+    pub slot_id: u16
+    pub item_hash: u64
+    pub meta_id: u32
+    /// Signed delta: `< 0` extract, `> 0` insert.
+    pub signed_delta: i64
+}
+
+priv fn is_furnace_kind(kind: u8) -> bool {
+    kind == VKIND_FURNACE || kind == VKIND_BLAST_FURNACE || kind == VKIND_SMOKER
+}
+
+priv fn furnace_face_slot_mask(face: u8) -> (u8, u64) {
+    if face == 1u8 {
+        // Top face: input slot 0 only (receive).
+        (PORT_RECEIVE, 1u64 << 0u64)
+    } else if face == 0u8 {
+        // Bottom face: output slot 2 only (send).
+        (PORT_SEND, 1u64 << 2u64)
+    } else {
+        // Side faces (N/S/W/E): fuel slot 1 only (receive).
+        (PORT_RECEIVE, 1u64 << 1u64)
+    }
+}
+
+/// Builds a complete `FactoryBuilder` for all vanilla automation blocks
+/// in one unloading chunk, wiring internal adjacent edges and exposing boundary ports
+/// toward non-local/modded/cross-chunk neighbors.
+pub fn build_chunk_factory(
+    chunk: ChunkId,
+    topology_rev: u64,
+    blocks: Vec<VanillaBlockSnap>,
+) -> FactoryBuilder {
+    let b: FactoryBuilder = FactoryBuilder.new(
+        subgraph_id_for_chunk(chunk),
+        topology_rev,
+    )
+    let pos_to_idx: Map<BlockPos, u64> = Map.new<BlockPos, u64>()
+    for i in 0u64..blocks.len() {
+        pos_to_idx.insert(blocks[i].pos, i)
+    }
+
+    // 1. Emit all nodes, slots, and furnace recipe rules.
+    for i in 0u64..blocks.len() {
+        let flags: u8 = NODE_ENABLED
+        let ni: u64 = b.add_node(blocks[i].node_id, flags)
+
+        if is_furnace_kind(blocks[i].kind) {
+            let fr: VanillaFurnaceRecipe = blocks[i].furnace
+            // Slot 0: Input (locked to active smeltable item if known so unsorted hoppers don't jam).
+            let s0: VanillaSlotSnap = if blocks[i].slots.len() > 0u64 {
+                blocks[i].slots[0u64]
+            } else {
+                VanillaSlotSnap { slot_id: 0u16, item_hash: 0u64, meta_id: 0u32, amount: 0u64, max_stack: 64u64 }
+            }
+            if fr.has_recipe && fr.in_hash != 0u64 {
+                let _ = b.add_locked_slot(
+                    ni, 0u16, SLOT_INPUT, DOMAIN_ITEM,
+                    fr.in_hash, fr.in_meta, s0.amount, s0.max_stack,
+                )
+            } else {
+                let _ = b.add_slot(
+                    ni, 0u16, SLOT_INPUT, DOMAIN_ITEM,
+                    s0.item_hash, s0.meta_id, s0.amount, s0.max_stack,
+                )
+            }
+
+            // Slot 1: Fuel.
+            let s1: VanillaSlotSnap = if blocks[i].slots.len() > 1u64 {
+                blocks[i].slots[1u64]
+            } else {
+                VanillaSlotSnap { slot_id: 1u16, item_hash: 0u64, meta_id: 0u32, amount: 0u64, max_stack: 64u64 }
+            }
+            if fr.has_fuel_rule && fr.fuel_hash != 0u64 {
+                let _ = b.add_locked_slot(
+                    ni, 1u16, SLOT_FUEL, DOMAIN_ITEM,
+                    fr.fuel_hash, fr.fuel_meta, s1.amount, s1.max_stack,
+                )
+            } else {
+                let _ = b.add_slot(
+                    ni, 1u16, SLOT_FUEL, DOMAIN_ITEM,
+                    s1.item_hash, s1.meta_id, s1.amount, s1.max_stack,
+                )
+            }
+
+            // Slot 2: Output.
+            let s2: VanillaSlotSnap = if blocks[i].slots.len() > 2u64 {
+                blocks[i].slots[2u64]
+            } else {
+                VanillaSlotSnap { slot_id: 2u16, item_hash: 0u64, meta_id: 0u32, amount: 0u64, max_stack: 64u64 }
+            }
+            let _ = b.add_slot(
+                ni, 2u16, SLOT_OUTPUT, DOMAIN_ITEM,
+                s2.item_hash, s2.meta_id, s2.amount, s2.max_stack,
+            )
+
+            // Slot 3: Internal burn_ticks buffer.
+            let burn_cap: u64 = if fr.fuel_burn_ticks > fr.burn_remaining {
+                fr.fuel_burn_ticks
+            } else if fr.burn_remaining > 0u64 {
+                fr.burn_remaining
+            } else {
+                20_000u64
+            }
+            let _ = b.add_locked_slot(
+                ni, 3u16, SLOT_INTERNAL, DOMAIN_INTERNAL,
+                VANILLA_BURN_INTERNAL_KEY, 0u32, fr.burn_remaining, burn_cap,
+            )
+
+            // Emit exact Vanilla Furnace fuel-ignition + smelting rules.
+            if fr.has_fuel_rule && fr.fuel_burn_ticks > 0u64 && fr.has_recipe {
+                let r_ign: u64 = b.add_rule(
+                    ni, 1u32, 0u32,
+                    RULE_ENABLED
+                        | RULE_WHEN_OUTPUT_EMPTY
+                        | RULE_REQUIRE_NEXT_READY,
+                )
+                b.rule_input(ni, r_ign, 1u16, fr.fuel_hash, fr.fuel_meta, 1u64)
+                b.rule_output(ni, r_ign, 3u16, VANILLA_BURN_INTERNAL_KEY, 0u32, fr.fuel_burn_ticks)
+            }
+            if fr.has_recipe && fr.out_hash != 0u64 && fr.out_count > 0u64 {
+                let ct: u32 = if fr.cook_ticks == 0u32 { 200u32 } else { fr.cook_ticks }
+                let r_smelt: u64 = b.add_rule(
+                    ni, ct, fr.cook_progress,
+                    RULE_ENABLED | RULE_DECAY_TICK_INPUT,
+                )
+                b.rule_input(ni, r_smelt, 0u16, fr.in_hash, fr.in_meta, 1u64)
+                b.rule_output(ni, r_smelt, 2u16, fr.out_hash, fr.out_meta, fr.out_count)
+                b.rule_tick_input(ni, r_smelt, 3u16, VANILLA_BURN_INTERNAL_KEY, 0u32, 1u64)
+            }
+        } else {
+            for si in 0u64..blocks[i].slots.len() {
+                let sl: VanillaSlotSnap = blocks[i].slots[si]
+                let cap: u64 = if sl.max_stack == 0u64 { 64u64 } else { sl.max_stack }
+                let _ = b.add_slot(
+                    ni, sl.slot_id, SLOT_STORAGE, DOMAIN_ITEM,
+                    sl.item_hash, sl.meta_id, sl.amount, cap,
+                )
+            }
+        }
+    }
+
+    // 2. Wire internal edges (within this chunk) and external `FactoryBoundaryPort`s (cross-mod / cross-chunk).
+    for i in 0u64..blocks.len() {
+        let p: BlockPos = blocks[i].pos
+        let nid: u64 = blocks[i].node_id
+        let kind: u8 = blocks[i].kind
+
+        if kind == VKIND_HOPPER {
+            // Active hopper pulls from FACE_UP (1) and pushes toward `facing`.
+            if blocks[i].active {
+                // Pull from above (FACE_UP = 1).
+                if step_pos(p, 1u8) is .Some(above) {
+                    if pos_to_idx.get_view(above) is .Some(ai) {
+                        let ei: u64 = b.add_edge(
+                            blocks[ai].node_id, nid, DOMAIN_ITEM,
+                            1u64, VANILLA_HOPPER_INTERVAL, 0u32, 0i32,
+                        )
+                        if is_furnace_kind(blocks[ai].kind) {
+                            b.set_edge_masks(ei, 1u64 << 2u64, 0u64)
+                        }
+                    } else {
+                        let pi: u64 = b.add_port(
+                            nid, p.dim, p.x, p.y, p.z, 1u8,
+                            PORT_RECEIVE, DOMAIN_ITEM, 1u64,
+                        )
+                        b.set_port_timing(pi, VANILLA_HOPPER_INTERVAL, 0u32, 0i32)
+                    }
+                }
+                // Push into `facing` (0, 2, 3, 4, 5).
+                let f: u8 = blocks[i].facing
+                if f <= 5u8 && f != 1u8 {
+                    if step_pos(p, f) is .Some(dst_p) {
+                        if pos_to_idx.get_view(dst_p) is .Some(di) {
+                            let ei: u64 = b.add_edge(
+                                nid, blocks[di].node_id, DOMAIN_ITEM,
+                                1u64, VANILLA_HOPPER_INTERVAL, 4u32, 0i32,
+                            )
+                            if is_furnace_kind(blocks[di].kind) {
+                                let (_, dmask): (u8, u64) = furnace_face_slot_mask(f ^ 1u8)
+                                b.set_edge_masks(ei, 0u64, dmask)
+                            }
+                        } else {
+                            let pi: u64 = b.add_port(
+                                nid, p.dim, p.x, p.y, p.z, f,
+                                PORT_SEND, DOMAIN_ITEM, 1u64,
+                            )
+                            b.set_port_timing(pi, VANILLA_HOPPER_INTERVAL, 4u32, 0i32)
+                        }
+                    }
+                }
+            }
+            // Expose passive receive ports on horizontal side faces for external modded pipes/hoppers.
+            // Vertical face 0 (down) never crosses a chunk seam and must never passively push at 64/t.
+            for face in 2u8..6u8 {
+                if blocks[i].active && face == blocks[i].facing {
+                    continue
+                }
+                if step_pos(p, face) is .Some(nb) {
+                    if !pos_to_idx.contains(nb) {
+                        let _ = b.add_port(
+                            nid, p.dim, p.x, p.y, p.z, face,
+                            PORT_RECEIVE, DOMAIN_ITEM, 64u64,
+                        )
+                    }
+                }
+            }
+        } else if is_furnace_kind(kind) {
+            for face in 0u8..6u8 {
+                if step_pos(p, face) is .Some(nb) {
+                    if !pos_to_idx.contains(nb) {
+                        let (dir_m, smask): (u8, u64) = furnace_face_slot_mask(face)
+                        let pi: u64 = b.add_port(
+                            nid, p.dim, p.x, p.y, p.z, face,
+                            dir_m, DOMAIN_ITEM, 64u64,
+                        )
+                        b.set_port_slot_mask(pi, smask)
+                    }
+                }
+            }
+        } else {
+            // Chest / Barrel: passive bidirectional item storage on all 6 faces facing non-local blocks.
+            for face in 0u8..6u8 {
+                if step_pos(p, face) is .Some(nb) {
+                    if !pos_to_idx.contains(nb) {
+                        let _ = b.add_port(
+                            nid, p.dim, p.x, p.y, p.z, face,
+                            PORT_BOTH, DOMAIN_ITEM, 64u64,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    b
+}
+
+/// Plans exact slot-level extraction (`< 0`, ordered FIRST) and insertion (`> 0`, ordered SECOND)
+/// operations to reconcile live vanilla container slots against a `PulseFactoryReceipt`.
+pub fn plan_vanilla_slot_diffs(
+    blocks: Vec<VanillaBlockSnap>,
+    receipt: PulseFactoryReceipt,
+) -> Vec<SlotTransferOp> {
+    let extracts: Vec<SlotTransferOp> = Vec.new<SlotTransferOp>()
+    let inserts: Vec<SlotTransferOp> = Vec.new<SlotTransferOp>()
+
+    for bi in 0u64..blocks.len() {
+        let nid: u64 = blocks[bi].node_id
+        // Locate matching settled node in receipt.
+        let r_idx: Option<u64> = for ri in 0u64..receipt.nodes.len() {
+            if receipt.nodes[ri].id == nid {
+                break .Some(ri)
+            }
+        } else {
+            .None
+        }
+        let .Some(ri) = r_idx else { continue }
+        let p: BlockPos = blocks[bi].pos
+
+        for si in 0u64..blocks[bi].slots.len() {
+            let before: VanillaSlotSnap = blocks[bi].slots[si]
+            if si >= receipt.nodes[ri].slots.len() {
+                continue
+            }
+            let after: PulseSettledSlot = receipt.nodes[ri].slots[si]
+            if after.domain != DOMAIN_ITEM {
+                continue
+            }
+            if before.item_hash == after.resource_key && before.meta_id == after.meta_id {
+                if after.amount < before.amount {
+                    let rem: u64 = before.amount - after.amount
+                    if rem > 0u64 && before.item_hash != 0u64 {
+                        extracts.push(SlotTransferOp {
+                            pos: p,
+                            slot_id: before.slot_id,
+                            item_hash: before.item_hash,
+                            meta_id: before.meta_id,
+                            signed_delta: -(rem.to_i64()),
+                        })
+                    }
+                } else if after.amount > before.amount {
+                    let add: u64 = after.amount - before.amount
+                    if add > 0u64 && after.resource_key != 0u64 {
+                        inserts.push(SlotTransferOp {
+                            pos: p,
+                            slot_id: before.slot_id,
+                            item_hash: after.resource_key,
+                            meta_id: after.meta_id,
+                            signed_delta: add.to_i64(),
+                        })
+                    }
+                }
+            } else {
+                // Slot item identity changed (emptied or swapped): extract old first, insert new second.
+                if before.amount > 0u64 && before.item_hash != 0u64 {
+                    extracts.push(SlotTransferOp {
+                        pos: p,
+                        slot_id: before.slot_id,
+                        item_hash: before.item_hash,
+                        meta_id: before.meta_id,
+                        signed_delta: -(before.amount.to_i64()),
+                    })
+                }
+                if after.amount > 0u64 && after.resource_key != 0u64 {
+                    inserts.push(SlotTransferOp {
+                        pos: p,
+                        slot_id: before.slot_id,
+                        item_hash: after.resource_key,
+                        meta_id: after.meta_id,
+                        signed_delta: after.amount.to_i64(),
+                    })
+                }
+            }
+        }
+    }
+
+    for i in 0u64..inserts.len() {
+        extracts.push(inserts[i])
+    }
+    extracts
+}

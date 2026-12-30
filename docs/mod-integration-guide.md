@@ -23,7 +23,7 @@ Never require Pulse as a hard dependency unless your mod cannot function without
 optional_deps: ["pulse", "pulse-activity"]
 ```
 
-If using the zero-dependency `pulse-client` Kit (`deps: []`, `caps: []`), include it in `package.blood`:
+If using the zero-dependency `pulse-client` Kit (`deps: []`, `caps: []`), either depend on it in a workspace `package.blood` or inline its MIT files (`packages/pulse_client/client.blood` / `activity_client.blood`) into your mod so `package.blood` stays strictly within the sandboxed Marrow SDK allowlist (`marrow fuse --sandbox` / `MarrowMC/registry` CI):
 
 ```blood
 deps: [
@@ -77,7 +77,7 @@ b.rule_input(n, r, 0u16, pulse_client.RES_ENERGY, 0u32, 2_000u64)
 b.rule_input(n, r, 1u16, iron_ore_hash, 0u32, 1u64)
 b.rule_output(n, r, 2u16, iron_ingot_hash, 0u32, 1u64)
 
-// Expose an adjacent block face (0..5) OR a cross-dimensional wireless channel (`PORT_FACE_CHANNEL = 6`):
+// Expose an adjacent block face (0..5) OR a cross-dimensional wireless channel (`PORT_FACE_CHANNEL = 255`):
 let _ = b.add_port(node_id, dim, x, y, z, pulse_client.PORT_FACE_CHANNEL,
     pulse_client.PORT_RECEIVE, pulse_client.DOMAIN_ENERGY, 2_000u64)
 

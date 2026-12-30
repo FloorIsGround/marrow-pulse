@@ -1,0 +1,546 @@
+namespace pulse_vanilla
+
+// Thin Marrow server hook adapter for `pulse-vanilla`.
+//
+// Zero loaded per-tick polling: tracks vanilla Chests, Barrels, Hoppers, Furnaces,
+// Blast Furnaces, and Smokers via place/interact hooks, parks each unloading chunk into
+// Pulse (`op13`), settles & applies exact slot diffs on reload (`op14`), and enforces
+// `CLAIM_ONLY | DETACH` before any parked block is broken.
+
+priv const SAVE_BLOB_KEY: u64 = 0x5056_4E31_0000_0001u64
+priv const MAX_OFFSCREEN_TICKS: u64 = 172_800u64 // 2.4h cap per settle call
+
+priv struct TrackedChunk {
+    priv chunk: ChunkId
+    priv topology_rev: u64
+    priv parked: bool
+    priv blocks: Vec<BlockPos>
+    priv parked_snaps: Vec<VanillaBlockSnap>
+}
+
+priv struct VanillaBridgeState {
+    priv client: PulseClient
+    priv chunks: Vec<TrackedChunk>
+    priv chunk_idx: Map<ChunkId, u64>
+    priv pending_reload: Vec<ChunkId>
+    priv dirty_save: bool
+}
+
+priv fn make_state() -> std.Box<VanillaBridgeState> {
+    std.Box.new<VanillaBridgeState>(VanillaBridgeState {
+        client: PulseClient.new(),
+        chunks: Vec.new<TrackedChunk>(),
+        chunk_idx: Map.new<ChunkId, u64>(),
+        pending_reload: Vec.new<ChunkId>(),
+        dirty_save: false,
+    })
+}
+
+priv fn claim_state() -> Option<marrow.StateLease<std.Box<VanillaBridgeState>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<VanillaBridgeState>>(make_state)
+}
+
+pub fn identify_vanilla_kind(block_hash: u64) -> Option<u8> {
+    if block_hash == prim.id_hash_full("minecraft:chest")
+        || block_hash == prim.id_hash_full("minecraft:trapped_chest")
+        || block_hash == prim.id_hash_full("minecraft:barrel")
+    {
+        .Some(VKIND_CONTAINER)
+    } else if block_hash == prim.id_hash_full("minecraft:hopper") {
+        .Some(VKIND_HOPPER)
+    } else if block_hash == prim.id_hash_full("minecraft:furnace") {
+        .Some(VKIND_FURNACE)
+    } else if block_hash == prim.id_hash_full("minecraft:blast_furnace") {
+        .Some(VKIND_BLAST_FURNACE)
+    } else if block_hash == prim.id_hash_full("minecraft:smoker") {
+        .Some(VKIND_SMOKER)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_facing_bytes(src: [u8]) -> u8 {
+    if src.len() >= 4u64 && src[0u64] == 100u8 { // "down"
+        0u8
+    } else if src.len() >= 2u64 && src[0u64] == 117u8 { // "up"
+        1u8
+    } else if src.len() >= 5u64 && src[0u64] == 110u8 { // "north"
+        2u8
+    } else if src.len() >= 5u64 && src[0u64] == 115u8 { // "south"
+        3u8
+    } else if src.len() >= 4u64 && src[0u64] == 119u8 { // "west"
+        4u8
+    } else if src.len() >= 4u64 && src[0u64] == 101u8 { // "east"
+        5u8
+    } else {
+        0u8
+    }
+}
+
+priv enum SnapRead {
+    Ok { snap: VanillaBlockSnap }
+    TempSkip
+    Gone
+}
+
+priv fn read_live_block_snap(
+    node_id: u64,
+    p: BlockPos,
+) -> SnapRead needs { marrow.WorldRead } {
+    let state_id: u32 = marrow.WorldRead.get_block(p.dim, p.x, p.y, p.z)
+    let name_buf: [u8; 128] = [0u8; 128]
+    let nlen: i64 = marrow.WorldRead.block_state_name(state_id, mut name_buf)
+    if nlen <= 0i64 {
+        return .Gone
+    }
+    let raw_len: u64 = std.num.min(nlen.to_u64(), 128u64)
+    // Strip block-state property suffix `[facing=north,...]` before hashing block ID.
+    let id_len: u64 = for i in 0u64..raw_len {
+        if name_buf[i] == 91u8 { // '['
+            break i
+        }
+    } else {
+        raw_len
+    }
+    let bh: u64 = prim.id_hash_full(name_buf[0u64..id_len])
+    let .Some(kind) = identify_vanilla_kind(bh) else { return .Gone }
+
+    let loot_buf: [u8; 16] = [0u8; 16]
+    let .Some(ci) = marrow.WorldRead.container_info(p.dim, p.x, p.y, p.z, 0u32, mut loot_buf) else {
+        return .TempSkip
+    }
+    // Never touch unopened dungeon loot containers or 54-slot double chests (prevents double-half duplication).
+    if ci.loot_table_len > 0u32 || ci.slot_count == 0u32 || ci.slot_count > 27u32 {
+        return .TempSkip
+    }
+
+    let facing: u8 = 0u8
+    let active: bool = true
+    if kind == VKIND_HOPPER {
+        let fbuf: [u8; 16] = [0u8; 16]
+        let flen: i32 = marrow.WorldRead.block_state_prop(state_id, "facing", mut fbuf)
+        if flen > 0i32 {
+            facing = parse_facing_bytes(fbuf[0u64..flen.to_u64()])
+        }
+        let ebuf: [u8; 16] = [0u8; 16]
+        let elen: i32 = marrow.WorldRead.block_state_prop(state_id, "enabled", mut ebuf)
+        if elen >= 5i32 && ebuf[0u64] == 102u8 { // "false"
+            active = false
+        }
+    }
+
+    let slots: Vec<VanillaSlotSnap> = Vec.with_capacity<VanillaSlotSnap>(ci.slot_count.to_u64())
+    for si in 0u32..ci.slot_count {
+        let sh: marrow.StackHandle = marrow.WorldRead.container_slot_get(p.dim, p.x, p.y, p.z, si.to_u16())
+        let amt: u64 = if sh.amount > 0i64 { sh.amount.to_u64() } else { 0u64 }
+        let ih: u64 = if amt > 0u64 { sh.key.bits } else { 0u64 }
+        let meta: u32 = if amt > 0u64 { (sh.aux_val & 0xFFFF_FFFFu64).to_u32() } else { 0u32 }
+        let max_st: u64 = 64u64
+        if ih != 0u64 {
+            if marrow.WorldRead.item_details_for(ih, meta) is .Some(det) {
+                if det.max_stack < 64u32 {
+                    // Conservatively skip containers holding non-64-stackable items so
+                    // empty slots cannot over-stack them during offscreen transfer.
+                    return .TempSkip
+                }
+                max_st = det.max_stack.to_u64()
+            } else {
+                return .TempSkip
+            }
+        }
+        slots.push(VanillaSlotSnap {
+            slot_id: si.to_u16(),
+            item_hash: ih,
+            meta_id: meta,
+            amount: amt,
+            max_stack: max_st,
+        })
+    }
+
+    let fr: VanillaFurnaceRecipe = empty_furnace_recipe()
+    if kind == VKIND_FURNACE || kind == VKIND_BLAST_FURNACE || kind == VKIND_SMOKER {
+        // Read live furnace burn/cook progress from `WorldRead.block_entity_info` (fail-closed).
+        let txt_buf: [u8; 64] = [0u8; 64]
+        let .Some(bei) = marrow.WorldRead.block_entity_info(p.dim, p.x, p.y, p.z, mut txt_buf) else {
+            return .TempSkip
+        }
+        if bei.kind != marrow.BE_KIND_FURNACE {
+            return .TempSkip
+        }
+        let lit_rem: i32 = bei.data[0u64]
+        let cook_prog: i32 = bei.data[2u64]
+        if lit_rem > 0i32 || cook_prog > 0i32 {
+            // Conservatively skip mid-burn/mid-cook furnaces until NBT writeback is added
+            // so active burn time or smelting progress is never dropped on unload.
+            return .TempSkip
+        }
+        let cook_kind: u8 = if kind == VKIND_BLAST_FURNACE {
+            marrow.COOKING_BLASTING
+        } else if kind == VKIND_SMOKER {
+            marrow.COOKING_SMOKING
+        } else {
+            marrow.COOKING_SMELTING
+        }
+        if slots.len() >= 3u64 && slots[0u64].item_hash != 0u64 {
+            if marrow.WorldRead.match_cooking(p.dim, cook_kind, slots[0u64].item_hash, slots[0u64].meta_id) is .Some(cm) {
+                if cm.result.key.bits != 0u64 && cm.result.amount > 0i64 {
+                    fr.has_recipe = true
+                    fr.in_hash = slots[0u64].item_hash
+                    fr.in_meta = slots[0u64].meta_id
+                    fr.out_hash = cm.result.key.bits
+                    fr.out_meta = (cm.result.aux_val & 0xFFFF_FFFFu64).to_u32()
+                    fr.out_count = cm.result.amount.to_u64()
+                    fr.cook_ticks = if cm.cooking_time == 0u32 { 200u32 } else { cm.cooking_time }
+                }
+            }
+        }
+        if slots.len() >= 3u64 && slots[1u64].item_hash != 0u64 {
+            if marrow.WorldRead.item_fuel_info(p.dim, slots[1u64].item_hash, slots[1u64].meta_id) is .Some(fi) {
+                // Skip container-remainder fuels (e.g. Lava Bucket) conservatively to avoid losing empty buckets.
+                if fi.burn_ticks > 0i32 && fi.remainder_hash == 0u64 {
+                    fr.has_fuel_rule = true
+                    fr.fuel_hash = slots[1u64].item_hash
+                    fr.fuel_meta = slots[1u64].meta_id
+                    fr.fuel_burn_ticks = fi.burn_ticks.to_u64()
+                }
+            }
+        }
+    }
+
+    .Ok {
+        snap: VanillaBlockSnap {
+            node_id,
+            pos: p,
+            kind,
+            facing,
+            active,
+            slots: move slots,
+            furnace: fr,
+        },
+    }
+}
+
+priv fn track_pos(mut st: VanillaBridgeState, p: BlockPos) {
+    let cid: ChunkId = chunk_of_pos(p)
+    if st.chunk_idx.get_view(cid) is .Some(ci) {
+        let exists: bool = for i in 0u64..st.chunks[ci].blocks.len() {
+            if st.chunks[ci].blocks[i] == p { break true }
+        } else {
+            false
+        }
+        if !exists {
+            st.chunks[ci].blocks.push(p)
+            st.dirty_save = true
+        }
+    } else {
+        let bs: Vec<BlockPos> = Vec.new<BlockPos>()
+        bs.push(p)
+        let ci: u64 = st.chunks.len()
+        st.chunks.push(TrackedChunk {
+            chunk: cid,
+            topology_rev: 1u64,
+            parked: false,
+            blocks: move bs,
+            parked_snaps: Vec.new<VanillaBlockSnap>(),
+        })
+        st.chunk_idx.insert(cid, ci)
+        st.dirty_save = true
+    }
+}
+
+priv fn apply_slot_ops(ops: Vec<SlotTransferOp>) needs { marrow.WorldWrite } {
+    for i in 0u64..ops.len() {
+        let op: SlotTransferOp = ops[i]
+        let _: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+            op.pos.dim,
+            op.pos.x,
+            op.pos.y,
+            op.pos.z,
+            prim.FACE_NONE,
+            op.slot_id,
+            op.item_hash,
+            op.meta_id,
+            op.signed_delta,
+            0u16,
+            false,
+        )
+    }
+}
+
+priv const REGISTRY_MAX_BYTES: u64 = 262_144u64
+
+priv fn save_tracked_registry(mut st: VanillaBridgeState) needs { marrow.Save } {
+    if !st.dirty_save {
+        return
+    }
+    let max_blocks: u64 = (REGISTRY_MAX_BYTES - 8u64) / 16u64
+    let total_blocks: u64 = 0u64
+    for ci in 0u64..st.chunks.len() {
+        total_blocks += st.chunks[ci].blocks.len()
+    }
+    let emit_blocks: u64 = std.num.min(total_blocks, max_blocks)
+    let bytes_len: u64 = 8u64 + emit_blocks * 16u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(bytes_len)
+    for _ in 0u64..bytes_len { buf.push(0u8) }
+    let sl: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, 0x5056_4E31u32) // "PVN1"
+    wire.put_u32_le(mut sl, 4u64, emit_blocks.to_u32())
+    let off: u64 = 8u64
+    let written: u64 = 0u64
+    for ci in 0u64..st.chunks.len() {
+        for i in 0u64..st.chunks[ci].blocks.len() {
+            if written >= emit_blocks { break }
+            let p: BlockPos = st.chunks[ci].blocks[i]
+            wire.put_u32_le(mut sl, off, p.dim.to_u32())
+            wire.put_u32_le(mut sl, off + 4u64, p.x.to_u32())
+            wire.put_u32_le(mut sl, off + 8u64, p.y.to_u32())
+            wire.put_u32_le(mut sl, off + 12u64, p.z.to_u32())
+            off += 16u64
+            written += 1u64
+        }
+        if written >= emit_blocks { break }
+    }
+    if marrow.Save.save_blob(SAVE_BLOB_KEY, buf.view_of()) {
+        st.dirty_save = false
+    }
+}
+
+priv fn load_tracked_registry(mut st: VanillaBridgeState) needs { marrow.Save } {
+    st.chunks.clear()
+    st.chunk_idx.clear()
+    st.pending_reload.clear()
+    st.client.reset_probe()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(REGISTRY_MAX_BYTES)
+    for _ in 0u64..REGISTRY_MAX_BYTES { buf.push(0u8) }
+    let n: i64 = marrow.Save.load_blob(SAVE_BLOB_KEY, mut buf.view_of_mut())
+    if n < 8i64 {
+        return
+    }
+    let sl: [u8] = buf.view_of()[0u64..n.to_u64()]
+    if wire.get_u32_le(sl, 0u64) != 0x5056_4E31u32 {
+        return
+    }
+    let cnt: u64 = wire.get_u32_le(sl, 4u64).to_u64()
+    if 8u64 + cnt * 16u64 != sl.len() {
+        return
+    }
+    for i in 0u64..cnt {
+        let off: u64 = 8u64 + i * 16u64
+        let p: BlockPos = BlockPos {
+            dim: wire.get_u32_le(sl, off).to_i32(),
+            x: wire.get_u32_le(sl, off + 4u64).to_i32(),
+            y: wire.get_u32_le(sl, off + 8u64).to_i32(),
+            z: wire.get_u32_le(sl, off + 12u64).to_i32(),
+        }
+        track_pos(mut st, p)
+    }
+    st.dirty_save = false
+}
+
+priv fn park_chunk(mut st: VanillaBridgeState, cid: ChunkId) needs { marrow.Core, marrow.WorldRead } {
+    if !st.client.probe_factory_host() {
+        return
+    }
+    let .Some(ci) = st.chunk_idx.get_view(cid) else { return }
+    if st.chunks[ci].parked || st.chunks[ci].blocks.is_empty() {
+        return
+    }
+    let snaps: Vec<VanillaBlockSnap> = Vec.new<VanillaBlockSnap>()
+    let kept_pos: Vec<BlockPos> = Vec.new<BlockPos>()
+    let evicted_any: bool = false
+    let next_id: u64 = 1u64
+    for i in 0u64..st.chunks[ci].blocks.len() {
+        let bp: BlockPos = st.chunks[ci].blocks[i]
+        match read_live_block_snap(next_id, bp) {
+            .Ok { snap } => {
+                kept_pos.push(bp)
+                snaps.push(move snap)
+                next_id += 1u64
+            },
+            .TempSkip => {
+                // Retain valid blocks that are only temporarily skipped (mid-burn furnace, non-64 stack, etc.).
+                kept_pos.push(bp)
+            },
+            .Gone => {
+                evicted_any = true
+            },
+        }
+    }
+    st.chunks[ci].blocks = move kept_pos
+    if evicted_any {
+        st.dirty_save = true
+    }
+    if snaps.is_empty() {
+        return
+    }
+    st.chunks[ci].topology_rev += 1u64
+    let builder: FactoryBuilder = build_chunk_factory(cid, st.chunks[ci].topology_rev, snaps)
+    if st.client.park_factory(builder) is .Some(_) {
+        st.chunks[ci].parked = true
+        st.chunks[ci].parked_snaps = move snaps
+    }
+}
+
+priv fn settle_chunk_if_parked(
+    mut st: VanillaBridgeState,
+    cid: ChunkId,
+    detach: bool,
+    claim_only: bool,
+) needs { marrow.Core, marrow.WorldWrite } {
+    let .Some(ci) = st.chunk_idx.get_view(cid) else { return }
+    if !st.chunks[ci].parked {
+        return
+    }
+    let sid: u64 = subgraph_id_for_chunk(cid)
+    let flags: u16 = (if claim_only { SETTLE_FLAG_CLAIM_ONLY } else { SETTLE_FLAG_RESPECT_FREEZE })
+        | (if detach { SETTLE_FLAG_DETACH } else { 0u16 })
+    let rec_opt: Option<PulseFactoryReceipt> = st.client.settle_factory_raw(
+        sid,
+        st.chunks[ci].topology_rev,
+        if claim_only { 0u64 } else { MAX_OFFSCREEN_TICKS },
+        if claim_only { 0u32 } else { 65_536u32 },
+        flags,
+    )
+    if rec_opt is .Some(rec) {
+        if rec.status == STATUS_OK {
+            if rec.nodes.is_empty() && detach && !claim_only {
+                // Server is frozen (`/tick freeze`): fall back to `CLAIM_ONLY | DETACH`
+                // so any already-committed peer debits apply cleanly and the subgraph never orphans!
+                let claim_opt: Option<PulseFactoryReceipt> = st.client.claim_on_break(sid, st.chunks[ci].topology_rev)
+                if claim_opt is .Some(crec) {
+                    if crec.status == STATUS_OK && !crec.nodes.is_empty() {
+                        let ops: Vec<SlotTransferOp> = plan_vanilla_slot_diffs(st.chunks[ci].parked_snaps, crec)
+                        apply_slot_ops(ops)
+                        st.chunks[ci].parked = false
+                        st.chunks[ci].parked_snaps.clear()
+                    }
+                }
+                return
+            }
+            if !rec.nodes.is_empty() {
+                let ops: Vec<SlotTransferOp> = plan_vanilla_slot_diffs(st.chunks[ci].parked_snaps, rec)
+                apply_slot_ops(ops)
+                if detach {
+                    st.chunks[ci].parked = false
+                    st.chunks[ci].parked_snaps.clear()
+                }
+            }
+        }
+    }
+}
+
+pub fn on_init() needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return }
+    marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+    load_tracked_registry(mut sl[0u64])
+}
+
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+    // Persist tracked block registry only; never mutate unloaded chunks via `storage_transfer_ex`
+    // while unloaded (live chunk loads & break guards reconcile when blocks are actually loaded).
+    save_tracked_registry(mut sl[0u64])
+}
+
+pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+    if marrow.state_try_claim_server<std.Box<VanillaBridgeState>>() is .Ready { lease } {
+        let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+        save_tracked_registry(mut sl[0u64])
+        marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    }
+    marrow.state_drop_server<std.Box<VanillaBridgeState>>()
+}
+
+pub fn on_block_place() needs { marrow.Core } {
+    let e = marrow.Core.event_context()
+    if identify_vanilla_kind(e.block_hash) is .None { return }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+    track_pos(mut sl[0u64], BlockPos { dim: e.dim, x: e.x, y: e.y, z: e.z })
+}
+
+pub fn on_block_interact() needs { marrow.Core } {
+    let e = marrow.Core.event_context()
+    if identify_vanilla_kind(e.block_hash) is .None { return }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+    track_pos(mut sl[0u64], BlockPos { dim: e.dim, x: e.x, y: e.y, z: e.z })
+}
+
+pub fn on_block_break() needs { marrow.Core, marrow.WorldWrite } {
+    let e = marrow.Core.event_context()
+    if identify_vanilla_kind(e.block_hash) is .None { return }
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+    let cid: ChunkId = chunk_of_pos(BlockPos { dim: e.dim, x: e.x, y: e.y, z: e.z })
+    // Zero-duplication guard: apply any committed peer debit before vanilla drops block contents.
+    settle_chunk_if_parked(mut sl[0u64], cid, true, true)
+}
+
+pub fn on_block_break_committed(e: marrow.BlockBreakCommittedEvent) needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+    let p: BlockPos = BlockPos { dim: e.dim, x: e.x, y: e.y, z: e.z }
+    let cid: ChunkId = chunk_of_pos(p)
+    if sl[0u64].chunk_idx.get_view(cid) is .Some(ci) {
+        let i: u64 = 0u64
+        while i < sl[0u64].chunks[ci].blocks.len() {
+            if sl[0u64].chunks[ci].blocks[i] == p {
+                let last: u64 = sl[0u64].chunks[ci].blocks.len() - 1u64
+                if i != last { sl[0u64].chunks[ci].blocks[i] = sl[0u64].chunks[ci].blocks[last] }
+                let popped: Option<BlockPos> = try { sl[0u64].chunks[ci].blocks.pop()? }
+                if popped is .Some(_) {
+                    sl[0u64].dirty_save = true
+                }
+            } else {
+                i += 1u64
+            }
+        }
+    }
+}
+
+pub fn on_chunk_unload() needs { marrow.Core, marrow.WorldRead } {
+    let e = marrow.Core.event_context()
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+    park_chunk(mut sl[0u64], ChunkId { dim: e.dim, cx: e.cx, cz: e.cz })
+}
+
+pub fn on_chunk_load() needs { marrow.Core } {
+    let e = marrow.Core.event_context()
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+    let cid: ChunkId = ChunkId { dim: e.dim, cx: e.cx, cz: e.cz }
+    if sl[0u64].chunk_idx.get_view(cid) is .Some(ci) {
+        if sl[0u64].chunks[ci].parked {
+            sl[0u64].pending_reload.push(cid)
+        }
+    }
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldWrite } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<VanillaBridgeState>>(move lease)
+    let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
+    if sl[0u64].pending_reload.is_empty() {
+        return
+    }
+    let to_settle: Vec<ChunkId> = std.mem.replace(mut sl[0u64].pending_reload, Vec.new<ChunkId>())
+    for i in 0u64..to_settle.len() {
+        settle_chunk_if_parked(mut sl[0u64], to_settle[i], true, false)
+    }
+}
