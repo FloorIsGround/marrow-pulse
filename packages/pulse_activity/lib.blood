@@ -1,0 +1,1410 @@
+namespace pulse_activity
+
+// Server-only optional unloaded world-tick catch-up mod for Pulse (`0.3.0`).
+//
+// Provides:
+//   - Vanilla unloaded world-tick catch-up (crops, tall plants, saplings, oxidizing
+//     copper with waterlogged preservation, animal aging/breeding, curing zombie villagers,
+//     egg/scute drop timers, farmer villagers, and verified observer+piston+hopper farms).
+//   - `pulse.activity.v1` service_bus registration API so third-party crop/world mods can
+//     opt in with 1 line (`ActivityClient.register_crop` / `register_random_tick_block`).
+//   - Prefers Pulse's durable `OP_WORLD_CLOCK` (`op6`) when `pulse` is installed, and
+//     persists its own local monotonic clock in `PACT` v2 when running standalone.
+
+priv const SAVE_KEY_LEDGER: u64 = 0x5041_4354_4C45_4432u64 // "PACTLED2"
+priv const SAVE_KEY_CONFIG: u64 = 0x5041_4354_4346_4731u64 // "PACTCFG1"
+priv const PULSE_OP_WORLD_CLOCK: u16 = 6u16
+priv const PULSE_PROTO_VERSION: u16 = 1u16
+priv const PULSE_CLOCK_FLAG_PERSISTED_LOADED: u8 = 1u8 << 0u8
+priv const PULSE_CLOCK_FLAG_RUNS_NORMALLY: u8 = 1u8 << 1u8
+priv const MAX_SNAPSHOT_BUF: u64 = 262_144u64
+priv const LEDGER_LOAD_BUF_BYTES: u64 = 262_144u64
+priv const CONFIG_LOAD_BUF_BYTES: u64 = 36_864u64
+priv const MAX_CHUNK_ENTITIES: u64 = 4_096u64
+priv const MAX_BATCH_BLOCKS: u64 = 4_096u64
+
+@derive(Copy, Eq)
+priv struct StateMeta {
+    pub block_hash: u64
+    pub crop_kind: u8
+    pub cur_age: u32
+    pub max_age: u32
+    pub is_air: bool
+    pub is_moist_farmland: bool
+    pub is_dry_farmland: bool
+    pub is_observer: bool
+    pub is_piston: bool
+    pub is_hopper: bool
+    pub is_collector: bool
+    pub is_waterlogged: bool
+    pub facing_code: u8 // 0=down,1=up,2=north(-z),3=south(+z),4=west(-x),5=east(+x),255=none
+    pub is_registered_crop: bool
+}
+
+pub struct ActivityState {
+    pub cfg: ActivityConfig
+    pub reg: ActivityRegistry
+    pub ledger: pulse_core.ChunkActivityLedger
+    pub queue: ActivityQueue
+    pub stats: ActivityStats
+    pub pulse_svc: u64
+    pub pulse_probed: bool
+    pub pulse_available: bool
+    pub local_sim_tick: u64
+    pub last_frozen: bool
+    pub cfg_dirty: bool
+    pub snap_buf: Vec<u8>
+    pub sec_states: Vec<u32>
+    pub ent_ids: Vec<ai.EntityId>
+    pub ent_infos: Vec<marrow.EntityInfo>
+}
+
+pub fn ActivityState.new() -> ActivityState {
+    ActivityState {
+        cfg: ActivityConfig.default(),
+        reg: ActivityRegistry.new(),
+        ledger: pulse_core.ChunkActivityLedger.new(0u64),
+        queue: ActivityQueue.new(),
+        stats: ActivityStats.zero(),
+        pulse_svc: 0u64,
+        pulse_probed: false,
+        pulse_available: false,
+        local_sim_tick: 0u64,
+        last_frozen: false,
+        cfg_dirty: false,
+        snap_buf: Vec.filled<u8>(65_536u64, 0u8),
+        sec_states: Vec.filled<u32>(4_096u64, 0u32),
+        ent_ids: Vec.filled<ai.EntityId>(256u64, ai.ENTITY_NULL),
+        ent_infos: Vec.filled<marrow.EntityInfo>(256u64, marrow.entity_info_empty()),
+    }
+}
+
+priv fn make_boxed_state() -> std.Box<ActivityState> {
+    std.Box.new<ActivityState>(ActivityState.new())
+}
+
+priv fn claim_state() -> Option<marrow.StateLease<std.Box<ActivityState>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<ActivityState>>(make_boxed_state)
+}
+
+priv fn try_claim_state() -> marrow.StateClaim<std.Box<ActivityState>> needs { marrow.Core } {
+    marrow.state_try_claim_server<std.Box<ActivityState>>()
+}
+
+priv fn probe_pulse_host(mut st: ActivityState) needs { marrow.Core } {
+    if st.pulse_probed {
+        return
+    }
+    st.pulse_probed = true
+    let primary: u64 = marrow.service_hash("pulse.sim.v1")
+    if marrow.Core.service_exists(primary) {
+        st.pulse_svc = primary
+        st.pulse_available = true
+        return
+    }
+    let legacy: u64 = marrow.service_hash("blood_marrow.sim_sched_host.v1")
+    if marrow.Core.service_exists(legacy) {
+        st.pulse_svc = legacy
+        st.pulse_available = true
+    }
+}
+
+/// Queries authoritative `(world_epoch, world_sim_tick, is_frozen)` from Pulse `OP_WORLD_CLOCK`
+/// if present (failing closed to `.None` on transient RPC failure when `pulse` is present so
+/// local ticks never diverge from `pulse`), or uses the persisted local clock when `pulse` is absent.
+priv fn query_clock(mut st: ActivityState) -> Option<(u64, u64, bool)> needs { marrow.Core } {
+    probe_pulse_host(mut st)
+    if st.pulse_available {
+        let req: [u8; 4] = [0u8; 4]
+        wire.put_u16_le(mut req, 0u64, PULSE_PROTO_VERSION)
+        wire.put_u16_le(mut req, 2u64, 0u16)
+        let resp: [u8; 32] = [0u8; 32]
+        let n: i64 = marrow.Core.service_call(st.pulse_svc, PULSE_OP_WORLD_CLOCK, req, mut resp)
+        if n < 32i64 || wire.get_u16_le(resp, 0u64) != PULSE_PROTO_VERSION || wire.get_u16_le(resp, 2u64) != 0u16 {
+            return .None
+        }
+        // Exact `OP_WORLD_CLOCK` wire layout (`mods/pulse/protocol.blood`):
+        //   4: tick_flags (u8, bit 0 = GOV_FLAG_FROZEN)
+        //   5: clock_flags (u8, bit 0 = PERSISTED_LOADED, bit 1 = RUNS_NORMALLY)
+        //   8..16: world_epoch (u64), 16..24: world_sim_tick (u64), 24..32: settlement_seq (u64)
+        let tick_flags: u8 = resp[4u64]
+        let clock_flags: u8 = resp[5u64]
+        let ep: u64 = wire.get_u64_le(resp, 8u64)
+        let tick: u64 = wire.get_u64_le(resp, 16u64)
+        if ep == 0u64 || (clock_flags & PULSE_CLOCK_FLAG_PERSISTED_LOADED) == 0u8 {
+            return .None
+        }
+        let frozen: bool = (clock_flags & PULSE_CLOCK_FLAG_RUNS_NORMALLY) == 0u8 || (tick_flags & 1u8) != 0u8
+        if st.ledger.world_epoch != ep {
+            st.ledger.reset_epoch(ep)
+            st.queue.clear()
+        }
+        st.local_sim_tick = tick
+        st.ledger.last_local_tick = tick
+        st.last_frozen = frozen
+        return .Some((ep, tick, frozen))
+    }
+    if st.ledger.world_epoch == 0u64 {
+        let derived: u64 = pulse_core.derive_world_epoch(
+            marrow.Core.wall_time_ns(),
+            marrow.Core.unix_time_s(),
+            0x5041_4354u64,
+        )
+        st.ledger.reset_epoch(derived)
+        st.ledger.last_local_tick = st.local_sim_tick
+    }
+    .Some((st.ledger.world_epoch, st.local_sim_tick, st.last_frozen))
+}
+
+priv fn strip_block_id(name_buf: [u8], raw_len: u64) -> u64 {
+    for i in 0u64..raw_len {
+        if name_buf[i] == 91u8 { // '['
+            break i
+        }
+    } else {
+        raw_len
+    }
+}
+
+priv fn parse_facing_code(buf: [u8], len: u64) -> u8 {
+    if len == 0u64 { return 255u8 }
+    let c: u8 = buf[0u64]
+    if c == 100u8 { 0u8 }      // 'd' down
+    else if c == 117u8 { 1u8 } // 'u' up
+    else if c == 110u8 { 2u8 } // 'n' north (-z)
+    else if c == 115u8 { 3u8 } // 's' south (+z)
+    else if c == 119u8 { 4u8 } // 'w' west (-x)
+    else if c == 101u8 { 5u8 } // 'e' east (+x)
+    else { 255u8 }
+}
+
+priv fn inspect_state_meta(state_id: u32, cfg: ActivityConfig, reg: ActivityRegistry) -> StateMeta needs { marrow.WorldRead } {
+    if state_id == 0u32 {
+        return StateMeta {
+            block_hash: 0u64, crop_kind: pulse_core.ACT_CROP_NONE, cur_age: 0u32, max_age: 0u32,
+            is_air: true, is_moist_farmland: false, is_dry_farmland: false,
+            is_observer: false, is_piston: false, is_hopper: false, is_collector: false,
+            is_waterlogged: false, facing_code: 255u8, is_registered_crop: false,
+        }
+    }
+    let nbuf: [u8; 128] = [0u8; 128]
+    let nlen: i64 = marrow.WorldRead.block_state_name(state_id, mut nbuf)
+    if nlen <= 0i64 {
+        return StateMeta {
+            block_hash: 0u64, crop_kind: pulse_core.ACT_CROP_NONE, cur_age: 0u32, max_age: 0u32,
+            is_air: false, is_moist_farmland: false, is_dry_farmland: false,
+            is_observer: false, is_piston: false, is_hopper: false, is_collector: false,
+            is_waterlogged: false, facing_code: 255u8, is_registered_crop: false,
+        }
+    }
+    let raw_len: u64 = std.num.min(nlen.to_u64(), 128u64)
+    let id_len: u64 = strip_block_id(nbuf, raw_len)
+    let bh: u64 = prim.id_hash_full(nbuf[0u64..id_len])
+
+    let is_air: bool = bh == prim.id_hash_full("minecraft:air")
+        || bh == prim.id_hash_full("minecraft:cave_air")
+        || bh == prim.id_hash_full("minecraft:void_air")
+    let is_observer: bool = bh == prim.id_hash_full("minecraft:observer")
+    let is_piston: bool = bh == prim.id_hash_full("minecraft:piston")
+        || bh == prim.id_hash_full("minecraft:sticky_piston")
+    let is_hopper: bool = bh == prim.id_hash_full("minecraft:hopper")
+    let is_collector: bool = is_hopper
+        || bh == prim.id_hash_full("minecraft:chest")
+        || bh == prim.id_hash_full("minecraft:barrel")
+
+    let facing_code: u8 = 255u8
+    if is_observer || is_piston {
+        let fbuf: [u8; 16] = [0u8; 16]
+        let flen: i32 = marrow.WorldRead.block_state_prop(state_id, "facing", mut fbuf)
+        if flen > 0i32 {
+            facing_code = parse_facing_code(fbuf, std.num.min(flen.to_u64(), 16u64))
+        }
+    }
+
+    let is_moist: bool = false
+    let is_dry: bool = false
+    if bh == prim.id_hash_full("minecraft:farmland") {
+        let pbuf: [u8; 16] = [0u8; 16]
+        let plen: i32 = marrow.WorldRead.block_state_prop(state_id, "moisture", mut pbuf)
+        if plen > 0i32 {
+            if parse_small_u32(pbuf[0u64..plen.to_u64()]) is .Some(m) {
+                if m > 0u32 { is_moist = true } else { is_dry = true }
+            }
+        }
+    }
+
+    let is_waterlogged: bool = false
+    let cls: BlockActivityClass = classify_activity_block(bh, cfg, reg)
+    let kind: u8 = cls.crop_kind
+    let max_age: u32 = cls.max_age
+    let cur_age: u32 = 0u32
+    let is_registered_crop: bool = kind == pulse_core.ACT_CROP_STANDARD
+        && reg.crops.contains(bh)
+        && bh != prim.id_hash_full("minecraft:wheat")
+        && bh != prim.id_hash_full("minecraft:carrots")
+        && bh != prim.id_hash_full("minecraft:potatoes")
+
+    if kind != pulse_core.ACT_CROP_NONE {
+        if kind == pulse_core.ACT_CROP_SAPLING {
+            let pbuf: [u8; 16] = [0u8; 16]
+            let plen: i32 = marrow.WorldRead.block_state_prop(state_id, "stage", mut pbuf)
+            if plen > 0i32 {
+                if parse_small_u32(pbuf[0u64..plen.to_u64()]) is .Some(st_v) { cur_age = st_v }
+            }
+        } else if kind == pulse_core.ACT_CROP_COPPER {
+            if copper_stage_of(bh) is .Some(cs) { cur_age = cs }
+            let wbuf: [u8; 16] = [0u8; 16]
+            let wlen: i32 = marrow.WorldRead.block_state_prop(state_id, "waterlogged", mut wbuf)
+            if wlen >= 4i32 && wbuf[0u64] == 116u8 { // "true"
+                is_waterlogged = true
+            }
+        } else if kind != pulse_core.ACT_CROP_MODDED_RT {
+            let pbuf: [u8; 16] = [0u8; 16]
+            let plen: i32 = marrow.WorldRead.block_state_prop(state_id, "age", mut pbuf)
+            if plen > 0i32 {
+                if parse_small_u32(pbuf[0u64..plen.to_u64()]) is .Some(av) { cur_age = av }
+            }
+        }
+    }
+
+    StateMeta {
+        block_hash: bh,
+        crop_kind: kind,
+        cur_age,
+        max_age,
+        is_air,
+        is_moist_farmland: is_moist,
+        is_dry_farmland: is_dry,
+        is_observer,
+        is_piston,
+        is_hopper,
+        is_collector,
+        is_waterlogged,
+        facing_code,
+        is_registered_crop,
+    }
+}
+
+priv fn get_state_meta(
+    state_id: u32,
+    cfg: ActivityConfig,
+    reg: ActivityRegistry,
+    mut cache: Map<u32, StateMeta>,
+) -> StateMeta needs { marrow.WorldRead } {
+    if cache.get_view(state_id) is .Some(m) {
+        return StateMeta {
+            block_hash: m.block_hash,
+            crop_kind: m.crop_kind,
+            cur_age: m.cur_age,
+            max_age: m.max_age,
+            is_air: m.is_air,
+            is_moist_farmland: m.is_moist_farmland,
+            is_dry_farmland: m.is_dry_farmland,
+            is_observer: m.is_observer,
+            is_piston: m.is_piston,
+            is_hopper: m.is_hopper,
+            is_collector: m.is_collector,
+            is_waterlogged: m.is_waterlogged,
+            facing_code: m.facing_code,
+            is_registered_crop: m.is_registered_crop,
+        }
+    }
+    let m: StateMeta = inspect_state_meta(state_id, cfg, reg)
+    cache.insert(state_id, m)
+    m
+}
+
+/// Safe loaded-chunk-only `get_block`: returns `.None` if `(x, z)` lies in an unloaded neighbor chunk.
+priv fn get_block_if_loaded(dim: i32, x: i32, y: i32, z: i32) -> Option<u32> needs { marrow.WorldRead } {
+    if !marrow.WorldRead.is_loaded(dim, x >> 4i32, z >> 4i32) {
+        return .None
+    }
+    .Some(marrow.WorldRead.get_block(dim, x, y, z))
+}
+
+/// Measures exact vanilla 3×3 farmland moisture & crowding environment for a crop at `(x, y, z)`
+/// without forcing unloaded neighbor chunks.
+priv fn measure_crop_env(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    crop_hash: u64,
+    light_ok: bool,
+    cfg: ActivityConfig,
+    reg: ActivityRegistry,
+    mut cache: Map<u32, StateMeta>,
+) -> Option<pulse_core.CropGrowthEnv> needs { marrow.WorldRead } {
+    let .Some(below_sid) = get_block_if_loaded(dim, x, y - 1i32, z) else { return .None }
+    let bm: StateMeta = get_state_meta(below_sid, cfg, reg, mut cache)
+    if !bm.is_moist_farmland && !bm.is_dry_farmland {
+        return .None
+    }
+    let n_moist: u8 = 0u8
+    let n_dry: u8 = 0u8
+    for dx in -1i32..2i32 {
+        for dz in -1i32..2i32 {
+            if dx == 0i32 && dz == 0i32 { continue }
+            if get_block_if_loaded(dim, x + dx, y - 1i32, z + dz) is .Some(nsid) {
+                let nm: StateMeta = get_state_meta(nsid, cfg, reg, mut cache)
+                if nm.is_moist_farmland {
+                    n_moist += 1u8
+                } else if nm.is_dry_farmland {
+                    n_dry += 1u8
+                }
+            }
+        }
+    }
+    let has_ns: bool = false
+    let has_ew: bool = false
+    let has_diag: bool = false
+    if get_block_if_loaded(dim, x, y, z - 1i32) is .Some(s) {
+        if get_state_meta(s, cfg, reg, mut cache).block_hash == crop_hash { has_ns = true }
+    }
+    if get_block_if_loaded(dim, x, y, z + 1i32) is .Some(s) {
+        if get_state_meta(s, cfg, reg, mut cache).block_hash == crop_hash { has_ns = true }
+    }
+    if get_block_if_loaded(dim, x - 1i32, y, z) is .Some(s) {
+        if get_state_meta(s, cfg, reg, mut cache).block_hash == crop_hash { has_ew = true }
+    }
+    if get_block_if_loaded(dim, x + 1i32, y, z) is .Some(s) {
+        if get_state_meta(s, cfg, reg, mut cache).block_hash == crop_hash { has_ew = true }
+    }
+    let diags: [(i32, i32); 4] = [(-1i32, -1i32), (1i32, -1i32), (-1i32, 1i32), (1i32, 1i32)]
+    for i in 0u64..4u64 {
+        let (dx, dz): (i32, i32) = diags[i]
+        if get_block_if_loaded(dim, x + dx, y, z + dz) is .Some(s) {
+            if get_state_meta(s, cfg, reg, mut cache).block_hash == crop_hash {
+                has_diag = true
+                break
+            }
+        }
+    }
+    .Some(pulse_core.CropGrowthEnv {
+        center_moist: bm.is_moist_farmland,
+        neighbor_moist: n_moist,
+        neighbor_dry: n_dry,
+        crowded_penalty: has_diag || (has_ns && has_ew),
+        light_ok,
+    })
+}
+
+/// Checks whether a cardinal block offset `(dx, dz)` faces inward toward `(0, 0)`.
+priv fn faces_inward(dx: i32, dz: i32, facing_code: u8) -> bool {
+    // facing_code: 2=north(-z), 3=south(+z), 4=west(-x), 5=east(+x)
+    (dx == 1i32 && dz == 0i32 && facing_code == 4u8)
+        || (dx == -1i32 && dz == 0i32 && facing_code == 5u8)
+        || (dx == 0i32 && dz == 1i32 && facing_code == 2u8)
+        || (dx == 0i32 && dz == -1i32 && facing_code == 3u8)
+}
+
+/// Strictly verifies a real observer + piston pair facing into a tall-plant column at `(x, y+1..y+2, z)`
+/// (all blocks in loaded chunks) so arbitrary single blocks facing away never trigger auto-farm yield.
+priv fn has_verified_observer_piston_rig(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    cfg: ActivityConfig,
+    reg: ActivityRegistry,
+    mut cache: Map<u32, StateMeta>,
+) -> bool needs { marrow.WorldRead } {
+    let found_obs: bool = false
+    let found_pis: bool = false
+    let dirs: [(i32, i32); 4] = [(1i32, 0i32), (-1i32, 0i32), (0i32, 1i32), (0i32, -1i32)]
+    for dy in 0i32..3i32 {
+        for i in 0u64..4u64 {
+            let (dx, dz): (i32, i32) = dirs[i]
+            if get_block_if_loaded(dim, x + dx, y + dy, z + dz) is .Some(sid) {
+                let m: StateMeta = get_state_meta(sid, cfg, reg, mut cache)
+                if m.is_observer && faces_inward(dx, dz, m.facing_code) {
+                    found_obs = true
+                }
+                if m.is_piston && faces_inward(dx, dz, m.facing_code) {
+                    found_pis = true
+                }
+            }
+        }
+    }
+    found_obs && found_pis
+}
+
+/// Finds a loaded Hopper directly below/adjacent to `(x, y, z)` for farm collection.
+priv fn find_adjacent_hopper(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    cfg: ActivityConfig,
+    reg: ActivityRegistry,
+    mut cache: Map<u32, StateMeta>,
+) -> Option<(i32, i32, i32)> needs { marrow.WorldRead } {
+    let offsets: [(i32, i32, i32); 6] = [
+        (0i32, -1i32, 0i32), (0i32, -2i32, 0i32),
+        (1i32, 0i32, 0i32), (-1i32, 0i32, 0i32), (0i32, 0i32, 1i32), (0i32, 0i32, -1i32),
+    ]
+    for i in 0u64..6u64 {
+        let (dx, dy, dz): (i32, i32, i32) = offsets[i]
+        if get_block_if_loaded(dim, x + dx, y + dy, z + dz) is .Some(sid) {
+            if get_state_meta(sid, cfg, reg, mut cache).is_hopper {
+                return .Some((x + dx, y + dy, z + dz))
+            }
+        }
+    }
+    .None
+}
+
+/// Finds a loaded Hopper/Chest/Barrel directly adjacent to a farmer villager.
+priv fn find_farmer_collector(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    cfg: ActivityConfig,
+    reg: ActivityRegistry,
+    mut cache: Map<u32, StateMeta>,
+) -> Option<(i32, i32, i32)> needs { marrow.WorldRead } {
+    let offsets: [(i32, i32, i32); 6] = [
+        (0i32, -1i32, 0i32), (1i32, 0i32, 0i32), (-1i32, 0i32, 0i32),
+        (0i32, 0i32, 1i32), (0i32, 0i32, -1i32), (0i32, 1i32, 0i32),
+    ]
+    for i in 0u64..6u64 {
+        let (dx, dy, dz): (i32, i32, i32) = offsets[i]
+        if get_block_if_loaded(dim, x + dx, y + dy, z + dz) is .Some(sid) {
+            if get_state_meta(sid, cfg, reg, mut cache).is_collector {
+                return .Some((x + dx, y + dy, z + dz))
+            }
+        }
+    }
+    .None
+}
+
+priv fn cactus_neighbors_clear(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    cfg: ActivityConfig,
+    reg: ActivityRegistry,
+    mut cache: Map<u32, StateMeta>,
+) -> bool needs { marrow.WorldRead } {
+    let dirs: [(i32, i32); 4] = [(1i32, 0i32), (-1i32, 0i32), (0i32, 1i32), (0i32, -1i32)]
+    for i in 0u64..4u64 {
+        let (dx, dz): (i32, i32) = dirs[i]
+        let .Some(sid) = get_block_if_loaded(dim, x + dx, y, z + dz) else { return false }
+        if !get_state_meta(sid, cfg, reg, mut cache).is_air {
+            return false
+        }
+    }
+    true
+}
+
+priv fn flush_block_batch(
+    dim: i32,
+    mut coords: Vec<i32>,
+    mut states: Vec<u32>,
+) -> u64 needs { marrow.WorldWrite } {
+    if states.is_empty() {
+        return 0u64
+    }
+    let applied: u32 = marrow.WorldWrite.set_blocks(dim, coords.view_of(), states.view_of())
+    coords.clear()
+    states.clear()
+    applied.to_u64()
+}
+
+priv fn deposit_into_collector(
+    dim: i32,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    item_hash: u64,
+    amount: u64,
+) -> u64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if amount == 0u64 || !marrow.WorldRead.is_loaded(dim, cx >> 4i32, cz >> 4i32) {
+        return 0u64
+    }
+    let rem: u64 = amount
+    let placed: u64 = 0u64
+    let loops: u64 = 0u64
+    while rem > 0u64 && loops < 64u64 {
+        loops += 1u64
+        let chunk: u64 = std.num.min(rem, 64u64)
+        let res: marrow.TransferResult = marrow.WorldWrite.storage_transfer_ex(
+            dim, cx, cy, cz, prim.FACE_NONE, marrow.STORAGE_SLOT_ANY,
+            item_hash, 0u32, chunk.to_i64(), 0u16, false,
+        )
+        let moved: i64 = res.moved
+        if moved <= 0i64 {
+            break
+        }
+        placed += moved.to_u64()
+        if moved.to_u64() >= rem { break }
+        rem -= moved.to_u64()
+    }
+    placed
+}
+
+/// Summary of mature wheat blocks discovered after `catchup_chunk_blocks`.
+priv struct ChunkCropSummary {
+    pub mature_wheat_pos: Vec<(i32, i32, i32, u32)>
+}
+
+priv fn catchup_chunk_blocks(
+    mut st: ActivityState,
+    job: PendingChunkJob,
+    mut rt_budget: u32,
+    mut meta_cache: Map<u32, StateMeta>,
+) -> ChunkCropSummary needs { marrow.WorldRead, marrow.WorldWrite } {
+    let summary: ChunkCropSummary = ChunkCropSummary {
+        mature_wheat_pos: Vec.new<(i32, i32, i32, u32)>(),
+    }
+    let dim: i32 = job.key.dim
+    let cx: i32 = job.key.cx
+    let cz: i32 = job.key.cz
+
+    // Respect live `/gamerule randomTickSpeed` (`0` disables random-tick growth completely).
+    let rts: u32 = match marrow.WorldRead.game_rule_int(dim, prim.id_hash_full("minecraft:random_tick_speed")) {
+        .Some(v) => if v <= 0i32 { 0u32 } else { v.to_u32() },
+        .None => 3u32,
+    }
+    if rts == 0u32 {
+        return summary
+    }
+
+    let snap_n: i64 = marrow.WorldRead.chunk_snapshot(
+        dim, cx, cz, marrow.CHUNK_SNAPSHOT_NO_BIOMES, mut st.snap_buf.view_of_mut(),
+    )
+    if snap_n <= 0i64 {
+        return summary
+    }
+    let snap_len: u64 = snap_n.to_u64()
+    if snap_len > st.snap_buf.len() {
+        let cap: u64 = std.num.min(snap_len, MAX_SNAPSHOT_BUF)
+        if cap > st.snap_buf.len() {
+            st.snap_buf = Vec.filled<u8>(cap, 0u8)
+            let snap_n2: i64 = marrow.WorldRead.chunk_snapshot(
+                dim, cx, cz, marrow.CHUNK_SNAPSHOT_NO_BIOMES, mut st.snap_buf.view_of_mut(),
+            )
+            if snap_n2 <= 0i64 || snap_n2.to_u64() > st.snap_buf.len() {
+                return summary
+            }
+            snap_len = snap_n2.to_u64()
+        } else {
+            return summary
+        }
+    }
+
+    let snap_slice: [u8] = st.snap_buf.view_of()[0u64..snap_len]
+    let reader: marrow.Mcs1Reader = match marrow.Mcs1Reader.open(snap_slice) {
+        .Ok(r) => r,
+        .Err(_) => return summary,
+    }
+
+    let batch_coords: Vec<i32> = Vec.with_capacity<i32>(256u64)
+    let batch_states: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let sapling_grows: u32 = 0u32
+    let base_x: i32 = cx << 4i32
+    let base_z: i32 = cz << 4i32
+    let k_wheat: u64 = prim.id_hash_full("minecraft:wheat")
+
+    while reader.remaining() > 0u16 {
+        let sec_opt: Option<marrow.Mcs1Section> = match reader.next_section(snap_slice) {
+            .Ok(s) => s,
+            .Err(_) => break,
+        }
+        let .Some(sec) = sec_opt else { break }
+
+        // O(palette_size) section pre-filter: skip entire 4,096-block section if zero growables!
+        let has_growable: bool = for pi in 0u16..sec.palette_len {
+            if sec.palette_entry(snap_slice, pi) is .Some(sid) {
+                let m: StateMeta = get_state_meta(sid, st.cfg, st.reg, mut meta_cache)
+                if m.crop_kind != pulse_core.ACT_CROP_NONE {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !has_growable {
+            continue
+        }
+        if !sec.unpack_states(snap_slice, mut st.sec_states.view_of_mut()) {
+            continue
+        }
+
+        let sec_y: i32 = sec.sy.to_i32() << 4i32
+        for ly in 0u32..16u32 {
+            let wy: i32 = sec_y + ly.to_i32()
+            for lz in 0u32..16u32 {
+                let wz: i32 = base_z + lz.to_i32()
+                for lx in 0u32..16u32 {
+                    let vidx: u32 = marrow.mcs1_voxel_idx(lx, ly, lz)
+                    let sid: u32 = st.sec_states[vidx.to_u64()]
+                    if sid == 0u32 { continue }
+                    let m: StateMeta = get_state_meta(sid, st.cfg, st.reg, mut meta_cache)
+                    if m.crop_kind == pulse_core.ACT_CROP_NONE { continue }
+
+                    let wx: i32 = base_x + lx.to_i32()
+                    let sky_l: u8 = sec.sky_light_at_idx(snap_slice, vidx)
+                    let blk_l: u8 = sec.block_light_at_idx(snap_slice, vidx)
+                    let eff_light: u8 = std.num.max(sky_l, blk_l)
+                    let light_ok: bool = eff_light >= 9u8
+
+                    let rng: pulse_core.SplitMix64 = pulse_core.SplitMix64.seed_for_pos(
+                        st.ledger.world_epoch, dim, wx, wy, wz, job.start_tick, job.end_tick,
+                    )
+                    let rt_hits: u64 = pulse_core.sample_random_tick_hits(mut rng, job.elapsed_ticks, rts)
+
+                    if m.is_registered_crop {
+                        if m.cur_age < m.max_age && rt_hits > 0u64 {
+                            if st.reg.crops.get_view(m.block_hash) is .Some(rc) {
+                                let rc_light_ok: bool = eff_light >= rc.min_light
+                                let rc_soil_ok: bool = if rc.needs_farmland {
+                                    measure_crop_env(dim, wx, wy, wz, m.block_hash, rc_light_ok, st.cfg, st.reg, mut meta_cache) is .Some(_)
+                                } else {
+                                    true
+                                }
+                                if rc_light_ok && rc_soil_ok {
+                                    let next_age: u32 = pulse_core.advance_crop_stage(
+                                        mut rng, pulse_core.ACT_CROP_STANDARD, rt_hits, m.cur_age, rc.max_age, rc.p_num, rc.p_den, true,
+                                    )
+                                    if next_age > m.cur_age {
+                                        if marrow.WorldRead.block_state_with(sid, "age", age_str_of(next_age)) is .Some(ns) {
+                                            batch_coords.push(wx); batch_coords.push(wy); batch_coords.push(wz)
+                                            batch_states.push(ns)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if m.crop_kind >= pulse_core.ACT_CROP_STANDARD && m.crop_kind <= pulse_core.ACT_CROP_PITCHER {
+                        if m.cur_age < m.max_age && rt_hits > 0u64 {
+                            let (gp_n, gp_d): (u64, u64) = if m.crop_kind == pulse_core.ACT_CROP_STANDARD
+                                || m.crop_kind == pulse_core.ACT_CROP_BEETROOT
+                                || m.crop_kind == pulse_core.ACT_CROP_TORCHFLOWER
+                                || m.crop_kind == pulse_core.ACT_CROP_PITCHER
+                            {
+                                match measure_crop_env(dim, wx, wy, wz, m.block_hash, light_ok, st.cfg, st.reg, mut meta_cache) {
+                                    .Some(env) => pulse_core.vanilla_crop_growth_prob(env),
+                                    .None => (0u64, 1u64),
+                                }
+                            } else {
+                                (1u64, 1u64)
+                            }
+                            let next_age: u32 = pulse_core.advance_crop_stage(
+                                mut rng, m.crop_kind, rt_hits, m.cur_age, m.max_age, gp_n, gp_d, light_ok,
+                            )
+                            if next_age > m.cur_age {
+                                if m.crop_kind == pulse_core.ACT_CROP_TORCHFLOWER && next_age >= 2u32 {
+                                    if marrow.WorldRead.block_state_id("minecraft:torchflower") is .Some(tf_sid) {
+                                        batch_coords.push(wx); batch_coords.push(wy); batch_coords.push(wz)
+                                        batch_states.push(tf_sid)
+                                    }
+                                } else if marrow.WorldRead.block_state_with(sid, "age", age_str_of(next_age)) is .Some(new_sid) {
+                                    batch_coords.push(wx); batch_coords.push(wy); batch_coords.push(wz)
+                                    batch_states.push(new_sid)
+                                    if m.block_hash == k_wheat && next_age == m.max_age {
+                                        summary.mature_wheat_pos.push((wx, wy, wz, new_sid))
+                                    }
+                                }
+                            }
+                        } else if m.block_hash == k_wheat && m.cur_age == m.max_age {
+                            summary.mature_wheat_pos.push((wx, wy, wz, sid))
+                        }
+                    } else if m.crop_kind >= pulse_core.ACT_CROP_SUGAR_CANE && m.crop_kind <= pulse_core.ACT_CROP_KELP {
+                        if rt_hits == 0u64 { continue }
+                        let .Some(above_sid) = get_block_if_loaded(dim, wx, wy + 1i32, wz) else { continue }
+                        let am: StateMeta = get_state_meta(above_sid, st.cfg, st.reg, mut meta_cache)
+                        if am.block_hash == m.block_hash { continue }
+                        let can_grow_above: bool = if m.crop_kind == pulse_core.ACT_CROP_KELP {
+                            am.block_hash == prim.id_hash_full("minecraft:water")
+                        } else if m.crop_kind == pulse_core.ACT_CROP_CACTUS {
+                            am.is_air && cactus_neighbors_clear(dim, wx, wy + 1i32, wz, st.cfg, st.reg, mut meta_cache)
+                        } else {
+                            am.is_air
+                        }
+                        if !can_grow_above { continue }
+                        if m.crop_kind == pulse_core.ACT_CROP_BAMBOO && !light_ok { continue }
+
+                        // Recognized observer + piston + hopper auto-farm (strict headroom, light, facing, loaded-chunk checks).
+                        let handled_as_farm: bool = false
+                        if st.cfg.is_enabled(ACT_FLAG_FARMS)
+                            && has_verified_observer_piston_rig(dim, wx, wy, wz, st.cfg, st.reg, mut meta_cache)
+                        {
+                            if find_adjacent_hopper(dim, wx, wy, wz, st.cfg, st.reg, mut meta_cache) is .Some((col_x, col_y, col_z)) {
+                                let (fk, eff_bps): (u8, u32) = if m.crop_kind == pulse_core.ACT_CROP_SUGAR_CANE {
+                                    (pulse_core.FARM_KIND_SUGAR_CANE, pulse_core.SPEED_BPS_ONE)
+                                } else if m.crop_kind == pulse_core.ACT_CROP_BAMBOO {
+                                    (pulse_core.FARM_KIND_BAMBOO, pulse_core.SPEED_BPS_ONE)
+                                } else if m.crop_kind == pulse_core.ACT_CROP_CACTUS {
+                                    (pulse_core.FARM_KIND_CACTUS, 8_000u32)
+                                } else {
+                                    (pulse_core.FARM_KIND_KELP, pulse_core.SPEED_BPS_ONE)
+                                }
+                                let yield_amt: u64 = pulse_core.compute_farm_contraption_yield(
+                                    mut rng, fk, 1u32, job.elapsed_ticks, rts, eff_bps,
+                                )
+                                if yield_amt > 0u64 {
+                                    st.stats.farm_items_deposited += deposit_into_collector(
+                                        dim, col_x, col_y, col_z, m.block_hash, yield_amt,
+                                    )
+                                }
+                                handled_as_farm = true
+                            }
+                        }
+
+                        if !handled_as_farm {
+                            let h_cur: u32 = 1u32
+                            while h_cur < 16u32 {
+                                let .Some(b_sid) = get_block_if_loaded(dim, wx, wy - h_cur.to_i32(), wz) else { break }
+                                if get_state_meta(b_sid, st.cfg, st.reg, mut meta_cache).block_hash != m.block_hash { break }
+                                h_cur += 1u32
+                            }
+                            let headroom: u32 = 0u32
+                            while headroom < 15u32 {
+                                let ty: i32 = wy + 1i32 + headroom.to_i32()
+                                let .Some(up_sid) = get_block_if_loaded(dim, wx, ty, wz) else { break }
+                                let um: StateMeta = get_state_meta(up_sid, st.cfg, st.reg, mut meta_cache)
+                                let ok_up: bool = if m.crop_kind == pulse_core.ACT_CROP_KELP {
+                                    um.block_hash == prim.id_hash_full("minecraft:water")
+                                } else if m.crop_kind == pulse_core.ACT_CROP_CACTUS {
+                                    um.is_air && cactus_neighbors_clear(dim, wx, ty, wz, st.cfg, st.reg, mut meta_cache)
+                                } else {
+                                    um.is_air
+                                }
+                                if !ok_up { break }
+                                headroom += 1u32
+                            }
+                            let (add_b, next_top_age): (u32, u32) = pulse_core.advance_tall_plant_growth(
+                                mut rng, m.crop_kind, rt_hits, h_cur, m.cur_age, headroom, light_ok,
+                            )
+                            if add_b > 0u32 {
+                                let fresh_sid: u32 = match marrow.WorldRead.block_state_with(sid, "age", "0") {
+                                    .Some(s0) => s0,
+                                    .None => sid,
+                                }
+                                let stem_sid: u32 = if m.crop_kind == pulse_core.ACT_CROP_KELP {
+                                    match marrow.WorldRead.block_state_id("minecraft:kelp_plant") {
+                                        .Some(kp) => kp,
+                                        .None => fresh_sid,
+                                    }
+                                } else {
+                                    fresh_sid
+                                }
+                                // Convert old top block (`kelp -> kelp_plant`, or reset `age=0` on cane/cactus).
+                                if m.crop_kind == pulse_core.ACT_CROP_KELP && stem_sid != sid {
+                                    batch_coords.push(wx); batch_coords.push(wy); batch_coords.push(wz)
+                                    batch_states.push(stem_sid)
+                                } else if m.cur_age > 0u32 && (m.crop_kind == pulse_core.ACT_CROP_SUGAR_CANE || m.crop_kind == pulse_core.ACT_CROP_CACTUS) {
+                                    batch_coords.push(wx); batch_coords.push(wy); batch_coords.push(wz)
+                                    batch_states.push(fresh_sid)
+                                }
+                                for dy in 1u32..(add_b + 1u32) {
+                                    let place_sid: u32 = if dy == add_b {
+                                        if next_top_age > 0u32 {
+                                            match marrow.WorldRead.block_state_with(sid, "age", age_str_of(next_top_age)) {
+                                                .Some(st_top) => st_top,
+                                                .None => fresh_sid,
+                                            }
+                                        } else {
+                                            fresh_sid
+                                        }
+                                    } else {
+                                        stem_sid
+                                    }
+                                    batch_coords.push(wx)
+                                    batch_coords.push(wy + dy.to_i32())
+                                    batch_coords.push(wz)
+                                    batch_states.push(place_sid)
+                                }
+                            } else if next_top_age != m.cur_age {
+                                if marrow.WorldRead.block_state_with(sid, "age", age_str_of(next_top_age)) is .Some(ns) {
+                                    batch_coords.push(wx); batch_coords.push(wy); batch_coords.push(wz)
+                                    batch_states.push(ns)
+                                }
+                            }
+                        }
+                    } else if m.crop_kind == pulse_core.ACT_CROP_SAPLING {
+                        if rt_hits == 0u64 || !light_ok { continue }
+                        let (n_st, grow_tree): (u32, bool) = pulse_core.advance_sapling_growth(
+                            mut rng, rt_hits, m.cur_age, light_ok,
+                        )
+                        let grew: bool = false
+                        if grow_tree && sapling_grows < st.cfg.max_sapling_grows_per_chunk {
+                            if marrow.WorldWrite.apply_bonemeal_ex(
+                                dim, wx, wy, wz, marrow.BONEMEAL_FORCE_SUCCESS | marrow.BONEMEAL_GROW_TREE,
+                            ) {
+                                sapling_grows += 1u32
+                                st.stats.saplings_grown += 1u64
+                                grew = true
+                            }
+                        }
+                        if !grew && n_st > m.cur_age {
+                            if marrow.WorldRead.block_state_with(sid, "stage", "1") is .Some(ns) {
+                                batch_coords.push(wx); batch_coords.push(wy); batch_coords.push(wz)
+                                batch_states.push(ns)
+                            }
+                        }
+                    } else if m.crop_kind == pulse_core.ACT_CROP_COPPER {
+                        if rt_hits == 0u64 { continue }
+                        let next_st: u32 = pulse_core.advance_copper_oxidation(
+                            mut rng, rt_hits, m.cur_age, pulse_core.SPEED_BPS_ONE,
+                        )
+                        if next_st > m.cur_age {
+                            if copper_target_name(m.block_hash, next_st) is .Some(tname) {
+                                if marrow.WorldRead.block_state_id(tname) is .Some(ns0) {
+                                    let ns: u32 = if m.is_waterlogged {
+                                        match marrow.WorldRead.block_state_with(ns0, "waterlogged", "true") {
+                                            .Some(wl) => wl,
+                                            .None => ns0,
+                                        }
+                                    } else {
+                                        ns0
+                                    }
+                                    batch_coords.push(wx); batch_coords.push(wy); batch_coords.push(wz)
+                                    batch_states.push(ns)
+                                }
+                            }
+                        }
+                    } else if m.crop_kind == pulse_core.ACT_CROP_MODDED_RT {
+                        if rt_hits > 0u64 && rt_budget > 0u32 {
+                            let per_cap: u32 = match st.reg.rt_blocks.get_view(m.block_hash) {
+                                .Some(sp) => sp.max_ticks_per_reload,
+                                .None => 16u32,
+                            }
+                            let steps: u32 = if rt_hits > rt_budget.to_u64() { rt_budget } else { rt_hits.to_u32() }
+                            let capped: u32 = std.num.min(steps, per_cap)
+                            for _ in 0u32..capped {
+                                if marrow.WorldWrite.random_tick_block(dim, wx, wy, wz) {
+                                    st.stats.random_ticks_dispatched += 1u64
+                                }
+                                rt_budget -= 1u32
+                            }
+                        }
+                    }
+
+                    if batch_states.len() >= MAX_BATCH_BLOCKS {
+                        st.stats.blocks_updated += flush_block_batch(dim, mut batch_coords, mut batch_states)
+                    }
+                }
+            }
+        }
+    }
+
+    st.stats.blocks_updated += flush_block_batch(dim, mut batch_coords, mut batch_states)
+    summary
+}
+
+priv fn catchup_chunk_entities(
+    mut st: ActivityState,
+    job: PendingChunkJob,
+    crop_summary: ChunkCropSummary,
+    mut meta_cache: Map<u32, StateMeta>,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !st.cfg.is_enabled(ACT_FLAG_ANIMALS) && !st.cfg.is_enabled(ACT_FLAG_VILLAGERS) {
+        return
+    }
+    let dim: i32 = job.key.dim
+    let min_x: f64 = (job.key.cx << 4i32).to_f64()
+    let min_z: f64 = (job.key.cz << 4i32).to_f64()
+    let (min_y, max_y, day_time_now): (f64, f64, u64) = match marrow.WorldRead.world_info(dim) {
+        .Some(wi) => (
+            wi.min_y.to_f64(),
+            (wi.min_y + wi.height).to_f64(),
+            if wi.day_time >= 0i64 { wi.day_time.to_u64() } else { job.end_tick },
+        ),
+        .None => (-64.0f64, 320.0f64, job.end_tick),
+    }
+    let min_p: marrow.Vec3d = marrow.Vec3d { x: min_x, y: min_y, z: min_z }
+    let max_p: marrow.Vec3d = marrow.Vec3d { x: min_x + 16.0f64, y: max_y, z: min_z + 16.0f64 }
+    let total: u32 = marrow.WorldRead.entity_query_infos(
+        dim, min_p, max_p, 0u64, mut st.ent_ids.view_of_mut(), mut st.ent_infos.view_of_mut(),
+    )
+    if total.to_u64() > st.ent_ids.len() && st.ent_ids.len() < MAX_CHUNK_ENTITIES {
+        let new_cap: u64 = std.num.min(total.to_u64(), MAX_CHUNK_ENTITIES)
+        st.ent_ids = Vec.filled<ai.EntityId>(new_cap, ai.ENTITY_NULL)
+        st.ent_infos = Vec.filled<marrow.EntityInfo>(new_cap, marrow.entity_info_empty())
+        total = marrow.WorldRead.entity_query_infos(
+            dim, min_p, max_p, 0u64, mut st.ent_ids.view_of_mut(), mut st.ent_infos.view_of_mut(),
+        )
+    }
+    let count: u64 = std.num.min(total.to_u64(), st.ent_ids.len())
+    let k_farmer: u64 = prim.id_hash_full("minecraft:farmer")
+    let k_bread: u64 = prim.id_hash_full("minecraft:bread")
+    let k_wheat_item: u64 = prim.id_hash_full("minecraft:wheat")
+    let mob_griefing: bool = match marrow.WorldRead.game_rule_bool(dim, prim.id_hash_full("minecraft:mob_griefing")) {
+        .Some(b) => b,
+        .None => true,
+    }
+    let day_start: u64 = ((day_time_now % 24_000u64) + 24_000u64 - (job.elapsed_ticks % 24_000u64)) % 24_000u64
+    let mature_cursor: u64 = 0u64
+
+    for i in 0u64..count {
+        let eid: ai.EntityId = st.ent_ids[i]
+        let einfo: marrow.EntityInfo = st.ent_infos[i]
+        if eid.bits == 0u64 { continue }
+
+        if st.cfg.is_enabled(ACT_FLAG_ANIMALS) {
+            if marrow.WorldRead.entity_age_ticks(eid) is .Some(cur_age) {
+                let next_age: i32 = pulse_core.compute_animal_age_catchup(cur_age, job.elapsed_ticks)
+                if next_age != cur_age {
+                    if marrow.WorldWrite.entity_set_age(eid, next_age) {
+                        st.stats.animals_aged += 1u64
+                    }
+                }
+            }
+            if marrow.WorldRead.zombie_villager_converting(eid) == .Some(true) {
+                if marrow.WorldRead.zombie_villager_conversion_ticks(eid) is .Some(ct) {
+                    let next_ct: i32 = pulse_core.compute_zombie_cure_catchup(ct, job.elapsed_ticks)
+                    if next_ct < ct {
+                        let _ = marrow.WorldWrite.entity_merge_nbt(eid, "{ConversionTime:${next_ct}}")
+                        st.stats.animals_aged += 1u64
+                    }
+                }
+            }
+            if marrow.WorldRead.entity_drop_timer(eid) is .Some(dt) {
+                if dt.ticks > 0i64 && (dt.kind == marrow.ENTITY_DROP_TIMER_EGG || dt.kind == marrow.ENTITY_DROP_TIMER_SCUTE) {
+                    let rng_e: pulse_core.SplitMix64 = pulse_core.SplitMix64.seed_for_pos(
+                        st.ledger.world_epoch, dim,
+                        einfo.pos.x.to_i32(), einfo.pos.y.to_i32(), einfo.pos.z.to_i32(),
+                        job.start_tick, job.end_tick,
+                    )
+                    let (next_t, _): (i64, u32) = pulse_core.compute_drop_timer_catchup(
+                        mut rng_e, dt.ticks, job.elapsed_ticks, 6_000u64, 12_000u64, 16u32,
+                    )
+                    if next_t != dt.ticks {
+                        let tag: str = if dt.kind == marrow.ENTITY_DROP_TIMER_EGG {
+                            "{EggLayTime:${next_t}}"
+                        } else {
+                            "{scute_time:${next_t}}"
+                        }
+                        let _ = marrow.WorldWrite.entity_merge_nbt(eid, tag)
+                    }
+                }
+            }
+        }
+
+        if st.cfg.is_enabled(ACT_FLAG_VILLAGERS) {
+            if marrow.WorldRead.villager_info(eid) is .Some(vi) {
+                st.stats.villagers_updated += 1u64
+                if mob_griefing && vi.profession_hash == k_farmer && mature_cursor < crop_summary.mature_wheat_pos.len() {
+                    // Only harvest post-catch-up mature wheat (zero double-counting!) and ONLY replant
+                    // the exact count whose yield was actually accepted by an adjacent collector (zero item loss!).
+                    if find_farmer_collector(
+                        dim,
+                        std.f64.floor(einfo.pos.x).to_i32(),
+                        std.f64.floor(einfo.pos.y).to_i32(),
+                        std.f64.floor(einfo.pos.z).to_i32(),
+                        st.cfg, st.reg, mut meta_cache,
+                    ) is .Some((col_x, col_y, col_z)) {
+                        let (_, work_ticks): (u32, u64) = pulse_core.compute_villager_work_ticks(day_start, job.elapsed_ticks)
+                        let max_acts: u64 = work_ticks / 80u64
+                        let rem_mature: u64 = crop_summary.mature_wheat_pos.len() - mature_cursor
+                        let can_harvest: u64 = std.num.min(max_acts, rem_mature)
+                        if can_harvest > 0u64 {
+                            let want_bread: u64 = can_harvest / 3u64
+                            let want_wheat: u64 = can_harvest % 3u64
+                            let dep_bread: u64 = deposit_into_collector(dim, col_x, col_y, col_z, k_bread, want_bread)
+                            let dep_wheat: u64 = deposit_into_collector(dim, col_x, col_y, col_z, k_wheat_item, want_wheat)
+                            st.stats.farm_items_deposited += dep_bread + dep_wheat
+                            let accepted_crops: u64 = std.num.min(can_harvest, dep_bread * 3u64 + dep_wheat)
+                            if accepted_crops > 0u64 {
+                                let cap_b: u64 = std.num.min(accepted_crops, MAX_BATCH_BLOCKS)
+                                let rc: Vec<i32> = Vec.with_capacity<i32>(cap_b * 3u64)
+                                let rs: Vec<u32> = Vec.with_capacity<u32>(cap_b)
+                                for ri in 0u64..accepted_crops {
+                                    let (rx, ry, rz, rsid): (i32, i32, i32, u32) = crop_summary.mature_wheat_pos[mature_cursor + ri]
+                                    if marrow.WorldRead.block_state_with(rsid, "age", "0") is .Some(sid0) {
+                                        rc.push(rx); rc.push(ry); rc.push(rz)
+                                        rs.push(sid0)
+                                        if rs.len() >= MAX_BATCH_BLOCKS {
+                                            st.stats.blocks_updated += flush_block_batch(dim, mut rc, mut rs)
+                                        }
+                                    }
+                                }
+                                mature_cursor += accepted_crops
+                                st.stats.blocks_updated += flush_block_batch(dim, mut rc, mut rs)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn save_state(mut st: ActivityState) needs { marrow.Save } {
+    st.ledger.last_local_tick = st.local_sim_tick
+    if st.ledger.dirty || !st.pulse_available {
+        let bytes: Vec<u8> = pulse_core.encode_activity_ledger(st.ledger)
+        if marrow.Save.save_blob(SAVE_KEY_LEDGER, bytes.view_of()) {
+            st.ledger.dirty = false
+        }
+    }
+    if st.cfg_dirty {
+        let cbytes: Vec<u8> = encode_activity_config(st.cfg)
+        if marrow.Save.save_blob(SAVE_KEY_CONFIG, cbytes.view_of()) {
+            st.cfg_dirty = false
+        }
+    }
+}
+
+priv fn load_state(mut st: ActivityState) needs { marrow.Save } {
+    // Always wipe prior-world state before loading so switching worlds never leaks stamps/config.
+    st.ledger = pulse_core.ChunkActivityLedger.new(0u64)
+    st.cfg = ActivityConfig.default()
+    st.queue.clear()
+    st.stats = ActivityStats.zero()
+    st.local_sim_tick = 0u64
+    st.last_frozen = false
+    st.cfg_dirty = false
+
+    let lbuf: Vec<u8> = Vec.filled<u8>(LEDGER_LOAD_BUF_BYTES, 0u8)
+    let ln: i64 = marrow.Save.load_blob(SAVE_KEY_LEDGER, mut lbuf.view_of_mut())
+    if ln > 0i64 && ln.to_u64() <= lbuf.len() {
+        if pulse_core.decode_activity_ledger(lbuf.view_of()[0u64..ln.to_u64()]) is .Some(led) {
+            st.local_sim_tick = led.last_local_tick
+            st.ledger = move led
+        }
+    }
+    let cbuf: Vec<u8> = Vec.filled<u8>(CONFIG_LOAD_BUF_BYTES, 0u8)
+    let cn: i64 = marrow.Save.load_blob(SAVE_KEY_CONFIG, mut cbuf.view_of_mut())
+    if cn > 0i64 && cn.to_u64() <= cbuf.len() {
+        if decode_activity_config(cbuf.view_of()[0u64..cn.to_u64()]) is .Some(cfg) {
+            st.cfg = move cfg
+        }
+    }
+}
+
+/// Binary `service_bus` handler for `pulse.activity.v1` so third-party mods can register
+/// custom crops or random-tick blocks in 1 line via `pulse_client.ActivityClient`.
+pub fn handle_activity_service_call(
+    mut st: ActivityState,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> {
+    if req.len() < 4u64 {
+        let err: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+        let s: [u8] = err.view_of_mut()
+        wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+        wire.put_u16_le(mut s, 2u64, ACT_SVC_STATUS_BAD_LENGTH)
+        return err
+    }
+    if wire.get_u16_le(req, 0u64) != ACT_SVC_PROTO_VERSION {
+        let err: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+        let s: [u8] = err.view_of_mut()
+        wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+        wire.put_u16_le(mut s, 2u64, ACT_SVC_STATUS_BAD_VERSION)
+        return err
+    }
+    if op == ACT_SVC_OP_PING {
+        let out: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+        let s: [u8] = out.view_of_mut()
+        wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+        wire.put_u16_le(mut s, 2u64, ACT_SVC_STATUS_OK)
+        wire.put_u32_le(mut s, 4u64, st.cfg.flags)
+        wire.put_u32_le(mut s, 8u64, st.cfg.speed_bps)
+        let total_reg: u32 = st.reg.total_count().to_u32()
+        wire.put_u32_le(mut s, 12u64, total_reg)
+        return out
+    }
+    if op == ACT_SVC_OP_REGISTER_CROP {
+        // 24 bytes: [0..2] ver, [2..4] flags (bit 0 = needs_farmland), [4..12] block_hash,
+        //           [12..14] max_age, [14..16] min_light (u8) + pad, [16..20] p_num, [20..24] p_den
+        if req.len() != 24u64 {
+            let err: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+            let s: [u8] = err.view_of_mut()
+            wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+            wire.put_u16_le(mut s, 2u64, ACT_SVC_STATUS_BAD_LENGTH)
+            return err
+        }
+        let rflags: u16 = wire.get_u16_le(req, 2u64)
+        let bh: u64 = wire.get_u64_le(req, 4u64)
+        let max_age: u32 = wire.get_u16_le(req, 12u64).to_u32()
+        let min_light: u8 = req[14u64]
+        let p_num: u64 = wire.get_u32_le(req, 16u64).to_u64()
+        let p_den: u64 = wire.get_u32_le(req, 20u64).to_u64()
+        let ok: bool = st.reg.register_crop(RegisteredCropSpec {
+            block_hash: bh,
+            max_age,
+            p_num,
+            p_den,
+            min_light,
+            needs_farmland: (rflags & 1u16) != 0u16,
+        })
+        let out: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+        let s: [u8] = out.view_of_mut()
+        wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+        wire.put_u16_le(mut s, 2u64, if ok { ACT_SVC_STATUS_OK } else { ACT_SVC_STATUS_BAD_DATA })
+        return out
+    }
+    if op == ACT_SVC_OP_REGISTER_RT_BLOCK {
+        // 16 bytes: [0..2] ver, [2..4] max_ticks_per_reload, [4..12] block_hash, [12..16] reserved
+        if req.len() != 16u64 {
+            let err: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+            let s: [u8] = err.view_of_mut()
+            wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+            wire.put_u16_le(mut s, 2u64, ACT_SVC_STATUS_BAD_LENGTH)
+            return err
+        }
+        let max_t: u32 = wire.get_u16_le(req, 2u64).to_u32()
+        let bh: u64 = wire.get_u64_le(req, 4u64)
+        let ok: bool = st.reg.register_rt_block(RegisteredRtSpec {
+            block_hash: bh,
+            max_ticks_per_reload: max_t,
+        })
+        let out: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+        let s: [u8] = out.view_of_mut()
+        wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+        wire.put_u16_le(mut s, 2u64, if ok { ACT_SVC_STATUS_OK } else { ACT_SVC_STATUS_BAD_DATA })
+        return out
+    }
+    let err: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    let s: [u8] = err.view_of_mut()
+    wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+    wire.put_u16_le(mut s, 2u64, ACT_SVC_STATUS_UNKNOWN_OP)
+    err
+}
+
+pub fn dispatch_activity_command(mut st: ActivityState, perm: u8, words: Vec<str>) -> str {
+    if perm < 2u8 {
+        return "[pulse-activity] Requires operator permission level 2."
+    }
+    if words.len() < 2u64 || words[1u64] == "status" {
+        let en: str = if (st.cfg.flags & ACT_FLAG_ENABLED) != 0u32 { "true" } else { "false" }
+        let sb: u32 = st.cfg.speed_bps
+        let mt: u64 = st.cfg.max_catchup_ticks
+        let qn: u64 = st.queue.pending_count()
+        let ch: u64 = st.stats.chunks_caught_up
+        let bl: u64 = st.stats.blocks_updated
+        let sp: u64 = st.stats.saplings_grown
+        let rt: u64 = st.stats.random_ticks_dispatched
+        let an: u64 = st.stats.animals_aged
+        let vl: u64 = st.stats.villagers_updated
+        let fi: u64 = st.stats.farm_items_deposited
+        let reg: u64 = st.reg.total_count()
+        return "[pulse-activity] enabled=${en} speed_bps=${sb} max_ticks=${mt} queued=${qn} reg=${reg} chunks=${ch} blocks=${bl} saplings=${sp} rt=${rt} animals=${an} villagers=${vl} farm_items=${fi}"
+    }
+    let sub: str = words[1u64].clone()
+    if sub == "speed" && words.len() >= 3u64 {
+        let parsed: Option<u32> = parse_small_u32(words[2u64])
+        if parsed is .Some(bps) {
+            st.cfg.speed_bps = bps
+            st.cfg_dirty = true
+            return "[pulse-activity] Set speed_bps=${bps} (10000 = 1.0x)."
+        }
+        return "[pulse-activity] Usage: /pulseact speed <bps> (e.g. 5000=0.5x, 10000=1.0x)."
+    }
+    if sub == "max" && words.len() >= 3u64 {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(words[2u64])?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(mx) {
+            st.cfg.max_catchup_ticks = mx
+            st.cfg_dirty = true
+            return "[pulse-activity] Set max_catchup_ticks=${mx} (0 = uncapped)."
+        }
+        return "[pulse-activity] Usage: /pulseact max <ticks> (0 = uncapped)."
+    }
+    if sub == "toggle" && words.len() >= 3u64 {
+        let feat: str = words[2u64].clone()
+        let bit: u32 = if feat == "all" { ACT_FLAG_ENABLED }
+            else if feat == "crops" { ACT_FLAG_CROPS }
+            else if feat == "tall" { ACT_FLAG_TALL_PLANTS }
+            else if feat == "saplings" { ACT_FLAG_SAPLINGS }
+            else if feat == "copper" { ACT_FLAG_COPPER }
+            else if feat == "animals" { ACT_FLAG_ANIMALS }
+            else if feat == "villagers" { ACT_FLAG_VILLAGERS }
+            else if feat == "farms" { ACT_FLAG_FARMS }
+            else if feat == "modded" { ACT_FLAG_MODDED_RT }
+            else { 0u32 }
+        if bit == 0u32 {
+            return "[pulse-activity] Unknown toggle. Valid: all|crops|tall|saplings|copper|animals|villagers|farms|modded."
+        }
+        st.cfg.flags = st.cfg.flags ^ bit
+        st.cfg_dirty = true
+        let state_s: str = if (st.cfg.flags & bit) != 0u32 { "ON" } else { "OFF" }
+        return "[pulse-activity] Toggled ${feat} -> ${state_s}"
+    }
+    if sub == "blacklist" && words.len() >= 4u64 {
+        let act: str = words[2u64].clone()
+        let bid: str = words[3u64].clone()
+        let bh: u64 = prim.id_hash_full(bid)
+        if act == "add" {
+            let ok_s: str = if st.cfg.add_blacklist(bh) { "added" } else { "unchanged" }
+            st.cfg_dirty = true
+            return "[pulse-activity] Blacklist add ${bid}: ${ok_s}"
+        }
+        if act == "remove" {
+            let ok_s: str = if st.cfg.remove_blacklist(bh) { "removed" } else { "not found" }
+            st.cfg_dirty = true
+            return "[pulse-activity] Blacklist remove ${bid}: ${ok_s}"
+        }
+    }
+    "[pulse-activity] Usage: /pulseact status | speed <bps> | max <ticks> | toggle <feat> | blacklist <add|remove> <block_id>"
+}
+
+// --- Marrow Lifecycle Hooks ---
+
+pub fn on_init() needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return }
+    marrow.state_release<std.Box<ActivityState>>(move lease)
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<ActivityState>>(move lease)
+    let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
+    sl[0u64].pulse_probed = false
+    sl[0u64].pulse_available = false
+    load_state(mut sl[0u64])
+}
+
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<ActivityState>>(move lease)
+    let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
+    save_state(mut sl[0u64])
+}
+
+pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
+    if try_claim_state() is .Ready { lease } {
+        let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
+        save_state(mut sl[0u64])
+        marrow.state_release<std.Box<ActivityState>>(move lease)
+    }
+    marrow.state_drop_server<std.Box<ActivityState>>()
+}
+
+pub fn record_chunk_unload_at(dim: i32, cx: i32, cz: i32) needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<ActivityState>>(move lease)
+    let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
+    if (sl[0u64].cfg.flags & ACT_FLAG_ENABLED) == 0u32 {
+        return
+    }
+    let .Some((_, sim_tick, _)) = query_clock(mut sl[0u64]) else { return }
+    sl[0u64].ledger.record_unload(
+        pulse_core.ActivityChunkKey { dim, cx, cz },
+        sim_tick,
+    )
+}
+
+pub fn on_chunk_unload() needs { marrow.Core } {
+    let e = marrow.Core.event_context()
+    record_chunk_unload_at(e.dim, e.cx, e.cz)
+}
+
+pub fn record_chunk_load_at(dim: i32, cx: i32, cz: i32) needs { marrow.Core } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<ActivityState>>(move lease)
+    let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
+    if (sl[0u64].cfg.flags & ACT_FLAG_ENABLED) == 0u32 {
+        return
+    }
+    let .Some((_, sim_tick, _)) = query_clock(mut sl[0u64]) else { return }
+    let key: pulse_core.ActivityChunkKey = pulse_core.ActivityChunkKey { dim, cx, cz }
+    let raw_elapsed: u64 = sl[0u64].ledger.take_elapsed_on_load(key, sim_tick)
+    let eff: u64 = pulse_core.scale_catchup_ticks(raw_elapsed, sl[0u64].cfg.speed_bps, sl[0u64].cfg.max_catchup_ticks)
+    if eff > 0u64 {
+        sl[0u64].queue.enqueue(
+            PendingChunkJob {
+                key,
+                start_tick: sim_tick - raw_elapsed,
+                end_tick: sim_tick,
+                elapsed_ticks: eff,
+            },
+            sl[0u64].cfg.max_catchup_ticks,
+        )
+    }
+}
+
+pub fn on_chunk_load() needs { marrow.Core } {
+    let e = marrow.Core.event_context()
+    record_chunk_load_at(e.dim, e.cx, e.cz)
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<ActivityState>>(move lease)
+    let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
+
+    let runs_normally: bool = match marrow.WorldRead.server_tick_state() {
+        .Some(ts) => ts.runs_normally,
+        .None => true,
+    }
+    sl[0u64].last_frozen = !runs_normally
+    if !runs_normally {
+        return
+    }
+    probe_pulse_host(mut sl[0u64])
+    if !sl[0u64].pulse_available {
+        sl[0u64].local_sim_tick += 1u64
+        sl[0u64].ledger.last_local_tick = sl[0u64].local_sim_tick
+    }
+
+    if (sl[0u64].cfg.flags & ACT_FLAG_ENABLED) == 0u32 || sl[0u64].queue.pending_count() == 0u64 {
+        return
+    }
+
+    let rt_budget: u32 = sl[0u64].cfg.max_rt_blocks_per_tick
+    let chunks_budget: u32 = sl[0u64].cfg.chunks_per_tick
+    let done_chunks: u32 = 0u32
+    let meta_cache: Map<u32, StateMeta> = Map.new<u32, StateMeta>()
+
+    while done_chunks < chunks_budget {
+        let .Some(job) = sl[0u64].queue.pop_next() else { break }
+        if !marrow.WorldRead.is_loaded(job.key.dim, job.key.cx, job.key.cz) {
+            continue
+        }
+        let crop_summary: ChunkCropSummary = catchup_chunk_blocks(mut sl[0u64], job, mut rt_budget, mut meta_cache)
+        catchup_chunk_entities(mut sl[0u64], job, crop_summary, mut meta_cache)
+        sl[0u64].stats.chunks_caught_up += 1u64
+        done_chunks += 1u32
+    }
+}
+
+pub fn on_command_exec() needs { marrow.Core, marrow.WorldWrite } {
+    let cmd: marrow.CommandEvent = marrow.current_command_event()
+    let words: Vec<str> = Vec.new<str>()
+    for w in cmd.text.split(" ") {
+        if !w.is_empty() {
+            words.push(w.clone())
+        }
+    }
+    if words.is_empty() {
+        return
+    }
+    let head: str = words[0u64].clone()
+    if head != "pulseact" && head != "/pulseact" && head != "pact" && head != "/pact" {
+        return
+    }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else { return }
+    defer marrow.state_release<std.Box<ActivityState>>(move lease)
+    let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
+    let reply: str = dispatch_activity_command(mut sl[0u64], cmd.perm_level, words)
+    if cmd.sender_id == 0u32 {
+        marrow.Core.log(.Info, reply)
+    } else {
+        let _ = marrow.WorldWrite.send_player_message(cmd.sender_id, marrow.MSG_KIND_SYSTEM, reply)
+    }
+}
+
+pub fn on_service_call(
+    _slot: u32,
+    _caps: u64,
+    service: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> needs { marrow.Core } {
+    if service != marrow.service_hash("pulse.activity.v1") {
+        return []
+    }
+    let .Some(lease) = claim_state() else { return [] }
+    defer marrow.state_release<std.Box<ActivityState>>(move lease)
+    let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
+    handle_activity_service_call(mut sl[0u64], op, req)
+}

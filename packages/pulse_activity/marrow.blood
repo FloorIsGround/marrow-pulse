@@ -1,0 +1,42 @@
+Mod {
+    id: "pulse-activity"
+    name: "Pulse Activity"
+    version: "0.3.0"
+    description: "Optional server-only unloaded world-tick catch-up for Pulse: Binomial/Negative-Binomial crops, saplings, tall plants, copper, modded random-tick blocks, animal aging/breeding, zombie curing, farmer villagers, and passive auto-farms without chunk loaders or client pack changes."
+    license: "MIT"
+    authors: ["FloorIsGround"]
+    repo: "https://github.com/FloorIsGround/marrow-pulse"
+    namespaces: ["pulse_activity"]
+    side: .Server
+    sdk: "^0.3.25"
+    mc: ["26.4.1"]
+    caps: [.WorldRead, .WorldWrite, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .WorldLoad,
+        .WorldSave,
+        .ServerTick,
+        .ChunkLoad,
+        .ChunkUnload,
+        .CommandExec,
+    ]
+    commands: [
+        Command {
+            name: "pulseact"
+            aliases: ["pact"]
+            perm_level: 2
+            executable: true
+            children: [
+                Arg { name: "args", kind: .Greedy, executable: true }
+            ]
+        }
+    ]
+    has_services: true
+    provides: ["pulse.activity.v1"]
+    optional_deps: ["pulse"]
+    exports: []
+    deps: [
+        Dep { id: "pulse-core", req: "^0.3.0" },
+    ]
+}

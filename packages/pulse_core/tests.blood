@@ -1545,3 +1545,127 @@ test "helium_regression_overlapping_terms_require_next_ready_and_live_tap_budget
     assert_factory_eq("zero_net_periodic_lcm", ga7, gb7)
     assert ga7.nodes[0u64].slots[0u64].amount == 0u64 && ga7.nodes[2u64].slots[0u64].amount == 5u64
 }
+
+test "activity_binomial_negative_binomial_crops_entities_villagers_farms_and_ledger" {
+    // 1. Binomial accuracy across all 3 regimes:
+    //    - Bernoulli (`n <= 64`)
+    //    - Exact Geometric waiting-time (`mu <= 64`, e.g. 24,000 ticks * 3 / 4096 => E = 17.578)
+    //    - Large-mu Box-Muller Normal (`n = 1_000_000, p = 1/4096 => E = 244.14`)
+    let rng: SplitMix64 = SplitMix64.new(0x1337_C0DEu64)
+    assert sample_binomial(mut rng, 0u64, 1u64, 4_096u64) == 0u64
+    assert sample_binomial(mut rng, 100u64, 0u64, 4_096u64) == 0u64
+    assert sample_binomial(mut rng, 100u64, 4_096u64, 4_096u64) == 100u64
+
+    // Statistical check on 2,000 trials of Geometric regime (`24_000 * 3 / 4096`, E = 17.578):
+    let sum_geo: u64 = 0u64
+    for _ in 0u64..2_000u64 {
+        sum_geo += sample_random_tick_hits(mut rng, 24_000u64, 3u32)
+    }
+    // Expected sum ~ 35,156 +/- 1,000 (5 sigma).
+    assert sum_geo > 33_500u64 && sum_geo < 36_800u64
+
+    // Statistical check on 500 trials of large-mu Normal regime (`1_000_000 * 3 / 4096`, E = 732.42):
+    let sum_norm: u64 = 0u64
+    for _ in 0u64..500u64 {
+        sum_norm += sample_random_tick_hits(mut rng, 1_000_000u64, 3u32)
+    }
+    // Expected sum ~ 366,210 +/- 3,500.
+    assert sum_norm > 360_000u64 && sum_norm < 373_000u64
+
+    // Complement symmetry check (`p = 3/4` over `n = 1000`, E = 750).
+    let sum_comp: u64 = 0u64
+    for _ in 0u64..500u64 {
+        sum_comp += sample_binomial(mut rng, 1_000u64, 3u64, 4u64)
+    }
+    assert sum_comp > 370_000u64 && sum_comp < 380_000u64
+
+    // 2. Vanilla crop growth-speed formula + multi-crop & tall-plant & sapling & copper catch-up:
+    // Hydrated center + 8 hydrated neighbors, uncrowded => pts = 1 + 3 + 8*0.75 = 10.0 => floor(25/10)+1 = 3 => p = 1/3!
+    let (p_num, p_den): (u64, u64) = vanilla_crop_growth_prob(CropGrowthEnv {
+        center_moist: true, neighbor_moist: 8u8, neighbor_dry: 0u8, crowded_penalty: false, light_ok: true,
+    })
+    assert p_num == 1u64 && p_den == 3u64
+    // Dark block => p = 0!
+    let (pd_n, _): (u64, u64) = vanilla_crop_growth_prob(CropGrowthEnv {
+        center_moist: true, neighbor_moist: 8u8, neighbor_dry: 0u8, crowded_penalty: false, light_ok: false,
+    })
+    assert pd_n == 0u64
+
+    // Over 2 full Minecraft days (48,000 ticks, ~35 RTs, p=1/3 => ~11.7 growth steps), wheat reaches max age 7!
+    let rng_w: SplitMix64 = SplitMix64.seed_for_pos(0xABCDu64, 0i32, 10i32, 64i32, 20i32, 0u64, 48_000u64)
+    let rt_w: u64 = sample_random_tick_hits(mut rng_w, 48_000u64, 3u32)
+    let new_wheat: u32 = advance_crop_stage(mut rng_w, ACT_CROP_STANDARD, rt_w, 0u32, 7u32, p_num, p_den, true)
+    assert new_wheat == 7u32
+
+    // Sugar cane: `cur_height = 1, cur_top_age = 10, rt_hits = 22, headroom = 2` -> `10+22 = 32` -> +2 blocks (height 3), age 0!
+    let (sc_add, sc_age): (u32, u32) = advance_tall_plant_growth(mut rng_w, ACT_CROP_SUGAR_CANE, 22u64, 1u32, 10u32, 2u32, true)
+    assert sc_add == 2u32 && sc_age == 0u32
+
+    // Sapling: over 100 RTs (`p=1/7`, 2 stages => E = 14 RTs), deterministically grows tree!
+    let (sap_st, sap_grow): (u32, bool) = advance_sapling_growth(mut rng_w, 100u64, 0u32, true)
+    assert sap_st == 1u32 && sap_grow
+
+    // Copper oxidation: over 500 RTs (`64/1125`), advances at least 1 stage (and <= 3)!
+    let cop_st: u32 = advance_copper_oxidation(mut rng_w, 500u64, 0u32, 10_000u32)
+    assert cop_st >= 1u32 && cop_st <= 3u32
+
+    // 3. Animal aging, breeding cooldown, AgeLocked (i32::MIN), chicken egg drop timer, and zombie villager cure:
+    assert compute_animal_age_catchup(-24_000i32, 10_000u64) == -14_000i32
+    assert compute_animal_age_catchup(-24_000i32, 30_000u64) == 0i32 // becomes adult, never overshoots into cooldown!
+    assert compute_animal_age_catchup(-2_147_483_648i32, 100_000u64) == -2_147_483_648i32 // AgeLocked forever-baby preserved!
+    assert compute_animal_age_catchup(6_000i32, 2_500u64) == 3_500i32
+    assert compute_animal_age_catchup(6_000i32, 10_000u64) == 0i32  // breeding cooldown ready!
+    assert compute_zombie_cure_catchup(3_600i32, 5_000u64) == 1i32  // finishes cleanly on next tick!
+    let (egg_t, egg_n): (i64, u32) = compute_drop_timer_catchup(mut rng_w, 1_000i64, 30_000u64, 6_000u64, 12_000u64, 16u32)
+    assert egg_t >= 1i64 && egg_n >= 2u32 && egg_n <= 16u32
+    // Overflow-safe extreme bounds check:
+    let (egg_hi, _): (i64, u32) = compute_drop_timer_catchup(mut rng_w, 1i64, 0xFFFF_FFFF_FFFF_FFFFu64, 1u64, 0xFFFF_FFFF_FFFF_FFFFu64, 10u32)
+    assert egg_hi >= 1i64
+
+    // 4. Villager workdays (including crossing 2 partial work windows!) + Farmer harvest/replant/bread crafting:
+    let (wd, wt): (u32, u64) = compute_villager_work_ticks(0u64, 48_000u64)
+    assert wd == 2u32 && wt == 14_000u64
+    let (wd2, wt2): (u32, u64) = compute_villager_work_ticks(8_000u64, 20_000u64) // [8000..9000) + [26000..28000)
+    assert wd2 == 2u32 && wt2 == 3_000u64
+    let f_no_grief: FarmerCatchupResult = compute_villager_farmer_catchup(
+        mut rng_w,
+        FarmerCatchupReq {
+            start_tick: 0u64, elapsed_ticks: 48_000u64, random_tick_speed: 3u32, mob_griefing: false,
+            mature_crops_initial: 16u32, patch_crop_count: 32u32, growth_p_num: 1u64, growth_p_den: 3u64,
+            farmer_wheat_in: 2u64, harvest_interval_ticks: 80u32, is_wheat_patch: true,
+        },
+    )
+    assert f_no_grief.crops_harvested == 0u64 && f_no_grief.restocks_due == 4u32 && f_no_grief.wheat_remaining == 2u64
+
+    let f_grief: FarmerCatchupResult = compute_villager_farmer_catchup(
+        mut rng_w,
+        FarmerCatchupReq {
+            start_tick: 0u64, elapsed_ticks: 48_000u64, random_tick_speed: 3u32, mob_griefing: true,
+            mature_crops_initial: 16u32, patch_crop_count: 32u32, growth_p_num: 1u64, growth_p_den: 3u64,
+            farmer_wheat_in: 2u64, harvest_interval_ticks: 80u32, is_wheat_patch: true,
+        },
+    )
+    assert f_grief.crops_harvested >= 16u64
+    assert f_grief.bread_crafted * 3u64 + f_grief.wheat_remaining == f_grief.crops_harvested + 2u64
+
+    // 5. Recognized Observer+Piston Sugar Cane auto-farm yield (16 plants, 2 days):
+    let sc_farm: u64 = compute_farm_contraption_yield(mut rng_w, FARM_KIND_SUGAR_CANE, 16u32, 48_000u64, 3u32, 10_000u32)
+    assert sc_farm >= 15u64 && sc_farm <= 60u64
+
+    // 6. Durable `ChunkActivityLedger` round-trip + O(1) swap-remove + speed scaling:
+    assert scale_catchup_ticks(10_000u64, 5_000u32, 0u64) == 5_000u64
+    assert scale_catchup_ticks(10_000u64, 20_000u32, 12_000u64) == 12_000u64
+    let led: ChunkActivityLedger = ChunkActivityLedger.new(0xBEEFu64)
+    let k1: ActivityChunkKey = ActivityChunkKey { dim: 0i32, cx: 3i32, cz: -4i32 }
+    let k2: ActivityChunkKey = ActivityChunkKey { dim: -1i32, cx: 1i32, cz: 2i32 }
+    led.record_unload(k1, 1_000u64)
+    led.record_unload(k2, 2_500u64)
+    let enc: Vec<u8> = encode_activity_ledger(led)
+    let dec: ChunkActivityLedger = decode_activity_ledger(enc.view_of()).get()?
+    assert dec.world_epoch == 0xBEEFu64 && dec.keys.len() == 2u64
+    assert dec.take_elapsed_on_load(k1, 5_000u64) == 4_000u64
+    assert dec.take_elapsed_on_load(k1, 6_000u64) == 0u64 // consumed!
+    assert dec.keys.len() == 1u64
+    assert dec.take_elapsed_on_load(k2, 7_500u64) == 5_000u64
+    assert dec.keys.len() == 0u64
+}

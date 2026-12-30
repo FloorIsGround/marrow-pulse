@@ -1,0 +1,142 @@
+namespace pulse_activity
+// Reproducibly exported from canonical `packages/pulse_core/world_clock.blood` (MIT License).
+// Copyright (c) 2026 FloorIsGround. Do not edit by hand; re-run `tools/export-activity-standalone.sh`.
+
+// Durable world simulation clock and bounded zero-retroactive-credit offscreen math.
+//
+// `WorldSimClock` persists `(world_epoch, world_sim_tick, settlement_seq)` across
+// world saves and server restarts via a fixed 32-byte little-endian binary record:
+//   [0..4]   magic: u32 ("MSCK" = 0x4B43_534D)
+//   [4..6]   version: u16 (= 1)
+//   [6..8]   reserved: u16 (= 0)
+//   [8..16]  world_epoch: u64 (non-zero durable world identity)
+//   [16..24] world_sim_tick: u64 (monotonic running ticks: +0 offline, +0 frozen, +1 step/normal)
+//   [24..32] settlement_seq: u64 (monotonic non-zero settlement commit sequence)
+
+pub const WORLD_CLOCK_MAGIC: u32 = 0x4B43_534Du32
+pub const WORLD_CLOCK_VERSION: u16 = 1u16
+pub const WORLD_CLOCK_BYTES: u64 = 32u64
+
+/// Canonical `Save.save_blob` key for `pulse`'s persisted world clock.
+pub const WORLD_CLOCK_BLOB_KEY: u64 = 0x4D53_434B_5632_0001u64
+
+/// Durable monotonic world simulation clock.
+@derive(Copy, Eq)
+pub struct WorldSimClock {
+    /// Non-zero durable world identity persisted across restarts (changes only on fresh world).
+    pub world_epoch: u64
+    /// Monotonic running server simulation ticks (`+0` offline, `+0` frozen, `+1` on `runs_normally`).
+    pub world_sim_tick: u64
+    /// Monotonic commit sequence incremented on every island settlement for idempotent single-owner commits.
+    pub settlement_seq: u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn derive_world_epoch(wall_ns: u64, unix_s: i64, seed_mix: u64) -> u64 {
+    let z: u64 = wall_ns
+        ^ (unix_s.to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (seed_mix * 0xBF58_476D_1CE4_E5B9u64)
+        ^ 0x94D0_49BB_1331_11EBu64
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z = z ^ (z >> 31u64)
+    if z == 0u64 { 1u64 } else { z }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WorldSimClock.new(world_epoch: u64) -> WorldSimClock {
+    let ep: u64 = if world_epoch == 0u64 { 1u64 } else { world_epoch }
+    WorldSimClock {
+        world_epoch: ep,
+        world_sim_tick: 0u64,
+        settlement_seq: 0u64,
+    }
+}
+
+/// Advances `world_sim_tick` by `1` iff `runs_normally` is `true` (`/tick freeze` = +0; `/tick step` = +1).
+@budget(max_heap_allocs: 0)
+pub fn WorldSimClock.advance(mut c: WorldSimClock, runs_normally: bool) -> u64 {
+    if runs_normally {
+        c.world_sim_tick += 1u64
+    }
+    c.world_sim_tick
+}
+
+/// Allocates the next monotonic non-zero settlement sequence number.
+@budget(max_heap_allocs: 0)
+pub fn WorldSimClock.next_settlement_seq(mut c: WorldSimClock) -> u64 {
+    if c.settlement_seq == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        c.settlement_seq = 1u64
+    } else {
+        c.settlement_seq += 1u64
+    }
+    c.settlement_seq
+}
+
+/// Computes bounded offscreen elapsed ticks enforcing all zero-retroactive-credit invariants:
+/// - Returns `0` when `offscreen_eligible == false`
+/// - Returns `0` when `last_settled_world_tick == 0` (legacy save or pre-opt-in)
+/// - Returns `0` when `saved_world_epoch != 0 && saved_world_epoch != clock.world_epoch` (different/reset world)
+/// - Returns `0` when `clock.world_sim_tick <= last_settled_world_tick`
+/// - Clamps to `max_offscreen_ticks` when `max_offscreen_ticks > 0`.
+@budget(max_heap_allocs: 0)
+pub fn compute_bounded_offscreen_delta(
+    clock: WorldSimClock,
+    saved_world_epoch: u64,
+    last_settled_world_tick: u64,
+    offscreen_eligible: bool,
+    max_offscreen_ticks: u64,
+) -> u64 {
+    if !offscreen_eligible || last_settled_world_tick == 0u64 {
+        return 0u64
+    }
+    if saved_world_epoch != 0u64 && saved_world_epoch != clock.world_epoch {
+        return 0u64
+    }
+    if clock.world_sim_tick <= last_settled_world_tick {
+        return 0u64
+    }
+    let raw: u64 = clock.world_sim_tick - last_settled_world_tick
+    if max_offscreen_ticks > 0u64 && raw > max_offscreen_ticks {
+        max_offscreen_ticks
+    } else {
+        raw
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn encode_world_clock(mut dst: [u8], c: WorldSimClock) -> bool {
+    if dst.len() < WORLD_CLOCK_BYTES || c.world_epoch == 0u64 {
+        return false
+    }
+    wire.put_u32_le(mut dst, 0u64, WORLD_CLOCK_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, WORLD_CLOCK_VERSION)
+    wire.put_u16_le(mut dst, 6u64, 0u16)
+    wire.put_u64_le(mut dst, 8u64, c.world_epoch)
+    wire.put_u64_le(mut dst, 16u64, c.world_sim_tick)
+    wire.put_u64_le(mut dst, 24u64, c.settlement_seq)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn decode_world_clock(src: [u8]) -> Option<WorldSimClock> {
+    if src.len() != WORLD_CLOCK_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(src, 0u64) != WORLD_CLOCK_MAGIC
+        || wire.get_u16_le(src, 4u64) != WORLD_CLOCK_VERSION
+        || wire.get_u16_le(src, 6u64) != 0u16
+    {
+        return .None
+    }
+    let ep: u64 = wire.get_u64_le(src, 8u64)
+    if ep == 0u64 {
+        return .None
+    }
+    .Some(WorldSimClock {
+        world_epoch: ep,
+        world_sim_tick: wire.get_u64_le(src, 16u64),
+        settlement_seq: wire.get_u64_le(src, 24u64),
+    })
+}

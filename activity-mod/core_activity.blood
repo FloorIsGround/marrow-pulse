@@ -1,0 +1,905 @@
+namespace pulse_activity
+// Reproducibly exported from canonical `packages/pulse_core/activity.blood` (MIT License).
+// Copyright (c) 2026 FloorIsGround. Do not edit by hand; re-run `tools/export-activity-standalone.sh`.
+
+// Pure-Blood stochastic & world-tick catch-up engine for Pulse `0.3.0` (`pulse-activity`).
+//
+// Zero host dependencies (`.Both` library). Provides:
+//   - Deterministic `SplitMix64` PRNG seeded from `(world_epoch, pos, tick_window)`
+//   - Exact Binomial (`Bernoulli` + exact Geometric waiting-time + O(1) Box-Muller Normal tail)
+//   - Exact Negative-Binomial multi-stage waiting-time sampler for heterogeneous stage transitions
+//   - Vanilla Minecraft crop growth-speed, tall-plant, sapling, copper oxidation, and farmland models
+//   - Animal aging / breeding cooldown, drop timer, and zombie-villager curing catch-up
+//   - Villager workday / restock / farmer harvest-replant-bread-craft simulation
+//   - Recognized passive & observer-piston farm-contraption yield calculation
+//   - Durable `ChunkActivityLedger` binary codec (`PACT` v1)
+
+pub const ACT_STAMP_MAGIC: u32 = 0x5443_4150u32 // "PACT" LE
+pub const ACT_STAMP_VERSION: u16 = 2u16
+pub const ACT_STAMP_HDR_BYTES: u64 = 24u64
+pub const ACT_STAMP_REC_BYTES: u64 = 24u64
+pub const ACT_STAMP_MAX_CHUNKS: u64 = 10_920u64 // 24 + 10_920 * 24 = 262_104 <= 256 KiB blob cap
+
+pub const VANILLA_DAY_TICKS: u64 = 24_000u64
+pub const VANILLA_WORK_START: u64 = 2_000u64
+pub const VANILLA_WORK_END: u64 = 9_000u64
+pub const VANILLA_SECTION_VOLUME: u64 = 4_096u64
+pub const SPEED_BPS_ONE: u32 = 10_000u32
+
+// Crop / growable block classification constants.
+pub const ACT_CROP_NONE: u8 = 0u8
+pub const ACT_CROP_STANDARD: u8 = 1u8       // wheat, carrots, potatoes (max age 7, Vanilla CropBlock formula)
+pub const ACT_CROP_BEETROOT: u8 = 2u8       // beetroots (max age 3, 2/3 * CropBlock formula)
+pub const ACT_CROP_NETHER_WART: u8 = 3u8    // nether_wart (max age 3, 1/10 per RT, light-independent)
+pub const ACT_CROP_COCOA: u8 = 4u8          // cocoa (max age 2, 1/5 per RT)
+pub const ACT_CROP_SWEET_BERRY: u8 = 5u8    // sweet_berry_bush (max age 3, 1/5 per RT, light >= 9)
+pub const ACT_CROP_TORCHFLOWER: u8 = 6u8    // torchflower_crop (max age 1, 2/3 * CropBlock formula)
+pub const ACT_CROP_PITCHER: u8 = 7u8        // pitcher_crop (max age 4, CropBlock formula)
+pub const ACT_CROP_SUGAR_CANE: u8 = 8u8     // sugar_cane (16 RTs per block, max height 3)
+pub const ACT_CROP_CACTUS: u8 = 9u8         // cactus (16 RTs per block, max height 3)
+pub const ACT_CROP_BAMBOO: u8 = 10u8        // bamboo (1/3 per RT, max height 16, light >= 9)
+pub const ACT_CROP_KELP: u8 = 11u8          // kelp (14/100 per RT, max age 25)
+pub const ACT_CROP_SAPLING: u8 = 12u8       // saplings (1/7 per RT, stage 0->1->tree, light >= 9)
+pub const ACT_CROP_COPPER: u8 = 13u8        // oxidizing copper (64/1125 per RT)
+pub const ACT_CROP_FARMLAND: u8 = 14u8      // farmland moisture hydration/drying
+pub const ACT_CROP_MODDED_RT: u8 = 15u8     // generic modded random-tick block (dispatched via random_tick_block)
+
+// Recognized farm-contraption kinds.
+pub const FARM_KIND_SUGAR_CANE: u8 = 1u8
+pub const FARM_KIND_BAMBOO: u8 = 2u8
+pub const FARM_KIND_CACTUS: u8 = 3u8
+pub const FARM_KIND_MELON_PUMPKIN: u8 = 4u8
+pub const FARM_KIND_KELP: u8 = 5u8
+
+/// Deterministic SplitMix64 PRNG for organic, reproducible unloaded catch-up sampling.
+@derive(Copy, Eq)
+pub struct SplitMix64 {
+    pub state: u64
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn act_mix64(z_in: u64) -> u64 {
+    let z: u64 = z_in
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.new(seed: u64) -> SplitMix64 {
+    let s: u64 = if seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { seed }
+    SplitMix64 { state: act_mix64(s) }
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn SplitMix64.seed_for_pos(
+    world_epoch: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    start_tick: u64,
+    end_tick: u64,
+) -> SplitMix64 {
+    let h: u64 = world_epoch ^ 0x5041_4354_5345_4544u64
+    h = act_mix64(h ^ (dim.to_u64() * 0x9E37_79B9_7F4A_7C15u64))
+    h = act_mix64(h ^ ((x.to_u64() << 32u64) ^ (z.to_u64() & 0xFFFF_FFFFu64)))
+    h = act_mix64(h ^ (y.to_u64() * 0xD6E8_FEB8_6659_FD93u64))
+    h = act_mix64(h ^ start_tick)
+    h = act_mix64(h ^ (end_tick * 0xA076_1D64_78BD_642Fu64))
+    SplitMix64.new(h)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn SplitMix64.next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state += 0x9E37_79B9_7F4A_7C15u64
+    act_mix64(rng.state)
+}
+
+/// Returns a strictly open-interval uniform `f64` in `(0.0, 1.0)` (never `0.0` or `1.0`,
+/// using 52 random bits so `top52 + 0.5` is exact in IEEE 754 binary64 with zero rounding bias).
+@budget(max_heap_allocs: 0)
+pub fn SplitMix64.next_unit_f64(mut rng: SplitMix64) -> f64 {
+    let top52: u64 = rng.next_u64() >> 12u64
+    // Map `0..2^52 - 1` exactly into `(0.5 / 2^52) .. (1.0 - 0.5 / 2^52)`.
+    (top52.to_f64() + 0.5f64) * (1.0f64 / 4503599627370496.0f64)
+}
+
+/// Accurate `ln(1 - p)` for `p in (0, 1)`, avoiding catastrophic cancellation for `p < 1e-8`.
+@budget(max_heap_allocs: 0)
+priv fn ln1p_neg(p: f64) -> f64 {
+    if p < 1.0e-8f64 {
+        -p * (1.0f64 + p * (0.5f64 + p * (1.0f64 / 3.0f64)))
+    } else {
+        std.f64.ln(1.0f64 - p)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn act_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > 0xFFFF_FFFF_FFFF_FFFFu64 / b {
+        return 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+    a * b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn act_sat_add(a: u64, b: u64) -> u64 {
+    if a > 0xFFFF_FFFF_FFFF_FFFFu64 - b {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        a + b
+    }
+}
+
+/// Scales `elapsed_ticks` by `speed_bps` (`10_000` = 1.0x) and clamps to optional
+/// `max_catchup_ticks` (`0` = uncapped).
+@budget(max_heap_allocs: 0)
+pub fn scale_catchup_ticks(elapsed_ticks: u64, speed_bps: u32, max_catchup_ticks: u64) -> u64 {
+    if elapsed_ticks == 0u64 || speed_bps == 0u32 {
+        return 0u64
+    }
+    let scaled: u64 = if speed_bps == SPEED_BPS_ONE {
+        elapsed_ticks
+    } else {
+        let q: u64 = elapsed_ticks / 10_000u64
+        let r: u64 = elapsed_ticks % 10_000u64
+        act_sat_add(
+            act_sat_mul(q, speed_bps.to_u64()),
+            (r * speed_bps.to_u64()) / 10_000u64,
+        )
+    }
+    if max_catchup_ticks > 0u64 && scaled > max_catchup_ticks {
+        max_catchup_ticks
+    } else {
+        scaled
+    }
+}
+
+/// Samples `X ~ Binomial(n, p)` where `p = p_num / p_den` (`p_den > 0`).
+///
+/// Exact regimes:
+/// - `n <= 64`: direct Bernoulli trials.
+/// - `n * min(p, 1 - p) <= 64.0`: exact Geometric waiting-time algorithm (`O(n * p)` steps).
+/// - `n * min(p, 1 - p) > 64.0`: O(1) Box-Muller Normal approximation with continuity correction,
+///   strictly clamped to `[0, n]`.
+@budget(max_heap_allocs: 0)
+pub fn sample_binomial(mut rng: SplitMix64, n: u64, p_num: u64, p_den: u64) -> u64 {
+    if n == 0u64 || p_num == 0u64 || p_den == 0u64 {
+        return 0u64
+    }
+    if p_num >= p_den {
+        return n
+    }
+
+    // Reflect when `p > 0.5` so effective probability `p <= 0.5`.
+    let complement: bool = p_num > p_den / 2u64
+    let eff_num: u64 = if complement { p_den - p_num } else { p_num }
+    let p: f64 = eff_num.to_f64() / p_den.to_f64()
+
+    let k: u64 = if n <= 64u64 {
+        let hits: u64 = 0u64
+        for _ in 0u64..n {
+            if rng.next_unit_f64() < p {
+                hits += 1u64
+            }
+        }
+        hits
+    } else {
+        let nf: f64 = n.to_f64()
+        let mu: f64 = nf * p
+        if mu <= 64.0f64 {
+            // Exact Geometric waiting-time algorithm:
+            // Inter-arrival gap `G = floor(ln(U) / ln(1 - p)) + 1`.
+            let log_q: f64 = ln1p_neg(p)
+            if log_q >= 0.0f64 {
+                0u64
+            } else {
+                let hits: u64 = 0u64
+                let pos: u64 = 0u64
+                // Safety bound (with `mu <= 64`, `P(hits > 512) < 1e-100`).
+                let guard: u64 = 0u64
+                while pos < n && guard < 1_024u64 {
+                    guard += 1u64
+                    let u: f64 = rng.next_unit_f64()
+                    let step_f: f64 = std.f64.ln(u) / log_q
+                    if step_f < 0.0f64 {
+                        break
+                    }
+                    let rem: u64 = n - pos
+                    if step_f >= rem.to_f64() {
+                        break
+                    }
+                    let skip: u64 = step_f.to_u64()
+                    if skip >= rem {
+                        break
+                    }
+                    pos += skip + 1u64
+                    hits += 1u64
+                }
+                hits
+            }
+        } else {
+            // O(1) Box-Muller Normal approximation for large `mu > 64.0`.
+            let u1: f64 = rng.next_unit_f64()
+            let u2: f64 = rng.next_unit_f64()
+            let z: f64 = std.f64.sqrt(-2.0f64 * std.f64.ln(u1))
+                * std.f64.cos(6.28318530717958647692f64 * u2)
+            let sigma: f64 = std.f64.sqrt(mu * (1.0f64 - p))
+            let sample_f: f64 = mu + z * sigma + 0.5f64
+            if sample_f <= 0.0f64 {
+                0u64
+            } else if sample_f >= nf {
+                n
+            } else {
+                sample_f.to_u64()
+            }
+        }
+    }
+
+    if complement { n - k } else { k }
+}
+
+/// Samples a single geometric waiting time `G ~ Geometric(p)` (number of trials until the
+/// first success, inclusive) bounded by `max_trials`.
+/// Returns `.Some(trials_consumed)` when a success occurs within `1..=max_trials`, or `.None`
+/// if all `max_trials` failed.
+@budget(max_heap_allocs: 0)
+pub fn sample_geometric_bounded(
+    mut rng: SplitMix64,
+    max_trials: u64,
+    p_num: u64,
+    p_den: u64,
+) -> Option<u64> {
+    if max_trials == 0u64 || p_num == 0u64 || p_den == 0u64 {
+        return .None
+    }
+    if p_num >= p_den {
+        return .Some(1u64)
+    }
+    let p: f64 = p_num.to_f64() / p_den.to_f64()
+    let log_q: f64 = ln1p_neg(p)
+    if log_q >= 0.0f64 {
+        return .None
+    }
+    let u: f64 = rng.next_unit_f64()
+    let skip_f: f64 = std.f64.ln(u) / log_q
+    if skip_f < 0.0f64 || skip_f >= max_trials.to_f64() {
+        return .None
+    }
+    let skip: u64 = skip_f.to_u64()
+    if skip >= max_trials {
+        .None
+    } else {
+        .Some(skip + 1u64)
+    }
+}
+
+/// Exact Negative-Binomial multi-stage waiting-time stepper for up to `max_stages` consecutive
+/// transitions each having probability `p_num / p_den` per trial, out of `trials_budget` trials.
+/// Returns `(stages_advanced, trials_remaining)` so subsequent stages with different probabilities
+/// (e.g. sapling `stage 0 -> 1 -> tree` or farmland hydration -> crop growth) can chain seamlessly.
+@budget(max_heap_allocs: 0)
+pub fn sample_negative_binomial_stages(
+    mut rng: SplitMix64,
+    trials_budget: u64,
+    max_stages: u32,
+    p_num: u64,
+    p_den: u64,
+) -> (u32, u64) {
+    if trials_budget == 0u64 || max_stages == 0u32 || p_num == 0u64 || p_den == 0u64 {
+        return (0u32, trials_budget)
+    }
+    let rem: u64 = trials_budget
+    let adv: u32 = 0u32
+    while adv < max_stages && rem > 0u64 {
+        if sample_geometric_bounded(mut rng, rem, p_num, p_den) is .Some(used) {
+            rem -= used
+            adv += 1u32
+        } else {
+            return (adv, 0u64)
+        }
+    }
+    (adv, rem)
+}
+
+/// Samples the exact number of random-tick hits a single block receives over `elapsed_ticks`
+/// ticks under Minecraft's `ServerLevel.tickChunk` with-replacement model (`randomTickSpeed`
+/// uniform draws out of `4,096` blocks per section per tick).
+@budget(max_heap_allocs: 0)
+pub fn sample_random_tick_hits(
+    mut rng: SplitMix64,
+    elapsed_ticks: u64,
+    random_tick_speed: u32,
+) -> u64 {
+    if elapsed_ticks == 0u64 || random_tick_speed == 0u32 {
+        return 0u64
+    }
+    let draws: u64 = act_sat_mul(elapsed_ticks, random_tick_speed.to_u64())
+    sample_binomial(mut rng, draws, 1u64, VANILLA_SECTION_VOLUME)
+}
+
+/// Environmental factors for vanilla `CropBlock.getGrowthSpeed`.
+@derive(Copy, Eq)
+pub struct CropGrowthEnv {
+    pub center_moist: bool
+    pub neighbor_moist: u8
+    pub neighbor_dry: u8
+    pub crowded_penalty: bool
+    pub light_ok: bool
+}
+
+/// Computes vanilla Minecraft's exact `CropBlock.getGrowthSpeed` per-random-tick growth
+/// probability `(p_num, p_den)` for wheat, carrots, potatoes, and pitcher crops.
+@budget(max_heap_allocs: 0)
+pub fn vanilla_crop_growth_prob(env: CropGrowthEnv) -> (u64, u64) {
+    if !env.light_ok {
+        return (0u64, 1u64)
+    }
+    let nm: u64 = std.num.min(env.neighbor_moist.to_u64(), 8u64)
+    let nd: u64 = std.num.min(env.neighbor_dry.to_u64(), 8u64 - nm)
+    // Scale points by 4 so all math is exact integer arithmetic:
+    // base = 1.0 (4), center moist = +3.0 (12) / dry = +1.0 (4),
+    // neighbor moist = +0.75 (3) / dry = +0.25 (1).
+    let pts_x4: u64 = 4u64 + (if env.center_moist { 12u64 } else { 4u64 }) + nm * 3u64 + nd
+    let eff_x4: u64 = if env.crowded_penalty { pts_x4 / 2u64 } else { pts_x4 }
+    if eff_x4 == 0u64 {
+        return (0u64, 1u64)
+    }
+    // Vanilla: `nextInt((int)(25.0F / growthSpeed) + 1) == 0` -> `1 / (floor(100 / eff_x4) + 1)`.
+    let den: u64 = (100u64 / eff_x4) + 1u64
+    (1u64, den)
+}
+
+/// Computes stage advance for a standard/special crop given `rt_hits` random-tick hits.
+@budget(max_heap_allocs: 0)
+pub fn advance_crop_stage(
+    mut rng: SplitMix64,
+    crop_kind: u8,
+    rt_hits: u64,
+    cur_age: u32,
+    max_age: u32,
+    growth_p_num: u64,
+    growth_p_den: u64,
+    light_ok: bool,
+) -> u32 {
+    if rt_hits == 0u64 || cur_age >= max_age {
+        return cur_age
+    }
+    let (p_num, p_den): (u64, u64) = if crop_kind == ACT_CROP_STANDARD || crop_kind == ACT_CROP_PITCHER {
+        if !light_ok { (0u64, 1u64) } else { (growth_p_num, growth_p_den) }
+    } else if crop_kind == ACT_CROP_BEETROOT || crop_kind == ACT_CROP_TORCHFLOWER {
+        // Beetroot/Torchflower skip 1/3 of random ticks before rolling CropBlock growth speed.
+        if !light_ok {
+            (0u64, 1u64)
+        } else {
+            let n2: u64 = act_sat_mul(growth_p_num, 2u64)
+            let d3: u64 = act_sat_mul(growth_p_den, 3u64)
+            (n2, d3)
+        }
+    } else if crop_kind == ACT_CROP_NETHER_WART {
+        (1u64, 10u64) // light-independent
+    } else if crop_kind == ACT_CROP_COCOA {
+        (1u64, 5u64)  // light-independent
+    } else if crop_kind == ACT_CROP_SWEET_BERRY {
+        if !light_ok { (0u64, 1u64) } else { (1u64, 5u64) }
+    } else {
+        (0u64, 1u64)
+    }
+    if p_num == 0u64 || p_den == 0u64 {
+        return cur_age
+    }
+    let rem: u32 = max_age - cur_age
+    let gained: u64 = sample_binomial(mut rng, rt_hits, p_num, p_den)
+    let add: u32 = if gained >= rem.to_u64() { rem } else { gained.to_u32() }
+    cur_age + add
+}
+
+/// Computes tall-plant vertical growth (`sugar_cane`, `cactus`, `bamboo`, `kelp`).
+/// Returns `(blocks_added, new_top_age)` strictly capped by `air_headroom` and vanilla max height.
+@budget(max_heap_allocs: 0)
+pub fn advance_tall_plant_growth(
+    mut rng: SplitMix64,
+    crop_kind: u8,
+    rt_hits: u64,
+    cur_height: u32,
+    cur_top_age: u32,
+    air_headroom: u32,
+    light_ok: bool,
+) -> (u32, u32) {
+    if rt_hits == 0u64 || air_headroom == 0u32 {
+        return (0u32, cur_top_age)
+    }
+    if crop_kind == ACT_CROP_SUGAR_CANE || crop_kind == ACT_CROP_CACTUS {
+        // Vanilla: each random tick increments `age` (`0..=15`); at `age == 15` places 1 block above and resets `age = 0`, up to height 3.
+        if cur_height >= 3u32 {
+            return (0u32, cur_top_age)
+        }
+        let max_add: u32 = std.num.min(3u32 - cur_height, air_headroom)
+        let total_sub: u64 = act_sat_add(cur_top_age.to_u64(), rt_hits)
+        let raw_blocks: u64 = total_sub / 16u64
+        if raw_blocks >= max_add.to_u64() {
+            (max_add, 0u32)
+        } else {
+            (raw_blocks.to_u32(), (total_sub % 16u64).to_u32())
+        }
+    } else if crop_kind == ACT_CROP_BAMBOO {
+        // Vanilla: `1/3` chance per random tick when light >= 9, max height 16.
+        if !light_ok || cur_height >= 16u32 {
+            return (0u32, cur_top_age)
+        }
+        let max_add: u32 = std.num.min(16u32 - cur_height, air_headroom)
+        let gained: u64 = sample_binomial(mut rng, rt_hits, 1u64, 3u64)
+        let add: u32 = if gained >= max_add.to_u64() { max_add } else { gained.to_u32() }
+        (add, cur_top_age)
+    } else if crop_kind == ACT_CROP_KELP {
+        // Vanilla: `14/100` chance per random tick while `age < 25`.
+        if cur_top_age >= 25u32 {
+            return (0u32, cur_top_age)
+        }
+        let max_add: u32 = std.num.min(25u32 - cur_top_age, air_headroom)
+        let gained: u64 = sample_binomial(mut rng, rt_hits, 14u64, 100u64)
+        let add: u32 = if gained >= max_add.to_u64() { max_add } else { gained.to_u32() }
+        (add, cur_top_age + add)
+    } else {
+        (0u32, cur_top_age)
+    }
+}
+
+/// Computes exact 2-stage sapling growth (`stage 0 -> 1 -> grow_tree`) using Negative Binomial
+/// transitions (`1/7` per random tick when `light >= 9`).
+/// Returns `(new_stage, should_grow_tree)`.
+@budget(max_heap_allocs: 0)
+pub fn advance_sapling_growth(
+    mut rng: SplitMix64,
+    rt_hits: u64,
+    cur_stage: u32,
+    light_ok: bool,
+) -> (u32, bool) {
+    if rt_hits == 0u64 || !light_ok {
+        return (cur_stage, false)
+    }
+    let needed: u32 = if cur_stage == 0u32 { 2u32 } else { 1u32 }
+    let (adv, _): (u32, u64) = sample_negative_binomial_stages(mut rng, rt_hits, needed, 1u64, 7u64)
+    if adv >= needed {
+        (1u32, true)
+    } else if adv == 1u32 {
+        (1u32, false)
+    } else {
+        (cur_stage, false)
+    }
+}
+
+/// Computes copper oxidation stage (`0=unaffected, 1=exposed, 2=weathered, 3=oxidized`)
+/// using vanilla's `64 / 1125` per-random-tick rate (scaled by optional `modifier_bps` for nearby copper).
+@budget(max_heap_allocs: 0)
+pub fn advance_copper_oxidation(
+    mut rng: SplitMix64,
+    rt_hits: u64,
+    cur_stage: u32,
+    modifier_bps: u32,
+) -> u32 {
+    if rt_hits == 0u64 || cur_stage >= 3u32 || modifier_bps == 0u32 {
+        return cur_stage
+    }
+    let p_num: u64 = 64u64 * modifier_bps.to_u64()
+    let p_den: u64 = 1_125u64 * 10_000u64
+    let rem: u32 = 3u32 - cur_stage
+    let (adv, _): (u32, u64) = sample_negative_binomial_stages(mut rng, rt_hits, rem, p_num, p_den)
+    cur_stage + adv
+}
+
+/// Advances an `AgeableMob`'s `Age` tag over `elapsed_ticks`:
+/// - Forever-baby / `AgeLocked` sentinel (`i32::MIN`): preserved unchanged.
+/// - Baby (`cur_age < 0`): advances toward `0`, clamping at `0` (becomes adult).
+/// - Breeding cooldown (`cur_age > 0`): drains toward `0`, clamping at `0` (ready to breed).
+/// - Adult ready (`cur_age == 0`): stays `0`.
+@budget(max_heap_allocs: 0)
+pub fn compute_animal_age_catchup(cur_age: i32, elapsed_ticks: u64) -> i32 {
+    if cur_age == 0i32 || cur_age == -2_147_483_648i32 || elapsed_ticks == 0u64 {
+        return cur_age
+    }
+    if cur_age < 0i32 {
+        // Use i64 to avoid `-i32::MIN` overflow.
+        let dist: u64 = (0i64 - cur_age.to_i64()).to_u64()
+        if elapsed_ticks >= dist {
+            0i32
+        } else {
+            (cur_age.to_i64() + elapsed_ticks.to_i64()).to_i32()
+        }
+    } else {
+        let dist: u64 = cur_age.to_u64()
+        if elapsed_ticks >= dist {
+            0i32
+        } else {
+            (cur_age.to_i64() - elapsed_ticks.to_i64()).to_i32()
+        }
+    }
+}
+
+/// Advances a periodic drop timer (e.g., Chicken `EggLayTime` or Armadillo `scuteTime`,
+/// vanilla `[6000, 12000]`) over `elapsed_ticks`.
+/// Returns `(new_timer_ticks, drops_produced)` capped safely at `max_extra_drops`.
+@budget(max_heap_allocs: 0)
+pub fn compute_drop_timer_catchup(
+    mut rng: SplitMix64,
+    cur_timer: i64,
+    elapsed_ticks: u64,
+    min_interval: u64,
+    max_interval: u64,
+    max_extra_drops: u32,
+) -> (i64, u32) {
+    if elapsed_ticks == 0u64 || cur_timer <= 0i64 {
+        return (cur_timer, 0u32)
+    }
+    let rem_cur: u64 = cur_timer.to_u64()
+    if elapsed_ticks < rem_cur {
+        return ((rem_cur - elapsed_ticks).to_i64(), 0u32)
+    }
+    let lo: u64 = if min_interval == 0u64 {
+        6_000u64
+    } else {
+        std.num.min(min_interval, 0x7FFF_FFFF_FFFF_FFF0u64)
+    }
+    let hi: u64 = std.num.min(if max_interval < lo { lo } else { max_interval }, 0x7FFF_FFFF_FFFF_FFF0u64)
+    let span: u64 = (hi - lo) + 1u64
+    let left: u64 = elapsed_ticks - rem_cur
+    let drops: u32 = if max_extra_drops > 0u32 { 1u32 } else { 0u32 }
+
+    // Simulate remaining intervals directly when small, or jump analytically for huge elapsed gaps.
+    let avg: u64 = lo + (hi - lo) / 2u64
+    if avg > 0u64 && left / avg > 64u64 {
+        let est: u64 = left / avg
+        let total_drops: u64 = act_sat_add(drops.to_u64(), est)
+        let capped: u32 = if total_drops > max_extra_drops.to_u64() {
+            max_extra_drops
+        } else {
+            total_drops.to_u32()
+        }
+        let next_t: u64 = lo + (rng.next_u64() % span)
+        return (next_t.to_i64(), capped)
+    }
+
+    let next_t: u64 = lo + (rng.next_u64() % span)
+    while left >= next_t {
+        left -= next_t
+        if drops < max_extra_drops {
+            drops += 1u32
+        }
+        next_t = lo + (rng.next_u64() % span)
+    }
+    ((next_t - left).to_i64(), drops)
+}
+
+/// Drains a curing Zombie Villager's `ConversionTime` toward `1` (never `<= 0` so the live
+/// server finishes conversion cleanly on the next tick with proper villager spawn & sound).
+@budget(max_heap_allocs: 0)
+pub fn compute_zombie_cure_catchup(cur_ticks: i32, elapsed_ticks: u64) -> i32 {
+    if cur_ticks <= 1i32 || elapsed_ticks == 0u64 {
+        return cur_ticks
+    }
+    let drainable: u64 = (cur_ticks - 1i32).to_u64()
+    if elapsed_ticks >= drainable {
+        1i32
+    } else {
+        cur_ticks - elapsed_ticks.to_i32()
+    }
+}
+
+/// Computes exact `(workdays_crossed, daytime_work_ticks)` over `[start_tick, start_tick + elapsed_ticks)`
+/// using vanilla's 24,000-tick day and `[2000, 9000)` villager work schedule (`7,000` ticks/day).
+@budget(max_heap_allocs: 0)
+pub fn compute_villager_work_ticks(start_tick: u64, elapsed_ticks: u64) -> (u32, u64) {
+    if elapsed_ticks == 0u64 {
+        return (0u32, 0u64)
+    }
+    let full_days: u64 = elapsed_ticks / VANILLA_DAY_TICKS
+    let rem: u64 = elapsed_ticks % VANILLA_DAY_TICKS
+    let work_per_day: u64 = VANILLA_WORK_END - VANILLA_WORK_START
+    let work_ticks: u64 = act_sat_mul(full_days, work_per_day)
+
+    // Exact overlap of `[s_tod, s_tod + rem)` with `[2000, 9000)` and `[26000, 33000)`.
+    let s_tod: u64 = start_tick % VANILLA_DAY_TICKS
+    let e_tod: u64 = s_tod + rem
+    let ov1_lo: u64 = std.num.max(s_tod, VANILLA_WORK_START)
+    let ov1_hi: u64 = std.num.min(e_tod, VANILLA_WORK_END)
+    let part1: u64 = if ov1_hi > ov1_lo { ov1_hi - ov1_lo } else { 0u64 }
+
+    let w2_start: u64 = VANILLA_DAY_TICKS + VANILLA_WORK_START
+    let w2_end: u64 = VANILLA_DAY_TICKS + VANILLA_WORK_END
+    let ov2_lo: u64 = std.num.max(s_tod, w2_start)
+    let ov2_hi: u64 = std.num.min(e_tod, w2_end)
+    let part2: u64 = if ov2_hi > ov2_lo { ov2_hi - ov2_lo } else { 0u64 }
+
+    let total_work: u64 = act_sat_add(work_ticks, part1 + part2)
+    let days_capped: u32 = if full_days > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { full_days.to_u32() }
+    let extra_days: u32 = (if part1 > 0u64 { 1u32 } else { 0u32 }) + (if part2 > 0u64 { 1u32 } else { 0u32 })
+    let workdays: u32 = if days_capped > 0xFFFF_FFFFu32 - extra_days {
+        0xFFFF_FFFFu32
+    } else {
+        days_capped + extra_days
+    }
+    (workdays, total_work)
+}
+
+@derive(Copy, Eq)
+pub struct FarmerCatchupResult {
+    pub restocks_due: u32
+    pub crops_harvested: u64
+    pub bread_crafted: u64
+    pub wheat_remaining: u64
+}
+
+@derive(Copy, Eq)
+pub struct FarmerCatchupReq {
+    pub start_tick: u64
+    pub elapsed_ticks: u64
+    pub random_tick_speed: u32
+    pub mob_griefing: bool
+    pub mature_crops_initial: u32
+    pub patch_crop_count: u32
+    pub growth_p_num: u64
+    pub growth_p_den: u64
+    pub farmer_wheat_in: u64
+    pub harvest_interval_ticks: u32
+    pub is_wheat_patch: bool
+}
+
+/// Models an unloaded `minecraft:farmer` villager working a crop patch over `elapsed_ticks`:
+/// - Respects `mob_griefing` (`false` => 0 harvests, still tracks trade restocks).
+/// - Bounds harvests by daytime work ticks (`work_ticks / harvest_interval_ticks`).
+/// - Models repeated harvest/replant cycles bounded by expected crop maturation rate.
+/// - Crafts wheat (`3 wheat -> 1 bread`) when `is_wheat_patch`.
+@budget(max_heap_allocs: 0)
+pub fn compute_villager_farmer_catchup(
+    mut rng: SplitMix64,
+    req: FarmerCatchupReq,
+) -> FarmerCatchupResult {
+    let (workdays, work_ticks): (u32, u64) = compute_villager_work_ticks(req.start_tick, req.elapsed_ticks)
+    let restocks: u32 = if workdays > 0x7FFF_FFFFu32 { 0xFFFF_FFFFu32 } else { workdays * 2u32 }
+    if !req.mob_griefing || req.patch_crop_count == 0u32 || req.elapsed_ticks == 0u64 {
+        return FarmerCatchupResult {
+            restocks_due: restocks,
+            crops_harvested: 0u64,
+            bread_crafted: 0u64,
+            wheat_remaining: req.farmer_wheat_in,
+        }
+    }
+    let hiv: u64 = if req.harvest_interval_ticks == 0u32 { 80u64 } else { req.harvest_interval_ticks.to_u64() }
+    let max_actions: u64 = work_ticks / hiv
+    if max_actions == 0u64 {
+        return FarmerCatchupResult {
+            restocks_due: restocks,
+            crops_harvested: 0u64,
+            bread_crafted: 0u64,
+            wheat_remaining: req.farmer_wheat_in,
+        }
+    }
+
+    // Total growth stage advances across the whole patch over `elapsed_ticks` (7 stages per crop maturity).
+    let total_rt_draws: u64 = act_sat_mul(
+        act_sat_mul(req.elapsed_ticks, req.random_tick_speed.to_u64()),
+        req.patch_crop_count.to_u64(),
+    )
+    let rt_hits: u64 = sample_binomial(mut rng, total_rt_draws, 1u64, VANILLA_SECTION_VOLUME)
+    let stage_adv: u64 = sample_binomial(mut rng, rt_hits, req.growth_p_num, req.growth_p_den)
+    let newly_matured: u64 = stage_adv / 7u64
+    let available: u64 = act_sat_add(req.mature_crops_initial.to_u64(), newly_matured)
+    let harvested: u64 = std.num.min(max_actions, available)
+
+    if req.is_wheat_patch {
+        let total_wheat: u64 = act_sat_add(req.farmer_wheat_in, harvested)
+        let bread: u64 = total_wheat / 3u64
+        let rem_wheat: u64 = total_wheat % 3u64
+        FarmerCatchupResult {
+            restocks_due: restocks,
+            crops_harvested: harvested,
+            bread_crafted: bread,
+            wheat_remaining: rem_wheat,
+        }
+    } else {
+        FarmerCatchupResult {
+            restocks_due: restocks,
+            crops_harvested: harvested,
+            bread_crafted: 0u64,
+            wheat_remaining: req.farmer_wheat_in,
+        }
+    }
+}
+
+/// Computes harvest item yield for a recognized unloaded passive/observer-piston farm
+/// contraption (`FARM_KIND_*`) over `elapsed_ticks`.
+/// - `plant_count`: number of active growing columns/stems in the farm
+/// - `collection_efficiency_bps`: collection ratio (`10_000` = 100%, e.g. `8_500` = 85% for open cactus)
+@budget(max_heap_allocs: 0)
+pub fn compute_farm_contraption_yield(
+    mut rng: SplitMix64,
+    farm_kind: u8,
+    plant_count: u32,
+    elapsed_ticks: u64,
+    random_tick_speed: u32,
+    collection_efficiency_bps: u32,
+) -> u64 {
+    if plant_count == 0u32 || elapsed_ticks == 0u64 || random_tick_speed == 0u32 || collection_efficiency_bps == 0u32 {
+        return 0u64
+    }
+    let draws: u64 = act_sat_mul(
+        act_sat_mul(elapsed_ticks, random_tick_speed.to_u64()),
+        plant_count.to_u64(),
+    )
+    let rt_hits: u64 = sample_binomial(mut rng, draws, 1u64, VANILLA_SECTION_VOLUME)
+    let raw_yield: u64 = if farm_kind == FARM_KIND_SUGAR_CANE || farm_kind == FARM_KIND_CACTUS {
+        rt_hits / 16u64
+    } else if farm_kind == FARM_KIND_BAMBOO {
+        sample_binomial(mut rng, rt_hits, 1u64, 3u64)
+    } else if farm_kind == FARM_KIND_KELP {
+        sample_binomial(mut rng, rt_hits, 14u64, 100u64)
+    } else if farm_kind == FARM_KIND_MELON_PUMPKIN {
+        // Mature stem on hydrated farmland: ~1/9 per random tick (`pts = 4.0`, `floor(25/4)+1 = 7..9`).
+        sample_binomial(mut rng, rt_hits, 1u64, 8u64)
+    } else {
+        0u64
+    }
+    if collection_efficiency_bps >= SPEED_BPS_ONE {
+        raw_yield
+    } else {
+        let q: u64 = raw_yield / 10_000u64
+        let r: u64 = raw_yield % 10_000u64
+        act_sat_add(
+            act_sat_mul(q, collection_efficiency_bps.to_u64()),
+            (r * collection_efficiency_bps.to_u64()) / 10_000u64,
+        )
+    }
+}
+
+/// Durable chunk last-seen timestamp ledger for `pulse-activity`.
+@derive(Copy, Eq, Hash)
+pub struct ActivityChunkKey {
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+}
+
+pub struct ChunkActivityLedger {
+    pub world_epoch: u64
+    pub last_local_tick: u64
+    pub stamps: Map<ActivityChunkKey, u64>
+    pub keys: Vec<ActivityChunkKey>
+    priv key_idx: Map<ActivityChunkKey, u64>
+    pub dirty: bool
+}
+
+pub fn ChunkActivityLedger.new(world_epoch: u64) -> ChunkActivityLedger {
+    ChunkActivityLedger {
+        world_epoch,
+        last_local_tick: 0u64,
+        stamps: Map.new<ActivityChunkKey, u64>(),
+        keys: Vec.new<ActivityChunkKey>(),
+        key_idx: Map.new<ActivityChunkKey, u64>(),
+        dirty: false,
+    }
+}
+
+pub fn ChunkActivityLedger.reset_epoch(mut l: ChunkActivityLedger, new_epoch: u64) {
+    l.world_epoch = new_epoch
+    l.last_local_tick = 0u64
+    l.stamps.clear()
+    l.keys.clear()
+    l.key_idx.clear()
+    l.dirty = true
+}
+
+pub fn ChunkActivityLedger.record_unload(
+    mut l: ChunkActivityLedger,
+    key: ActivityChunkKey,
+    sim_tick: u64,
+) {
+    if !l.stamps.contains(key) {
+        if l.keys.len() >= ACT_STAMP_MAX_CHUNKS {
+            // Evict entry at index 0 deterministically to keep memory bounded.
+            let old: ActivityChunkKey = l.keys[0u64]
+            let _ = l.stamps.remove(old)
+            let _ = l.key_idx.remove(old)
+            l.keys[0u64] = key
+            l.key_idx.insert(key, 0u64)
+        } else {
+            let idx: u64 = l.keys.len()
+            l.keys.push(key)
+            l.key_idx.insert(key, idx)
+        }
+    }
+    l.stamps.insert(key, sim_tick)
+    l.dirty = true
+}
+
+/// Consumes and returns the elapsed ticks for a reloading chunk (`0` if never recorded or
+/// if `now_sim_tick <= last_tick`), removing the unloaded stamp in O(1).
+pub fn ChunkActivityLedger.take_elapsed_on_load(
+    mut l: ChunkActivityLedger,
+    key: ActivityChunkKey,
+    now_sim_tick: u64,
+) -> u64 {
+    let .Some(prev) = l.stamps.get_view(key) else {
+        return 0u64
+    }
+    let elapsed: u64 = if now_sim_tick > prev { now_sim_tick - prev } else { 0u64 }
+    let _ = l.stamps.remove(key)
+    if l.key_idx.remove(key) is .Some(idx) {
+        let last: u64 = l.keys.len() - 1u64
+        let popped: Option<ActivityChunkKey> = try { l.keys.pop()? }
+        if idx != last {
+            if popped is .Some(moved) {
+                l.keys[idx] = moved
+                l.key_idx.insert(moved, idx)
+            }
+        }
+    }
+    l.dirty = true
+    elapsed
+}
+
+/// Encodes `ChunkActivityLedger` into `PACT` v2 binary format for `Save.save_blob`.
+pub fn encode_activity_ledger(l: ChunkActivityLedger) -> Vec<u8> {
+    let cnt: u64 = std.num.min(l.keys.len(), ACT_STAMP_MAX_CHUNKS)
+    let out: Vec<u8> = Vec.filled<u8>(ACT_STAMP_HDR_BYTES + cnt * ACT_STAMP_REC_BYTES, 0u8)
+    let sl: [u8] = out.view_of_mut()
+    wire.put_u32_le(mut sl, 0u64, ACT_STAMP_MAGIC)
+    wire.put_u16_le(mut sl, 4u64, ACT_STAMP_VERSION)
+    wire.put_u16_le(mut sl, 6u64, 0u16)
+    wire.put_u64_le(mut sl, 8u64, l.world_epoch)
+    wire.put_u64_le(mut sl, 16u64, l.last_local_tick)
+    for i in 0u64..cnt {
+        let k: ActivityChunkKey = l.keys[i]
+        let ts: u64 = match l.stamps.get_view(k) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let off: u64 = ACT_STAMP_HDR_BYTES + i * ACT_STAMP_REC_BYTES
+        wire.put_i32_le(mut sl, off, k.dim)
+        wire.put_i32_le(mut sl, off + 4u64, k.cx)
+        wire.put_i32_le(mut sl, off + 8u64, k.cz)
+        wire.put_u32_le(mut sl, off + 12u64, 0u32)
+        wire.put_u64_le(mut sl, off + 16u64, ts)
+    }
+    out
+}
+
+/// Strictly decodes `PACT` v2 binary bytes into a `ChunkActivityLedger`.
+pub fn decode_activity_ledger(src: [u8]) -> Option<ChunkActivityLedger> {
+    if src.len() < ACT_STAMP_HDR_BYTES {
+        return .None
+    }
+    let body: u64 = src.len() - ACT_STAMP_HDR_BYTES
+    if (body % ACT_STAMP_REC_BYTES) != 0u64 {
+        return .None
+    }
+    if wire.get_u32_le(src, 0u64) != ACT_STAMP_MAGIC || wire.get_u16_le(src, 4u64) != ACT_STAMP_VERSION {
+        return .None
+    }
+    let cnt: u64 = body / ACT_STAMP_REC_BYTES
+    if cnt > ACT_STAMP_MAX_CHUNKS {
+        return .None
+    }
+    let ep: u64 = wire.get_u64_le(src, 8u64)
+    let lt: u64 = wire.get_u64_le(src, 16u64)
+    let out: ChunkActivityLedger = ChunkActivityLedger.new(ep)
+    out.last_local_tick = lt
+    for i in 0u64..cnt {
+        let off: u64 = ACT_STAMP_HDR_BYTES + i * ACT_STAMP_REC_BYTES
+        let k: ActivityChunkKey = ActivityChunkKey {
+            dim: wire.get_i32_le(src, off),
+            cx: wire.get_i32_le(src, off + 4u64),
+            cz: wire.get_i32_le(src, off + 8u64),
+        }
+        let ts: u64 = wire.get_u64_le(src, off + 16u64)
+        out.record_unload(k, ts)
+    }
+    out.dirty = false
+    .Some(move out)
+}

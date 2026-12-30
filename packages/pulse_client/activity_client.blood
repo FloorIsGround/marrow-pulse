@@ -1,0 +1,172 @@
+namespace pulse_client
+
+// Zero-dependency integration shim for `pulse-activity` (`pulse.activity.v1`).
+//
+// Lets third-party crop, tree, and random-tick mods adopt unloaded world-tick catch-up
+// in 1–3 lines during `on_init` (no chunk hooks, no save blobs, no PRNG boilerplate):
+//
+//   let act = pulse_client.ActivityClient.new()
+//   let _ = act.register_crop("farmersdelight:tomatoes", pulse_client.CropRegSpec.vanilla_crop(3u16))
+//   let _ = act.register_rt_block("immersive:hemp", 16u16)
+
+pub const ACTIVITY_SERVICE_V1: str = "pulse.activity.v1"
+pub const ACT_PROTO_VERSION: u16 = 1u16
+pub const ACT_OP_PING: u16 = 1u16
+pub const ACT_OP_REGISTER_CROP: u16 = 2u16
+pub const ACT_OP_REGISTER_RT_BLOCK: u16 = 3u16
+
+@derive(Copy, Eq)
+pub struct CropRegSpec {
+    pub max_age: u16
+    pub p_num: u32
+    pub p_den: u32
+    pub min_light: u8
+    pub needs_farmland: bool
+}
+
+/// Vanilla-like farmland crop defaults (`p = 1/4`, `min_light = 9`, `needs_farmland = true`).
+pub fn CropRegSpec.vanilla_crop(max_age: u16) -> CropRegSpec {
+    CropRegSpec {
+        max_age,
+        p_num: 1u32,
+        p_den: 4u32,
+        min_light: 9u8,
+        needs_farmland: true,
+    }
+}
+
+/// Light-independent crop defaults (e.g. Nether/cave crops, `needs_farmland = false`).
+pub fn CropRegSpec.simple_crop(max_age: u16, p_num: u32, p_den: u32, min_light: u8) -> CropRegSpec {
+    CropRegSpec {
+        max_age,
+        p_num,
+        p_den,
+        min_light,
+        needs_farmland: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ActivityHostStatus {
+    pub flags: u32
+    pub speed_bps: u32
+    pub registered_count: u32
+}
+
+@derive(Copy, Eq)
+pub struct ActivityClient {
+    pub probed: bool
+    pub available: bool
+    pub svc_hash: u64
+}
+
+pub fn ActivityClient.new() -> ActivityClient {
+    ActivityClient {
+        probed: false,
+        available: false,
+        svc_hash: 0u64,
+    }
+}
+
+pub fn ActivityClient.probe_activity_host(mut c: ActivityClient) -> bool needs { marrow.Core } {
+    if c.probed {
+        return c.available
+    }
+    c.probed = true
+    let h: u64 = marrow.service_hash(ACTIVITY_SERVICE_V1)
+    if marrow.Core.service_exists(h) {
+        c.svc_hash = h
+        c.available = true
+        return true
+    }
+    false
+}
+
+pub fn encode_register_crop_req(block_hash: u64, spec: CropRegSpec) -> [u8; 24] {
+    let req: [u8; 24] = [0u8; 24]
+    wire.put_u16_le(mut req, 0u64, ACT_PROTO_VERSION)
+    wire.put_u16_le(mut req, 2u64, if spec.needs_farmland { 1u16 } else { 0u16 })
+    wire.put_u64_le(mut req, 4u64, block_hash)
+    wire.put_u16_le(mut req, 12u64, spec.max_age)
+    req[14u64] = spec.min_light
+    req[15u64] = 0u8
+    wire.put_u32_le(mut req, 16u64, spec.p_num)
+    wire.put_u32_le(mut req, 20u64, spec.p_den)
+    req
+}
+
+pub fn encode_register_rt_block_req(block_hash: u64, max_ticks_per_reload: u16) -> [u8; 16] {
+    let req: [u8; 16] = [0u8; 16]
+    wire.put_u16_le(mut req, 0u64, ACT_PROTO_VERSION)
+    wire.put_u16_le(mut req, 2u64, max_ticks_per_reload)
+    wire.put_u64_le(mut req, 4u64, block_hash)
+    wire.put_u32_le(mut req, 12u64, 0u32)
+    req
+}
+
+pub fn ActivityClient.ping(mut c: ActivityClient) -> Option<ActivityHostStatus> needs { marrow.Core } {
+    if !c.probe_activity_host() {
+        return .None
+    }
+    let req: [u8; 4] = [0u8; 4]
+    wire.put_u16_le(mut req, 0u64, ACT_PROTO_VERSION)
+    wire.put_u16_le(mut req, 2u64, 0u16)
+    let resp: [u8; 16] = [0u8; 16]
+    let n: i64 = marrow.Core.service_call(c.svc_hash, ACT_OP_PING, req, mut resp)
+    if n < 16i64 || wire.get_u16_le(resp, 0u64) != ACT_PROTO_VERSION || wire.get_u16_le(resp, 2u64) != 0u16 {
+        return .None
+    }
+    .Some(ActivityHostStatus {
+        flags: wire.get_u32_le(resp, 4u64),
+        speed_bps: wire.get_u32_le(resp, 8u64),
+        registered_count: wire.get_u32_le(resp, 12u64),
+    })
+}
+
+/// Registers a modded `age`-based crop with `pulse-activity` by string block ID (e.g. `"mymod:tomatoes"`).
+pub fn ActivityClient.register_crop(
+    mut c: ActivityClient,
+    block_id: view str,
+    spec: CropRegSpec,
+) -> bool needs { marrow.Core } {
+    c.register_crop_hash(prim.id_hash_full(block_id), spec)
+}
+
+/// Registers a modded `age`-based crop with `pulse-activity` in one call.
+pub fn ActivityClient.register_crop_hash(
+    mut c: ActivityClient,
+    block_hash: u64,
+    spec: CropRegSpec,
+) -> bool needs { marrow.Core } {
+    if !c.probe_activity_host() {
+        return false
+    }
+    let req: [u8; 24] = encode_register_crop_req(block_hash, spec)
+    let resp: [u8; 4] = [0u8; 4]
+    let n: i64 = marrow.Core.service_call(c.svc_hash, ACT_OP_REGISTER_CROP, req, mut resp)
+    n >= 4i64 && wire.get_u16_le(resp, 0u64) == ACT_PROTO_VERSION && wire.get_u16_le(resp, 2u64) == 0u16
+}
+
+/// Registers a modded random-tick block with `pulse-activity` by string block ID (e.g. `"mymod:hemp"`).
+pub fn ActivityClient.register_rt_block(
+    mut c: ActivityClient,
+    block_id: view str,
+    max_ticks_per_reload: u16,
+) -> bool needs { marrow.Core } {
+    c.register_rt_block_hash(prim.id_hash_full(block_id), max_ticks_per_reload)
+}
+
+/// Registers a modded random-tick block with `pulse-activity` (`WorldWrite.random_tick_block` dispatch on reload).
+pub fn ActivityClient.register_rt_block_hash(
+    mut c: ActivityClient,
+    block_hash: u64,
+    max_ticks_per_reload: u16,
+) -> bool needs { marrow.Core } {
+    if !c.probe_activity_host() {
+        return false
+    }
+    let req: [u8; 16] = encode_register_rt_block_req(block_hash, max_ticks_per_reload)
+    let resp: [u8; 4] = [0u8; 4]
+    let n: i64 = marrow.Core.service_call(c.svc_hash, ACT_OP_REGISTER_RT_BLOCK, req, mut resp)
+    n >= 4i64 && wire.get_u16_le(resp, 0u64) == ACT_PROTO_VERSION && wire.get_u16_le(resp, 2u64) == 0u16
+}

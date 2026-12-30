@@ -1,0 +1,159 @@
+namespace pulse_activity
+
+test "pulse_activity_config_classifier_queue_and_commands" {
+    let cfg: ActivityConfig = ActivityConfig.default()
+    let reg: ActivityRegistry = ActivityRegistry.new()
+    let h_wheat: u64 = prim.id_hash_full("minecraft:wheat")
+    let h_cane: u64 = prim.id_hash_full("minecraft:sugar_cane")
+    let h_oak: u64 = prim.id_hash_full("minecraft:oak_sapling")
+    let h_cop: u64 = prim.id_hash_full("minecraft:copper_block")
+
+    assert classify_activity_block(h_wheat, cfg, reg).crop_kind == pulse_core.ACT_CROP_STANDARD
+    assert classify_activity_block(h_cane, cfg, reg).crop_kind == pulse_core.ACT_CROP_SUGAR_CANE
+    assert classify_activity_block(h_oak, cfg, reg).crop_kind == pulse_core.ACT_CROP_SAPLING
+    assert classify_activity_block(h_cop, cfg, reg).crop_kind == pulse_core.ACT_CROP_COPPER
+    assert copper_target_name(h_cop, 2u32) == .Some("minecraft:weathered_copper")
+
+    // Blacklist suppresses classification and round-trips through binary config codec.
+    assert cfg.add_blacklist(h_wheat)
+    assert classify_activity_block(h_wheat, cfg, reg).crop_kind == pulse_core.ACT_CROP_NONE
+    cfg.speed_bps = 5_000u32
+    cfg.max_catchup_ticks = 48_000u64
+    let enc: Vec<u8> = encode_activity_config(cfg)
+    let dec: ActivityConfig = decode_activity_config(enc.view_of()).get()?
+    assert dec.speed_bps == 5_000u32 && dec.max_catchup_ticks == 48_000u64
+    assert classify_activity_block(h_wheat, dec, reg).crop_kind == pulse_core.ACT_CROP_NONE
+    assert dec.remove_blacklist(h_wheat)
+    assert classify_activity_block(h_wheat, dec, reg).crop_kind == pulse_core.ACT_CROP_STANDARD
+
+    // Queue merges duplicate chunk reloads cleanly and respects `max_catchup_ticks`.
+    let q: ActivityQueue = ActivityQueue.new()
+    let ck: pulse_core.ActivityChunkKey = pulse_core.ActivityChunkKey { dim: 0i32, cx: 4i32, cz: -2i32 }
+    q.enqueue(PendingChunkJob { key: ck, start_tick: 100u64, end_tick: 1_100u64, elapsed_ticks: 1_000u64 }, 2_000u64)
+    q.enqueue(PendingChunkJob { key: ck, start_tick: 1_100u64, end_tick: 2_600u64, elapsed_ticks: 1_500u64 }, 2_000u64)
+    assert q.pending_count() == 1u64
+    let j: PendingChunkJob = q.pop_next().get()?
+    assert j.elapsed_ticks == 2_000u64 && j.end_tick == 2_600u64
+    assert q.pending_count() == 0u64
+
+    // Service registration (`pulse.activity.v1`): 1-line modded crop & random-tick block opt-in!
+    let st: ActivityState = ActivityState.new()
+    let reg_crop_req: [u8; 24] = [0u8; 24]
+    wire.put_u16_le(mut reg_crop_req, 0u64, ACT_SVC_PROTO_VERSION)
+    wire.put_u16_le(mut reg_crop_req, 2u64, 1u16) // needs_farmland
+    wire.put_u64_le(mut reg_crop_req, 4u64, prim.id_hash_full("farmersdelight:tomatoes"))
+    wire.put_u16_le(mut reg_crop_req, 12u64, 3u16)
+    reg_crop_req[14u64] = 9u8
+    wire.put_u32_le(mut reg_crop_req, 16u64, 1u32)
+    wire.put_u32_le(mut reg_crop_req, 20u64, 5u32)
+    let r_crop: Vec<u8> = handle_activity_service_call(mut st, ACT_SVC_OP_REGISTER_CROP, reg_crop_req)
+    assert wire.get_u16_le(r_crop.view_of(), 2u64) == ACT_SVC_STATUS_OK
+
+    let reg_rt_req: [u8; 16] = [0u8; 16]
+    wire.put_u16_le(mut reg_rt_req, 0u64, ACT_SVC_PROTO_VERSION)
+    wire.put_u16_le(mut reg_rt_req, 2u64, 12u16)
+    wire.put_u64_le(mut reg_rt_req, 4u64, prim.id_hash_full("immersive:hemp"))
+    let r_rt: Vec<u8> = handle_activity_service_call(mut st, ACT_SVC_OP_REGISTER_RT_BLOCK, reg_rt_req)
+    assert wire.get_u16_le(r_rt.view_of(), 2u64) == ACT_SVC_STATUS_OK
+    assert classify_activity_block(prim.id_hash_full("immersive:hemp"), st.cfg, st.reg).crop_kind == pulse_core.ACT_CROP_MODDED_RT
+
+    let ping_req: [u8; 4] = [0u8; 4]
+    wire.put_u16_le(mut ping_req, 0u64, ACT_SVC_PROTO_VERSION)
+    let r_ping: Vec<u8> = handle_activity_service_call(mut st, ACT_SVC_OP_PING, ping_req)
+    assert wire.get_u16_le(r_ping.view_of(), 2u64) == ACT_SVC_STATUS_OK && wire.get_u32_le(r_ping.view_of(), 12u64) == 2u32
+
+    // Command dispatch checks permission and mutates config cleanly.
+    let _ = dispatch_activity_command(mut st, 2u8, ["pulseact", "speed", "7500"])
+    assert st.cfg.speed_bps == 7_500u32
+    let _ = dispatch_activity_command(mut st, 2u8, ["pulseact", "toggle", "copper"])
+    assert !st.cfg.is_enabled(ACT_FLAG_COPPER)
+    let _ = dispatch_activity_command(mut st, 2u8, ["pulseact", "blacklist", "add", "minecraft:wheat"])
+    assert classify_activity_block(h_wheat, st.cfg, st.reg).crop_kind == pulse_core.ACT_CROP_NONE
+}
+
+test "pulse_activity_simhost_unload_reload_animal_aging_and_freeze" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    // Register a loaded chunk at (0, 0) with a baby cow (-24000) and a cow on breeding cooldown (+6000).
+    let baby_id: ai.EntityId = marrow.sim_add_entity(
+        s, "minecraft:cow", 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 4.0f64 }, 0.45f32, 1.4f32, 10.0f32,
+    )
+    let breed_id: ai.EntityId = marrow.sim_add_entity(
+        s, "minecraft:cow", 0i32, marrow.Vec3d { x: 8.0f64, y: 64.0f64, z: 8.0f64 }, 0.45f32, 1.4f32, 10.0f32,
+    )
+    let d_baby: marrow.EntityDetails = marrow.entity_details_empty()
+    d_baby.flags = marrow.ED_FLAG_AGEABLE | marrow.ED_FLAG_BABY
+    d_baby.age = -24_000i32
+    marrow.sim_set_entity_details(s, baby_id, .Some(d_baby))
+    marrow.sim_set_entity_age_ticks(s, baby_id, -24_000i32)
+
+    let d_breed: marrow.EntityDetails = marrow.entity_details_empty()
+    d_breed.flags = marrow.ED_FLAG_AGEABLE
+    d_breed.age = 6_000i32
+    marrow.sim_set_entity_details(s, breed_id, .Some(d_breed))
+    marrow.sim_set_entity_age_ticks(s, breed_id, 6_000i32)
+    marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+
+        // Mod registration during `on_init` MUST survive `on_world_load()` intact!
+        let reg_req: [u8; 24] = [0u8; 24]
+        wire.put_u16_le(mut reg_req, 0u64, ACT_SVC_PROTO_VERSION)
+        wire.put_u16_le(mut reg_req, 2u64, 1u16)
+        wire.put_u64_le(mut reg_req, 4u64, prim.id_hash_full("farmersdelight:tomatoes"))
+        wire.put_u16_le(mut reg_req, 12u64, 3u16)
+        reg_req[14u64] = 9u8
+        wire.put_u32_le(mut reg_req, 16u64, 1u32)
+        wire.put_u32_le(mut reg_req, 20u64, 4u32)
+        let r_reg: Vec<u8> = on_service_call(0u32, 0u64, marrow.service_hash("pulse.activity.v1"), ACT_SVC_OP_REGISTER_CROP, reg_req)
+        assert wire.get_u16_le(r_reg.view_of(), 2u64) == ACT_SVC_STATUS_OK
+
+        on_world_load()
+
+        let ping_req: [u8; 4] = [0u8; 4]
+        wire.put_u16_le(mut ping_req, 0u64, ACT_SVC_PROTO_VERSION)
+        let r_ping: Vec<u8> = on_service_call(0u32, 0u64, marrow.service_hash("pulse.activity.v1"), ACT_SVC_OP_PING, ping_req)
+        assert wire.get_u32_le(r_ping.view_of(), 12u64) == 1u32
+
+        on_server_tick() // tick 1
+
+        // Unload chunk (0, 0) at sim_tick = 1.
+        record_chunk_unload_at(0i32, 0i32, 0i32)
+
+        // Advance 10,000 running ticks while chunk is unloaded, plus 5,000 FROZEN ticks (must not count!).
+        for _ in 0u64..10_000u64 {
+            on_server_tick()
+        }
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: false,
+            frozen: true,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        for _ in 0u64..5_000u64 {
+            on_server_tick()
+        }
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: true,
+            frozen: false,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+
+        // Reload chunk (0, 0) and run 1 server tick to drain the budgeted catch-up queue!
+        record_chunk_load_at(0i32, 0i32, 0i32)
+        on_server_tick()
+
+        // Baby cow advanced by EXACTLY 10,000 ticks (-24000 -> -14000, frozen ticks ignored!);
+        // Breeding cow cooldown drained to 0 (6000 -> 0)!
+        assert marrow.WorldRead.entity_details(baby_id).get()?.age == -14_000i32
+        assert marrow.WorldRead.entity_details(breed_id).get()?.age == 0i32
+
+        on_world_save()
+        on_shutdown()
+    }
+}

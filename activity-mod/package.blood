@@ -1,0 +1,11 @@
+Package {
+    name: "pulse_activity"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "ai", caps: [] },
+        Dep { name: "marrow", caps: [] },
+    ]
+}

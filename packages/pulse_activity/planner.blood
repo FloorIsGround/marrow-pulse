@@ -1,0 +1,553 @@
+namespace pulse_activity
+
+// Pure-Blood configuration, vanilla/modded block classification, oxidation lookup,
+// and budgeted chunk catch-up queue for `pulse-activity`.
+
+pub const ACT_CFG_MAGIC: u32 = 0x4643_4150u32 // "PACF" LE
+pub const ACT_CFG_VERSION: u16 = 1u16
+pub const ACT_CFG_HDR_BYTES: u64 = 36u64
+pub const ACT_CFG_MAX_LIST: u64 = 2_048u64
+
+pub const ACT_FLAG_ENABLED: u32 = 1u32 << 0u32
+pub const ACT_FLAG_CROPS: u32 = 1u32 << 1u32
+pub const ACT_FLAG_TALL_PLANTS: u32 = 1u32 << 2u32
+pub const ACT_FLAG_SAPLINGS: u32 = 1u32 << 3u32
+pub const ACT_FLAG_COPPER: u32 = 1u32 << 4u32
+pub const ACT_FLAG_ANIMALS: u32 = 1u32 << 5u32
+pub const ACT_FLAG_VILLAGERS: u32 = 1u32 << 6u32
+pub const ACT_FLAG_FARMS: u32 = 1u32 << 7u32
+pub const ACT_FLAG_MODDED_RT: u32 = 1u32 << 8u32
+pub const ACT_FLAG_ALL_DEFAULT: u32 = ACT_FLAG_ENABLED
+    | ACT_FLAG_CROPS
+    | ACT_FLAG_TALL_PLANTS
+    | ACT_FLAG_SAPLINGS
+    | ACT_FLAG_COPPER
+    | ACT_FLAG_ANIMALS
+    | ACT_FLAG_VILLAGERS
+    | ACT_FLAG_FARMS
+    | ACT_FLAG_MODDED_RT
+
+pub const ACT_SVC_PROTO_VERSION: u16 = 1u16
+pub const ACT_SVC_OP_PING: u16 = 1u16
+pub const ACT_SVC_OP_REGISTER_CROP: u16 = 2u16
+pub const ACT_SVC_OP_REGISTER_RT_BLOCK: u16 = 3u16
+pub const ACT_SVC_STATUS_OK: u16 = 0u16
+pub const ACT_SVC_STATUS_BAD_VERSION: u16 = 1u16
+pub const ACT_SVC_STATUS_BAD_LENGTH: u16 = 2u16
+pub const ACT_SVC_STATUS_UNKNOWN_OP: u16 = 3u16
+pub const ACT_SVC_STATUS_BAD_DATA: u16 = 4u16
+
+/// Custom modded crop registered by another mod over `pulse.activity.v1` (`OP_ACT_REGISTER_CROP`).
+@derive(Copy, Eq)
+pub struct RegisteredCropSpec {
+    pub block_hash: u64
+    pub max_age: u32
+    pub p_num: u64
+    pub p_den: u64
+    pub min_light: u8
+    pub needs_farmland: bool
+}
+
+/// Custom modded random-tick block registered over `pulse.activity.v1` (`OP_ACT_REGISTER_RT_BLOCK`).
+@derive(Copy, Eq)
+pub struct RegisteredRtSpec {
+    pub block_hash: u64
+    pub max_ticks_per_reload: u32
+}
+
+/// Process-lifetime mod registration table populated by third-party mods via `pulse.activity.v1`
+/// during `on_init`. Kept separate from `ActivityConfig` so `on_world_load` never wipes mod
+/// registrations and world saves never leak mod registrations across worlds.
+pub struct ActivityRegistry {
+    pub crops: Map<u64, RegisteredCropSpec>
+    pub rt_blocks: Map<u64, RegisteredRtSpec>
+}
+
+pub fn ActivityRegistry.new() -> ActivityRegistry {
+    ActivityRegistry {
+        crops: Map.new<u64, RegisteredCropSpec>(),
+        rt_blocks: Map.new<u64, RegisteredRtSpec>(),
+    }
+}
+
+pub fn ActivityRegistry.total_count(r: ActivityRegistry) -> u64 {
+    r.crops.len() + r.rt_blocks.len()
+}
+
+pub fn ActivityRegistry.register_crop(mut r: ActivityRegistry, spec: RegisteredCropSpec) -> bool {
+    if spec.block_hash == 0u64 || spec.max_age == 0u32 || spec.max_age > 25u32 || spec.p_den == 0u64 || spec.p_num == 0u64 {
+        return false
+    }
+    if !r.crops.contains(spec.block_hash) && r.crops.len() >= ACT_CFG_MAX_LIST {
+        return false
+    }
+    r.crops.insert(spec.block_hash, spec)
+    true
+}
+
+pub fn ActivityRegistry.register_rt_block(mut r: ActivityRegistry, spec: RegisteredRtSpec) -> bool {
+    if spec.block_hash == 0u64 {
+        return false
+    }
+    if !r.rt_blocks.contains(spec.block_hash) && r.rt_blocks.len() >= ACT_CFG_MAX_LIST {
+        return false
+    }
+    let cap: u32 = if spec.max_ticks_per_reload == 0u32 { 16u32 } else { std.num.min(spec.max_ticks_per_reload, 64u32) }
+    r.rt_blocks.insert(spec.block_hash, RegisteredRtSpec { block_hash: spec.block_hash, max_ticks_per_reload: cap })
+    true
+}
+
+pub struct ActivityConfig {
+    pub flags: u32
+    pub speed_bps: u32
+    pub max_catchup_ticks: u64
+    pub chunks_per_tick: u32
+    pub max_rt_blocks_per_tick: u32
+    pub max_sapling_grows_per_chunk: u32
+    pub blacklist: Map<u64, bool>
+    pub blacklist_keys: Vec<u64>
+    pub modded_rt_allowlist: Map<u64, bool>
+    pub modded_rt_keys: Vec<u64>
+}
+
+pub fn ActivityConfig.default() -> ActivityConfig {
+    ActivityConfig {
+        flags: ACT_FLAG_ALL_DEFAULT,
+        speed_bps: pulse_core.SPEED_BPS_ONE,
+        max_catchup_ticks: 0u64, // uncapped by default
+        chunks_per_tick: 2u32,
+        max_rt_blocks_per_tick: 64u32,
+        max_sapling_grows_per_chunk: 16u32,
+        blacklist: Map.new<u64, bool>(),
+        blacklist_keys: Vec.new<u64>(),
+        modded_rt_allowlist: Map.new<u64, bool>(),
+        modded_rt_keys: Vec.new<u64>(),
+    }
+}
+
+pub fn ActivityConfig.is_enabled(c: ActivityConfig, bit: u32) -> bool {
+    (c.flags & ACT_FLAG_ENABLED) != 0u32 && (c.flags & bit) != 0u32
+}
+
+pub fn ActivityConfig.add_blacklist(mut c: ActivityConfig, block_hash: u64) -> bool {
+    if block_hash == 0u64 || c.blacklist.contains(block_hash) || c.blacklist_keys.len() >= ACT_CFG_MAX_LIST {
+        return false
+    }
+    c.blacklist.insert(block_hash, true)
+    c.blacklist_keys.push(block_hash)
+    true
+}
+
+pub fn ActivityConfig.remove_blacklist(mut c: ActivityConfig, block_hash: u64) -> bool {
+    if c.blacklist.remove(block_hash) is .None {
+        return false
+    }
+    let idx_opt: Option<u64> = for i in 0u64..c.blacklist_keys.len() {
+        if c.blacklist_keys[i] == block_hash { break .Some(i) }
+    } else {
+        .None
+    }
+    if idx_opt is .Some(idx) {
+        let last: u64 = c.blacklist_keys.len() - 1u64
+        let popped: Option<u64> = try { c.blacklist_keys.pop()? }
+        if idx != last {
+            if popped is .Some(moved) {
+                c.blacklist_keys[idx] = moved
+            }
+        }
+    }
+    true
+}
+
+pub fn encode_activity_config(c: ActivityConfig) -> Vec<u8> {
+    let nb: u64 = std.num.min(c.blacklist_keys.len(), ACT_CFG_MAX_LIST)
+    let nm: u64 = std.num.min(c.modded_rt_keys.len(), ACT_CFG_MAX_LIST)
+    let total: u64 = ACT_CFG_HDR_BYTES + (nb + nm) * 8u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let s: [u8] = out.view_of_mut()
+    wire.put_u32_le(mut s, 0u64, ACT_CFG_MAGIC)
+    wire.put_u16_le(mut s, 4u64, ACT_CFG_VERSION)
+    wire.put_u16_le(mut s, 6u64, nb.to_u16())
+    wire.put_u32_le(mut s, 8u64, c.flags)
+    wire.put_u32_le(mut s, 12u64, c.speed_bps)
+    wire.put_u64_le(mut s, 16u64, c.max_catchup_ticks)
+    wire.put_u32_le(mut s, 24u64, c.chunks_per_tick)
+    wire.put_u32_le(mut s, 28u64, c.max_rt_blocks_per_tick)
+    wire.put_u16_le(mut s, 32u64, c.max_sapling_grows_per_chunk.to_u16())
+    wire.put_u16_le(mut s, 34u64, nm.to_u16())
+    let pos: u64 = ACT_CFG_HDR_BYTES
+    for i in 0u64..nb {
+        wire.put_u64_le(mut s, pos, c.blacklist_keys[i])
+        pos += 8u64
+    }
+    for i in 0u64..nm {
+        wire.put_u64_le(mut s, pos, c.modded_rt_keys[i])
+        pos += 8u64
+    }
+    out
+}
+
+pub fn decode_activity_config(src: [u8]) -> Option<ActivityConfig> {
+    if src.len() < ACT_CFG_HDR_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(src, 0u64) != ACT_CFG_MAGIC || wire.get_u16_le(src, 4u64) != ACT_CFG_VERSION {
+        return .None
+    }
+    let nb: u64 = wire.get_u16_le(src, 6u64).to_u64()
+    let nm: u64 = wire.get_u16_le(src, 34u64).to_u64()
+    if nb > ACT_CFG_MAX_LIST || nm > ACT_CFG_MAX_LIST {
+        return .None
+    }
+    if src.len() != ACT_CFG_HDR_BYTES + (nb + nm) * 8u64 {
+        return .None
+    }
+    let c: ActivityConfig = ActivityConfig.default()
+    c.flags = wire.get_u32_le(src, 8u64)
+    c.speed_bps = wire.get_u32_le(src, 12u64)
+    c.max_catchup_ticks = wire.get_u64_le(src, 16u64)
+    let cpt: u32 = wire.get_u32_le(src, 24u64)
+    c.chunks_per_tick = if cpt == 0u32 { 1u32 } else { cpt }
+    let rtp: u32 = wire.get_u32_le(src, 28u64)
+    c.max_rt_blocks_per_tick = if rtp == 0u32 { 16u32 } else { rtp }
+    c.max_sapling_grows_per_chunk = wire.get_u16_le(src, 32u64).to_u32()
+    let pos: u64 = ACT_CFG_HDR_BYTES
+    for _ in 0u64..nb {
+        let h: u64 = wire.get_u64_le(src, pos)
+        pos += 8u64
+        let _ = c.add_blacklist(h)
+    }
+    for _ in 0u64..nm {
+        let h: u64 = wire.get_u64_le(src, pos)
+        pos += 8u64
+        if h != 0u64 && !c.modded_rt_allowlist.contains(h) {
+            c.modded_rt_allowlist.insert(h, true)
+            c.modded_rt_keys.push(h)
+        }
+    }
+    .Some(move c)
+}
+
+/// Classification result for one block ID hash.
+@derive(Copy, Eq)
+pub struct BlockActivityClass {
+    pub crop_kind: u8
+    pub max_age: u32
+}
+
+/// Classifies a block ID hash into its Pulse Activity catch-up category.
+/// Returns `(ACT_CROP_NONE, 0)` when blacklisted, disabled, or non-growable.
+pub fn classify_activity_block(block_hash: u64, cfg: ActivityConfig, reg: ActivityRegistry) -> BlockActivityClass {
+    if block_hash == 0u64 || cfg.blacklist.contains(block_hash) {
+        return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_NONE, max_age: 0u32 }
+    }
+    if cfg.is_enabled(ACT_FLAG_CROPS) {
+        if block_hash == prim.id_hash_full("minecraft:wheat")
+            || block_hash == prim.id_hash_full("minecraft:carrots")
+            || block_hash == prim.id_hash_full("minecraft:potatoes")
+        {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_STANDARD, max_age: 7u32 }
+        }
+        if block_hash == prim.id_hash_full("minecraft:beetroots") {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_BEETROOT, max_age: 3u32 }
+        }
+        if block_hash == prim.id_hash_full("minecraft:nether_wart") {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_NETHER_WART, max_age: 3u32 }
+        }
+        if block_hash == prim.id_hash_full("minecraft:cocoa") {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_COCOA, max_age: 2u32 }
+        }
+        if block_hash == prim.id_hash_full("minecraft:sweet_berry_bush") {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_SWEET_BERRY, max_age: 3u32 }
+        }
+        if block_hash == prim.id_hash_full("minecraft:torchflower_crop") {
+            // Stage 0 -> 1 (`age=1`) -> 2 (`minecraft:torchflower` mature flower block).
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_TORCHFLOWER, max_age: 2u32 }
+        }
+        if block_hash == prim.id_hash_full("minecraft:pitcher_crop") {
+            // Cap conservatively at age 2 so single-block lower pitcher crops never create
+            // a headless 2-block-tall `half=upper` mismatch without upper-half placement.
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_PITCHER, max_age: 2u32 }
+        }
+    }
+    if cfg.is_enabled(ACT_FLAG_TALL_PLANTS) {
+        if block_hash == prim.id_hash_full("minecraft:sugar_cane") {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_SUGAR_CANE, max_age: 15u32 }
+        }
+        if block_hash == prim.id_hash_full("minecraft:cactus") {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_CACTUS, max_age: 15u32 }
+        }
+        if block_hash == prim.id_hash_full("minecraft:bamboo") {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_BAMBOO, max_age: 1u32 }
+        }
+        if block_hash == prim.id_hash_full("minecraft:kelp") {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_KELP, max_age: 25u32 }
+        }
+    }
+    if cfg.is_enabled(ACT_FLAG_SAPLINGS) {
+        if block_hash == prim.id_hash_full("minecraft:oak_sapling")
+            || block_hash == prim.id_hash_full("minecraft:spruce_sapling")
+            || block_hash == prim.id_hash_full("minecraft:birch_sapling")
+            || block_hash == prim.id_hash_full("minecraft:jungle_sapling")
+            || block_hash == prim.id_hash_full("minecraft:acacia_sapling")
+            || block_hash == prim.id_hash_full("minecraft:dark_oak_sapling")
+            || block_hash == prim.id_hash_full("minecraft:cherry_sapling")
+            || block_hash == prim.id_hash_full("minecraft:pale_oak_sapling")
+            || block_hash == prim.id_hash_full("minecraft:mangrove_propagule")
+        {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_SAPLING, max_age: 1u32 }
+        }
+    }
+    if cfg.is_enabled(ACT_FLAG_COPPER) {
+        if copper_stage_of(block_hash) is .Some(_) {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_COPPER, max_age: 3u32 }
+        }
+    }
+    if cfg.is_enabled(ACT_FLAG_CROPS) {
+        if reg.crops.get_view(block_hash) is .Some(rc) {
+            return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_STANDARD, max_age: rc.max_age }
+        }
+    }
+    if cfg.is_enabled(ACT_FLAG_MODDED_RT)
+        && (cfg.modded_rt_allowlist.contains(block_hash) || reg.rt_blocks.contains(block_hash))
+    {
+        return BlockActivityClass { crop_kind: pulse_core.ACT_CROP_MODDED_RT, max_age: 0u32 }
+    }
+    BlockActivityClass { crop_kind: pulse_core.ACT_CROP_NONE, max_age: 0u32 }
+}
+
+/// Returns current oxidation stage (`0=unaffected, 1=exposed, 2=weathered`) for oxidizing
+/// vanilla copper block families (waxed & already-oxidized blocks return `.None`).
+pub fn copper_stage_of(block_hash: u64) -> Option<u32> {
+    if block_hash == prim.id_hash_full("minecraft:copper_block")
+        || block_hash == prim.id_hash_full("minecraft:cut_copper")
+        || block_hash == prim.id_hash_full("minecraft:chiseled_copper")
+        || block_hash == prim.id_hash_full("minecraft:copper_grate")
+    {
+        return .Some(0u32)
+    }
+    if block_hash == prim.id_hash_full("minecraft:exposed_copper")
+        || block_hash == prim.id_hash_full("minecraft:exposed_cut_copper")
+        || block_hash == prim.id_hash_full("minecraft:exposed_chiseled_copper")
+        || block_hash == prim.id_hash_full("minecraft:exposed_copper_grate")
+    {
+        return .Some(1u32)
+    }
+    if block_hash == prim.id_hash_full("minecraft:weathered_copper")
+        || block_hash == prim.id_hash_full("minecraft:weathered_cut_copper")
+        || block_hash == prim.id_hash_full("minecraft:weathered_chiseled_copper")
+        || block_hash == prim.id_hash_full("minecraft:weathered_copper_grate")
+    {
+        return .Some(2u32)
+    }
+    .None
+}
+
+/// Maps an oxidizing copper block hash + target stage (`1..=3`) to its canonical Minecraft block ID.
+pub fn copper_target_name(block_hash: u64, target_stage: u32) -> Option<str> {
+    if target_stage == 0u32 || target_stage > 3u32 {
+        return .None
+    }
+    if block_hash == prim.id_hash_full("minecraft:copper_block")
+        || block_hash == prim.id_hash_full("minecraft:exposed_copper")
+        || block_hash == prim.id_hash_full("minecraft:weathered_copper")
+    {
+        if target_stage == 1u32 { return .Some("minecraft:exposed_copper") }
+        if target_stage == 2u32 { return .Some("minecraft:weathered_copper") }
+        return .Some("minecraft:oxidized_copper")
+    }
+    if block_hash == prim.id_hash_full("minecraft:cut_copper")
+        || block_hash == prim.id_hash_full("minecraft:exposed_cut_copper")
+        || block_hash == prim.id_hash_full("minecraft:weathered_cut_copper")
+    {
+        if target_stage == 1u32 { return .Some("minecraft:exposed_cut_copper") }
+        if target_stage == 2u32 { return .Some("minecraft:weathered_cut_copper") }
+        return .Some("minecraft:oxidized_cut_copper")
+    }
+    if block_hash == prim.id_hash_full("minecraft:chiseled_copper")
+        || block_hash == prim.id_hash_full("minecraft:exposed_chiseled_copper")
+        || block_hash == prim.id_hash_full("minecraft:weathered_chiseled_copper")
+    {
+        if target_stage == 1u32 { return .Some("minecraft:exposed_chiseled_copper") }
+        if target_stage == 2u32 { return .Some("minecraft:weathered_chiseled_copper") }
+        return .Some("minecraft:oxidized_chiseled_copper")
+    }
+    if block_hash == prim.id_hash_full("minecraft:copper_grate")
+        || block_hash == prim.id_hash_full("minecraft:exposed_copper_grate")
+        || block_hash == prim.id_hash_full("minecraft:weathered_copper_grate")
+    {
+        if target_stage == 1u32 { return .Some("minecraft:exposed_copper_grate") }
+        if target_stage == 2u32 { return .Some("minecraft:weathered_copper_grate") }
+        return .Some("minecraft:oxidized_copper_grate")
+    }
+    .None
+}
+
+/// Converts a small unsigned age (`0..=25`) into its static string literal (zero heap alloc).
+@budget(max_heap_allocs: 0)
+pub fn age_str_of(v: u32) -> str {
+    if v == 0u32 { "0" }
+    else if v == 1u32 { "1" }
+    else if v == 2u32 { "2" }
+    else if v == 3u32 { "3" }
+    else if v == 4u32 { "4" }
+    else if v == 5u32 { "5" }
+    else if v == 6u32 { "6" }
+    else if v == 7u32 { "7" }
+    else if v == 8u32 { "8" }
+    else if v == 9u32 { "9" }
+    else if v == 10u32 { "10" }
+    else if v == 11u32 { "11" }
+    else if v == 12u32 { "12" }
+    else if v == 13u32 { "13" }
+    else if v == 14u32 { "14" }
+    else if v == 15u32 { "15" }
+    else if v == 16u32 { "16" }
+    else if v == 17u32 { "17" }
+    else if v == 18u32 { "18" }
+    else if v == 19u32 { "19" }
+    else if v == 20u32 { "20" }
+    else if v == 21u32 { "21" }
+    else if v == 22u32 { "22" }
+    else if v == 23u32 { "23" }
+    else if v == 24u32 { "24" }
+    else { "25" }
+}
+
+/// Parses an ASCII unsigned integer from a byte slice (`0..=999_999`).
+@budget(max_heap_allocs: 0)
+pub fn parse_small_u32(bytes: [u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 6u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..bytes.len() {
+        let c: u8 = bytes[i]
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        acc = acc * 10u32 + (c - 48u8).to_u32()
+    }
+    .Some(acc)
+}
+
+/// One queued chunk reload catch-up job.
+@derive(Copy, Eq)
+pub struct PendingChunkJob {
+    pub key: pulse_core.ActivityChunkKey
+    pub start_tick: u64
+    pub end_tick: u64
+    pub elapsed_ticks: u64
+}
+
+/// Deduplicated FIFO catch-up queue preventing chunk-load lag spikes when players teleport.
+pub struct ActivityQueue {
+    pub jobs: Vec<PendingChunkJob>
+    pub head: u64
+    priv queued_idx: Map<pulse_core.ActivityChunkKey, u64>
+}
+
+pub fn ActivityQueue.new() -> ActivityQueue {
+    ActivityQueue {
+        jobs: Vec.new<PendingChunkJob>(),
+        head: 0u64,
+        queued_idx: Map.new<pulse_core.ActivityChunkKey, u64>(),
+    }
+}
+
+pub fn ActivityQueue.clear(mut q: ActivityQueue) {
+    q.jobs.clear()
+    q.head = 0u64
+    q.queued_idx.clear()
+}
+
+pub fn ActivityQueue.pending_count(q: ActivityQueue) -> u64 {
+    if q.jobs.len() > q.head { q.jobs.len() - q.head } else { 0u64 }
+}
+
+pub fn ActivityQueue.enqueue(mut q: ActivityQueue, job: PendingChunkJob, max_catchup_ticks: u64) {
+    if job.elapsed_ticks == 0u64 {
+        return
+    }
+    let clamped_in: u64 = if max_catchup_ticks > 0u64 && job.elapsed_ticks > max_catchup_ticks {
+        max_catchup_ticks
+    } else {
+        job.elapsed_ticks
+    }
+    if q.queued_idx.get_view(job.key) is .Some(idx) {
+        if idx >= q.head && idx < q.jobs.len() {
+            // Saturating merge clamped to `max_catchup_ticks` (`0` = uncapped).
+            let prev: u64 = q.jobs[idx].elapsed_ticks
+            let sum: u64 = if prev > 0xFFFF_FFFF_FFFF_FFFFu64 - clamped_in {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            } else {
+                prev + clamped_in
+            }
+            q.jobs[idx].end_tick = job.end_tick
+            q.jobs[idx].elapsed_ticks = if max_catchup_ticks > 0u64 && sum > max_catchup_ticks {
+                max_catchup_ticks
+            } else {
+                sum
+            }
+            return
+        }
+    }
+    let idx: u64 = q.jobs.len()
+    q.jobs.push(PendingChunkJob {
+        key: job.key,
+        start_tick: job.start_tick,
+        end_tick: job.end_tick,
+        elapsed_ticks: clamped_in,
+    })
+    q.queued_idx.insert(job.key, idx)
+}
+
+pub fn ActivityQueue.pop_next(mut q: ActivityQueue) -> Option<PendingChunkJob> {
+    if q.head >= q.jobs.len() {
+        return .None
+    }
+    let job: PendingChunkJob = q.jobs[q.head]
+    q.head += 1u64
+    let _ = q.queued_idx.remove(job.key)
+    if q.head >= q.jobs.len() {
+        q.jobs.clear()
+        q.head = 0u64
+    } else if q.head >= 256u64 && q.head * 2u64 >= q.jobs.len() {
+        // Compact consumed prefix cleanly.
+        let rem: u64 = q.jobs.len() - q.head
+        let next_jobs: Vec<PendingChunkJob> = Vec.with_capacity<PendingChunkJob>(rem)
+        q.queued_idx.clear()
+        for i in 0u64..rem {
+            let j: PendingChunkJob = q.jobs[q.head + i]
+            next_jobs.push(j)
+            q.queued_idx.insert(j.key, i)
+        }
+        q.jobs = move next_jobs
+        q.head = 0u64
+    }
+    .Some(job)
+}
+
+/// Cumulative runtime telemetry counters exposed via `/pulseact status`.
+@derive(Copy, Eq)
+pub struct ActivityStats {
+    pub chunks_caught_up: u64
+    pub blocks_updated: u64
+    pub saplings_grown: u64
+    pub random_ticks_dispatched: u64
+    pub animals_aged: u64
+    pub villagers_updated: u64
+    pub farm_items_deposited: u64
+}
+
+pub fn ActivityStats.zero() -> ActivityStats {
+    ActivityStats {
+        chunks_caught_up: 0u64,
+        blocks_updated: 0u64,
+        saplings_grown: 0u64,
+        random_ticks_dispatched: 0u64,
+        animals_aged: 0u64,
+        villagers_updated: 0u64,
+        farm_items_deposited: 0u64,
+    }
+}

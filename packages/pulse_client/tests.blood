@@ -22,4 +22,21 @@ test "factory_builder_encodes_and_decodes_cleanly" {
         assert wire.get_u16_le(bytes.view_of(), 20u64) == 1u16
         assert wire.get_u16_le(bytes.view_of(), 24u64) == 1u16
     }
+
+    let c_req: [u8; 24] = encode_register_crop_req(
+        0xCAFE_1234u64,
+        CropRegSpec { max_age: 7u16, p_num: 1u32, p_den: 4u32, min_light: 9u8, needs_farmland: true },
+    )
+    assert wire.get_u16_le(c_req, 0u64) == ACT_PROTO_VERSION
+    assert wire.get_u16_le(c_req, 2u64) == 1u16
+    assert wire.get_u64_le(c_req, 4u64) == 0xCAFE_1234u64
+    assert wire.get_u16_le(c_req, 12u64) == 7u16
+    assert c_req[14u64] == 9u8
+    assert wire.get_u32_le(c_req, 16u64) == 1u32
+    assert wire.get_u32_le(c_req, 20u64) == 4u32
+
+    let r_req: [u8; 16] = encode_register_rt_block_req(0xBEEF_5678u64, 16u16)
+    assert wire.get_u16_le(r_req, 0u64) == ACT_PROTO_VERSION
+    assert wire.get_u16_le(r_req, 2u64) == 16u16
+    assert wire.get_u64_le(r_req, 4u64) == 0xBEEF_5678u64
 }

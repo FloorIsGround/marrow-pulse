@@ -1,8 +1,8 @@
 Kit {
     id: "pulse-client"
     name: "Pulse Client Kit"
-    version: "0.2.0"
-    description: "Zero-dependency Marrow client helper for Pulse: ergonomic builders, binary codecs, world-clock checks, two-step settlement, and CLAIM_ONLY break guards for optional Pulse integration."
+    version: "0.3.0"
+    description: "Zero-dependency Marrow client helper for Pulse: ergonomic builders, binary codecs, world-clock checks, two-step factory settlement, live boundary taps, and 1-line ActivityClient registration for pulse-activity."
     license: "MIT"
     authors: ["FloorIsGround"]
     repo: "https://github.com/FloorIsGround/marrow-pulse"
@@ -57,6 +57,12 @@ Kit {
         "pulse_client.PulseClient",
         "pulse_client.encode_factory_upsert",
         "pulse_client.decode_factory_settle_resp",
+        "pulse_client.ACTIVITY_SERVICE_V1",
+        "pulse_client.CropRegSpec",
+        "pulse_client.ActivityHostStatus",
+        "pulse_client.ActivityClient",
+        "pulse_client.encode_register_crop_req",
+        "pulse_client.encode_register_rt_block_req",
     ]
     deps: []
 }
