@@ -23,6 +23,7 @@ priv struct VanillaBridgeState {
     priv chunks: Vec<TrackedChunk>
     priv chunk_idx: Map<ChunkId, u64>
     priv pending_reload: Vec<ChunkId>
+    priv pending_reload_set: Map<ChunkId, bool>
     priv dirty_save: bool
 }
 
@@ -32,6 +33,7 @@ priv fn make_state() -> std.Box<VanillaBridgeState> {
         chunks: Vec.new<TrackedChunk>(),
         chunk_idx: Map.new<ChunkId, u64>(),
         pending_reload: Vec.new<ChunkId>(),
+        pending_reload_set: Map.new<ChunkId, bool>(),
         dirty_save: false,
     })
 }
@@ -309,6 +311,7 @@ priv fn load_tracked_registry(mut st: VanillaBridgeState) needs { marrow.Save } 
     st.chunks.clear()
     st.chunk_idx.clear()
     st.pending_reload.clear()
+    st.pending_reload_set.clear()
     st.client.reset_probe()
     let buf: Vec<u8> = Vec.with_capacity<u8>(REGISTRY_MAX_BYTES)
     for _ in 0u64..REGISTRY_MAX_BYTES { buf.push(0u8) }
@@ -338,11 +341,14 @@ priv fn load_tracked_registry(mut st: VanillaBridgeState) needs { marrow.Save } 
 }
 
 priv fn park_chunk(mut st: VanillaBridgeState, cid: ChunkId) needs { marrow.Core, marrow.WorldRead } {
-    if !st.client.probe_factory_host() {
-        return
-    }
+    // Cancel any stale pending reload request for this chunk and check local tracking
+    // BEFORE probing the Pulse service host (zero IPC on untracked/empty/already-parked chunks).
+    let _: Option<bool> = st.pending_reload_set.remove(cid)
     let .Some(ci) = st.chunk_idx.get_view(cid) else { return }
     if st.chunks[ci].parked || st.chunks[ci].blocks.is_empty() {
+        return
+    }
+    if !st.client.probe_factory_host() {
         return
     }
     let snaps: Vec<VanillaBlockSnap> = Vec.new<VanillaBlockSnap>()
@@ -539,7 +545,8 @@ pub fn on_chunk_load() needs { marrow.Core } {
     let sl: [VanillaBridgeState] = std.Box.view_of_mut<VanillaBridgeState>(mut lease.value)
     let cid: ChunkId = ChunkId { dim: e.dim, cx: e.cx, cz: e.cz }
     if sl[0u64].chunk_idx.get_view(cid) is .Some(ci) {
-        if sl[0u64].chunks[ci].parked {
+        if sl[0u64].chunks[ci].parked && !sl[0u64].pending_reload_set.contains(cid) {
+            sl[0u64].pending_reload_set.insert(cid, true)
             sl[0u64].pending_reload.push(cid)
         }
     }
@@ -554,6 +561,10 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldWrite } {
     }
     let to_settle: Vec<ChunkId> = std.mem.replace(mut sl[0u64].pending_reload, Vec.new<ChunkId>())
     for i in 0u64..to_settle.len() {
-        settle_chunk_if_parked(mut sl[0u64], to_settle[i], true, false)
+        let cid: ChunkId = to_settle[i]
+        // Only settle if not cancelled by a subsequent re-unload before this tick drained.
+        if sl[0u64].pending_reload_set.remove(cid) is .Some(_) {
+            settle_chunk_if_parked(mut sl[0u64], cid, true, false)
+        }
     }
 }

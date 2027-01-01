@@ -68,8 +68,16 @@ pub struct ActivityState {
     pub observed_keys: Vec<ActivityChunkKey>
     pub observed_state: Map<ActivityChunkKey, u8>
     pub pending_unload_watch: Vec<ActivityChunkKey>
+    pub pending_watch_ttl: Map<ActivityChunkKey, u8>
     pub observe_cursor: u64
     pub observe_evict_cursor: u64
+    /// Per-host-tick cache for Pulse `OP_WORLD_CLOCK` so 100-400 chunk hooks in one tick
+    /// make at most 1 service call instead of O(N).
+    pub clk_cache_valid: bool
+    pub clk_cache_host_tick: u64
+    pub clk_cache_epoch: u64
+    pub clk_cache_sim_tick: u64
+    pub clk_cache_frozen: bool
 }
 
 pub fn ActivityState.new() -> ActivityState {
@@ -92,8 +100,14 @@ pub fn ActivityState.new() -> ActivityState {
         observed_keys: Vec.new<ActivityChunkKey>(),
         observed_state: Map.new<ActivityChunkKey, u8>(),
         pending_unload_watch: Vec.new<ActivityChunkKey>(),
+        pending_watch_ttl: Map.new<ActivityChunkKey, u8>(),
         observe_cursor: 0u64,
         observe_evict_cursor: 0u64,
+        clk_cache_valid: false,
+        clk_cache_host_tick: 0u64,
+        clk_cache_epoch: 0u64,
+        clk_cache_sim_tick: 0u64,
+        clk_cache_frozen: false,
     }
 }
 
@@ -101,6 +115,7 @@ priv fn clear_observed(mut st: ActivityState) {
     st.observed_keys.clear()
     st.observed_state.clear()
     st.pending_unload_watch.clear()
+    st.pending_watch_ttl.clear()
     st.observe_cursor = 0u64
     st.observe_evict_cursor = 0u64
 }
@@ -120,6 +135,18 @@ priv fn untrack_observed_at(mut st: ActivityState, idx: u64) {
     let _: Option<u8> = st.observed_state.remove(victim)
 }
 
+priv fn enqueue_unload_watch(mut st: ActivityState, key: ActivityChunkKey) {
+    // Deduplicate on enqueue and bound fast-poll to 8 ticks before demoting to normal sweep.
+    if st.pending_watch_ttl.contains(key) {
+        st.pending_watch_ttl.insert(key, 8u8)
+        return
+    }
+    if st.pending_unload_watch.len() < 1_024u64 {
+        st.pending_unload_watch.push(key)
+        st.pending_watch_ttl.insert(key, 8u8)
+    }
+}
+
 priv fn track_observed_chunk(
     mut st: ActivityState,
     key: ActivityChunkKey,
@@ -127,8 +154,8 @@ priv fn track_observed_chunk(
 ) {
     if st.observed_state.contains(key) {
         st.observed_state.insert(key, state_now)
-        if state_now == OBS_UNLOAD_PENDING && st.pending_unload_watch.len() < 1_024u64 {
-            st.pending_unload_watch.push(key)
+        if state_now == OBS_UNLOAD_PENDING {
+            enqueue_unload_watch(mut st, key)
         }
         return
     }
@@ -151,8 +178,8 @@ priv fn track_observed_chunk(
     }
     st.observed_keys.push(key)
     st.observed_state.insert(key, state_now)
-    if state_now == OBS_UNLOAD_PENDING && st.pending_unload_watch.len() < 1_024u64 {
-        st.pending_unload_watch.push(key)
+    if state_now == OBS_UNLOAD_PENDING {
+        enqueue_unload_watch(mut st, key)
     }
 }
 
@@ -192,12 +219,17 @@ priv fn probe_pulse_host(mut st: ActivityState) needs { marrow.Core } {
 priv fn query_clock(mut st: ActivityState) -> Option<(u64, u64, bool)> needs { marrow.Core } {
     probe_pulse_host(mut st)
     if st.pulse_available {
+        let now_host: u64 = marrow.Core.tick()
+        if st.clk_cache_valid && st.clk_cache_host_tick == now_host {
+            return .Some((st.clk_cache_epoch, st.clk_cache_sim_tick, st.clk_cache_frozen))
+        }
         let req: [u8; 4] = [0u8; 4]
         wire.put_u16_le(mut req, 0u64, PULSE_PROTO_VERSION)
         wire.put_u16_le(mut req, 2u64, 0u16)
         let resp: [u8; 32] = [0u8; 32]
         let n: i64 = marrow.Core.service_call(st.pulse_svc, PULSE_OP_WORLD_CLOCK, req, mut resp)
         if n < 32i64 || wire.get_u16_le(resp, 0u64) != PULSE_PROTO_VERSION || wire.get_u16_le(resp, 2u64) != 0u16 {
+            st.clk_cache_valid = false
             return .None
         }
         // Exact `OP_WORLD_CLOCK` wire layout (`mods/pulse/protocol.blood`):
@@ -209,6 +241,7 @@ priv fn query_clock(mut st: ActivityState) -> Option<(u64, u64, bool)> needs { m
         let ep: u64 = wire.get_u64_le(resp, 8u64)
         let tick: u64 = wire.get_u64_le(resp, 16u64)
         if ep == 0u64 || (clock_flags & PULSE_CLOCK_FLAG_PERSISTED_LOADED) == 0u8 {
+            st.clk_cache_valid = false
             return .None
         }
         let frozen: bool = (clock_flags & PULSE_CLOCK_FLAG_RUNS_NORMALLY) == 0u8 || (tick_flags & 1u8) != 0u8
@@ -220,6 +253,11 @@ priv fn query_clock(mut st: ActivityState) -> Option<(u64, u64, bool)> needs { m
         st.local_sim_tick = tick
         st.ledger.last_local_tick = tick
         st.last_frozen = frozen
+        st.clk_cache_valid = true
+        st.clk_cache_host_tick = now_host
+        st.clk_cache_epoch = ep
+        st.clk_cache_sim_tick = tick
+        st.clk_cache_frozen = frozen
         return .Some((ep, tick, frozen))
     }
     if st.ledger.world_epoch == 0u64 {
@@ -1358,6 +1396,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
     let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
     sl[0u64].pulse_probed = false
     sl[0u64].pulse_available = false
+    sl[0u64].clk_cache_valid = false
     load_state(mut sl[0u64])
 }
 
@@ -1406,31 +1445,46 @@ priv fn observe_chunk_transitions(mut st: ActivityState) needs { marrow.Core, ma
     if (st.cfg.flags & ACT_FLAG_ENABLED) == 0u32 {
         return
     }
-    // Fast-poll recently `ChunkUnload`-stamped chunks on the very next tick so
-    // `OBS_UNLOAD_PENDING -> OBS_UNLOADED` completes immediately without a sweep ABA window.
+    // Fast-poll recently `ChunkUnload`-stamped chunks for up to 8 ticks without per-tick
+    // dedup map allocations; persistently-loaded chunks auto-demote to the normal sweep.
     if !st.pending_unload_watch.is_empty() {
-        let keep: Vec<ActivityChunkKey> = Vec.new<ActivityChunkKey>()
-        let seen: Map<ActivityChunkKey, bool> = Map.new<ActivityChunkKey, bool>()
+        let write_i: u64 = 0u64
         for i in 0u64..st.pending_unload_watch.len() {
             let k: ActivityChunkKey = st.pending_unload_watch[i]
-            if seen.contains(k) {
-                continue
-            }
-            seen.insert(k, true)
             let cur_st: u8 = match st.observed_state.get_view(k) {
                 .Some(v) => v,
                 .None => OBS_UNLOADED,
             }
             if cur_st != OBS_UNLOAD_PENDING {
+                let _: Option<u8> = st.pending_watch_ttl.remove(k)
                 continue
             }
             if !marrow.WorldRead.is_loaded(k.dim, k.cx, k.cz) {
                 st.observed_state.insert(k, OBS_UNLOADED)
-            } else if keep.len() < 1_024u64 {
-                keep.push(k)
+                let _: Option<u8> = st.pending_watch_ttl.remove(k)
+            } else {
+                let ttl: u8 = match st.pending_watch_ttl.get_view(k) {
+                    .Some(t) => t,
+                    .None => 0u8,
+                }
+                if ttl > 1u8 {
+                    st.pending_watch_ttl.insert(k, ttl - 1u8)
+                    st.pending_unload_watch[write_i] = k
+                    write_i += 1u64
+                } else {
+                    // Chunk stayed loaded for 8 ticks: demote back to `OBS_LOADED` so the normal
+                    // 64/tick observer sweep still detects any later unload without losing it.
+                    st.observed_state.insert(k, OBS_LOADED)
+                    let _: Option<u8> = st.pending_watch_ttl.remove(k)
+                }
             }
         }
-        st.pending_unload_watch = move keep
+        while st.pending_unload_watch.len() > write_i {
+            let popped: Option<ActivityChunkKey> = try { st.pending_unload_watch.pop()? }
+            if popped is .None {
+                break
+            }
+        }
     }
 
     let total: u64 = st.observed_keys.len()
@@ -1502,12 +1556,18 @@ pub fn record_chunk_unload_at(dim: i32, cx: i32, cz: i32) needs { marrow.Core } 
     defer marrow.state_release<std.Box<ActivityState>>(move lease)
     let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
     let key: ActivityChunkKey = ActivityChunkKey { dim, cx, cz }
-    track_observed_chunk(mut sl[0u64], key, OBS_UNLOAD_PENDING)
     if (sl[0u64].cfg.flags & ACT_FLAG_ENABLED) == 0u32 {
+        track_observed_chunk(mut sl[0u64], key, OBS_LOADED)
         return
     }
-    let .Some((_, sim_tick, _)) = query_clock(mut sl[0u64]) else { return }
-    sl[0u64].ledger.record_unload(key, sim_tick)
+    if query_clock(mut sl[0u64]) is .Some((_, sim_tick, _)) {
+        track_observed_chunk(mut sl[0u64], key, OBS_UNLOAD_PENDING)
+        sl[0u64].ledger.record_unload(key, sim_tick)
+    } else {
+        // Transient clock failure: keep chunk observed as `OBS_LOADED` so the observer sweep
+        // retries stamping once the clock recovers rather than stranding `OBS_UNLOAD_PENDING`.
+        track_observed_chunk(mut sl[0u64], key, OBS_LOADED)
+    }
 }
 
 pub fn on_chunk_unload() needs { marrow.Core } {
@@ -1520,12 +1580,20 @@ pub fn record_chunk_load_at(dim: i32, cx: i32, cz: i32) needs { marrow.Core } {
     defer marrow.state_release<std.Box<ActivityState>>(move lease)
     let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
     let key: ActivityChunkKey = ActivityChunkKey { dim, cx, cz }
-    track_observed_chunk(mut sl[0u64], key, OBS_LOADED)
     if (sl[0u64].cfg.flags & ACT_FLAG_ENABLED) == 0u32 {
+        track_observed_chunk(mut sl[0u64], key, OBS_LOADED)
         return
     }
-    let .Some((_, sim_tick, _)) = query_clock(mut sl[0u64]) else { return }
-    enqueue_chunk_reload_inner(mut sl[0u64], key, sim_tick)
+    if query_clock(mut sl[0u64]) is .Some((_, sim_tick, _)) {
+        track_observed_chunk(mut sl[0u64], key, OBS_LOADED)
+        enqueue_chunk_reload_inner(mut sl[0u64], key, sim_tick)
+    } else if sl[0u64].ledger.stamps.contains(key) {
+        // Transient clock failure with an outstanding unload stamp: keep `OBS_UNLOADED` so the
+        // observer sweep retries consuming the stamp once the clock recovers.
+        track_observed_chunk(mut sl[0u64], key, OBS_UNLOADED)
+    } else {
+        track_observed_chunk(mut sl[0u64], key, OBS_LOADED)
+    }
 }
 
 pub fn on_chunk_load() needs { marrow.Core } {

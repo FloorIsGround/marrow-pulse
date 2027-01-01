@@ -59,3 +59,134 @@ test "vanilla_planner_wires_chest_hopper_furnace_and_diffs_slots" {
         assert wire.get_u16_le(bytes.view_of(), 22u64) == 2u16 // 2 internal hopper edges (chest->hop, hop->furn)
     }
 }
+
+@derive(Copy)
+priv struct VanillaMockSvcMode {
+    // 0 = absent/quarantined (-1), 1 = STATUS_NOT_FOUND, 2 = STATUS_OK empty (frozen) + claim_on_break -> -1
+    pub mode: u8 = 0u8
+    pub calls: u64 = 0u64
+}
+
+priv layer VanillaMockCore(
+    ctl: std.sync.Shared<std.sync.Mutex<VanillaMockSvcMode>>,
+): marrow.Core needs { marrow.Core } {
+    fn service_exists(service: u64) -> bool {
+        if service == marrow.service_hash(PULSE_SERVICE_V1) {
+            return true
+        }
+        marrow.Core.service_exists(service)
+    }
+    fn service_call(service: u64, op: u16, req: [u8], mut resp: [u8]) -> i64 {
+        let mode: u8 = std.sync.Shared.with_mutex<VanillaMockSvcMode, u8>(ctl, |mut m: VanillaMockSvcMode| -> u8 {
+            m.calls += 1u64
+            m.mode
+        })
+        if mode == 0u8 {
+            return -1i64
+        }
+        if mode == 1u8 {
+            if resp.len() >= 4u64 {
+                wire.put_u16_le(mut resp, 0u64, 1u16)
+                wire.put_u16_le(mut resp, 2u64, 4u16) // STATUS_NOT_FOUND
+                return 4i64
+            }
+            return -1i64
+        }
+        // mode == 2: `OP_FACTORY_SUBGRAPH_SETTLE` without `CLAIM_ONLY` returns `STATUS_OK` with 0 nodes
+        // (frozen server), then `claim_on_break` (`CLAIM_ONLY`) returns `-1` (mid-session quarantine).
+        let flags: u16 = if req.len() >= 34u64 { wire.get_u16_le(req, 32u64) } else { 0u16 }
+        if op == OP_FACTORY_SUBGRAPH_SETTLE && (flags & SETTLE_FLAG_CLAIM_ONLY) == 0u16 {
+            if resp.len() >= 48u64 {
+                wire.put_u16_le(mut resp, 0u64, 1u16)
+                wire.put_u16_le(mut resp, 2u64, STATUS_OK)
+                wire.put_u16_le(mut resp, 4u64, 0u16)
+                wire.put_u16_le(mut resp, 6u64, 0u16)
+                wire.put_u16_le(mut resp, 8u64, 0u16)
+                return 48i64
+            }
+        }
+        -1i64
+    }
+    ..
+}
+
+priv fn make_dummy_vanilla_snap() -> VanillaBlockSnap {
+    VanillaBlockSnap {
+        node_id: 1u64,
+        pos: BlockPos { dim: 0i32, x: 64i32, y: 64i32, z: -48i32 },
+        kind: VKIND_CONTAINER,
+        facing: 0u8,
+        active: true,
+        slots: [],
+        furnace: empty_furnace_recipe(),
+    }
+}
+
+test "pulse_vanilla_settle_detach_clears_parked_state_and_resets_probe_across_faults" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let ctl: std.sync.Shared<std.sync.Mutex<VanillaMockSvcMode>> = std.sync.Shared.new_mutex<VanillaMockSvcMode>(VanillaMockSvcMode {
+        mode: 0u8,
+        calls: 0u64,
+    })
+    defer std.sync.Shared.release_mutex(move ctl)
+    let cid: ChunkId = ChunkId { dim: 0i32, cx: 4i32, cz: -3i32 }
+    let pos0: BlockPos = BlockPos { dim: 0i32, x: 64i32, y: 64i32, z: -48i32 }
+
+    provide { marrow.SimHost(s) } {
+        provide { VanillaMockCore(ctl) } {
+            let st: VanillaBridgeState = VanillaBridgeState {
+                client: PulseClient.new(),
+                chunks: Vec.new<TrackedChunk>(),
+                chunk_idx: Map.new<ChunkId, u64>(),
+                pending_reload: Vec.new<ChunkId>(),
+                pending_reload_set: Map.new<ChunkId, bool>(),
+                dirty_save: false,
+            }
+            track_pos(mut st, pos0)
+            let .Some(ci) = st.chunk_idx.get_view(cid) else {
+                assert false
+                return
+            }
+
+            // Case 1: Provider absent/quarantined (`-1`) on `detach == true` -> clears `parked` & `parked_snaps`, resets probe.
+            st.chunks[ci].parked = true
+            st.chunks[ci].topology_rev = 1u64
+            st.chunks[ci].parked_snaps.push(make_dummy_vanilla_snap())
+            st.client.probed = true
+            st.client.available = true
+            settle_chunk_if_parked(mut st, cid, true, false)
+            assert !st.chunks[ci].parked
+            assert st.chunks[ci].parked_snaps.is_empty()
+            assert !st.client.probed
+
+            // Case 2: Provider hot-reloaded (`STATUS_NOT_FOUND`) on `detach == true` -> clears `parked` & `parked_snaps`.
+            std.sync.Shared.with_mutex<VanillaMockSvcMode, ()>(ctl, |mut m: VanillaMockSvcMode| {
+                m.mode = 1u8
+            })
+            st.chunks[ci].parked = true
+            st.chunks[ci].topology_rev = 2u64
+            st.chunks[ci].parked_snaps.push(make_dummy_vanilla_snap())
+            st.client.probed = true
+            st.client.available = true
+            settle_chunk_if_parked(mut st, cid, true, false)
+            assert !st.chunks[ci].parked
+            assert st.chunks[ci].parked_snaps.is_empty()
+
+            // Case 3: Frozen server (`STATUS_OK`, 0 nodes) fallback to `claim_on_break` failing (`-1`) ->
+            // still clears `parked` & `parked_snaps` AND resets cached probe!
+            std.sync.Shared.with_mutex<VanillaMockSvcMode, ()>(ctl, |mut m: VanillaMockSvcMode| {
+                m.mode = 2u8
+            })
+            st.chunks[ci].parked = true
+            st.chunks[ci].topology_rev = 3u64
+            st.chunks[ci].parked_snaps.push(make_dummy_vanilla_snap())
+            st.client.probed = true
+            st.client.available = true
+            settle_chunk_if_parked(mut st, cid, true, false)
+            assert !st.chunks[ci].parked
+            assert st.chunks[ci].parked_snaps.is_empty()
+            assert !st.client.probed
+        }
+    }
+}

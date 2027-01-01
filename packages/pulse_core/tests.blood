@@ -2010,3 +2010,251 @@ test "macro_period_jump_symmetric_ceiling_margin_blocks_zero_amount_output_cap_f
         assert g_fast.edges[ei].phase_ticks == g_ref.edges[ei].phase_ticks
     }
 }
+
+priv fn build_astra_midtick_empty_slot_graph() -> FactoryGraph {
+    let g: FactoryGraph = FactoryGraph.new()
+    let item_k: u64 = 0x8888_0001u64
+
+    let s: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    s.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, item_k, 0u32, 20u64, 64u64))
+    g.upsert_node(move s)
+
+    let t: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    t.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, item_k, 0u32, 1u64, 64u64))
+    t.slots.push(factory_slot(1u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, item_k, 0u32, 1u64, 64u64))
+    g.upsert_node(move t)
+
+    let b: FactoryNode = FactoryNode.new(3u64, FNODE_FLAG_ENABLED)
+    b.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 64u64))
+    let r: RecipeRule = RecipeRule.new(10u32, 0u32, RULE_FLAG_ENABLED | RULE_FLAG_DECAY_TICK_INPUT)
+    r.tick_inputs.push(RecipeTerm { slot_idx: 0u16, resource_key: item_k, meta_id: 0u32, amount: 3u64 })
+    b.rules.push(move r)
+    g.upsert_node(move b)
+
+    let e1: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_ITEM, 1u64)
+    e1.priority = 50i32
+    e1.src_slot_mask = 1u64
+    g.add_edge(move e1)
+
+    let e2: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 1u64)
+    e2.priority = 40i32
+    g.add_edge(move e2)
+
+    let e3: FactoryEdge = factory_edge(2u64, 3u64, TYPED_DOMAIN_ITEM, 2u64)
+    e3.priority = 30i32
+    e3.src_slot_mask = 2u64
+    g.add_edge(move e3)
+
+    let e4: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 2u64)
+    e4.priority = 20i32
+    e4.dst_slot_mask = 1u64
+    g.add_edge(move e4)
+
+    let e5: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 1u64)
+    e5.priority = 10i32
+    e5.dst_slot_mask = 2u64
+    g.add_edge(move e5)
+    g
+}
+
+test "astra_p1_regressions_quiescence_midtick_u128_deltas_and_rr_remove" {
+    // Regression 1: manual step_one_tick() followed by advance_exact() must not inherit stale quiescence.
+    let g1: FactoryGraph = FactoryGraph.new()
+    let item_k: u64 = 0x8888_0001u64
+    let n1: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n1.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, item_k, 0u32, 10u64, 20u64))
+    g1.upsert_node(move n1)
+    let n2: FactoryNode = FactoryNode.new(2u64, FNODE_FLAG_ENABLED)
+    n2.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 20u64))
+    g1.upsert_node(move n2)
+    let ep: FactoryEdge = factory_edge(1u64, 2u64, TYPED_DOMAIN_ITEM, 1u64)
+    ep.interval_ticks = 2u32
+    ep.phase_ticks = 0u32
+    g1.add_edge(move ep)
+    let _ = g1.step_one_tick()
+    let r1: IslandSettleResult = g1.advance_exact(10u64, 0u32)
+    assert r1.completed && !r1.stalled
+    assert g1.nodes[0u64].slots[0u64].amount == 4u64
+    assert g1.nodes[1u64].slots[0u64].amount == 6u64
+    let x1: Vec<EdgeTransferRecord> = g1.export_transfers()
+    assert x1.len() == 1u64 && x1[0u64].amount == 6u64
+
+    // Regression 2: mid-tick empty-slot transition + unchanged node with transient tick_inputs.
+    let g2_fast: FactoryGraph = build_astra_midtick_empty_slot_graph()
+    let r2: IslandSettleResult = g2_fast.advance_exact(2u64, 0u32)
+    assert r2.completed
+    let g2_ref: FactoryGraph = build_astra_midtick_empty_slot_graph()
+    let _ = g2_ref.step_one_tick()
+    let _ = g2_ref.step_one_tick()
+    g2_ref.sync_edge_phases()
+    assert_factory_eq("astra_midtick_empty_slot", g2_fast, g2_ref)
+    assert g2_fast.nodes[1u64].slots[0u64].amount == 4u64
+    assert g2_fast.nodes[1u64].slots[1u64].amount == 1u64
+    assert g2_fast.nodes[2u64].slots[0u64].amount == 2u64
+    assert g2_fast.nodes[2u64].rules[0u64].progress_ticks == 0u32
+
+    // Regression 3: high-volume bidirectional oscillation (> i64::MAX directional flow) cancels cleanly to 0 net delta.
+    let sg3: SharedFactoryGraph = SharedFactoryGraph.new()
+    let big_m: u64 = MAX_FACTORY_RESOURCE
+    let na: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    na.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, big_m, big_m))
+    let pa: FactoryBoundaryPort = factory_boundary_port(1u64, 0i32, 0i32, 64i32, 0i32, 5u8, PORT_DIR_BOTH, TYPED_DOMAIN_ENERGY, big_m)
+    pa.interval_ticks = 2u32
+    let va_n: Vec<FactoryNode> = Vec.new<FactoryNode>()
+    va_n.push(move na)
+    let va_p: Vec<FactoryBoundaryPort> = Vec.new<FactoryBoundaryPort>()
+    va_p.push(move pa)
+    let (sa3, _, _): (u16, u16, u64) = sg3.upsert_subgraph(
+        FactorySubgraph.new(1u32, 1u64, 1u64, 1u64, 0u64, true, move va_n, Vec.new<FactoryEdge>(), move va_p),
+        0u64,
+    )
+    assert sa3 == STITCH_OK
+
+    let nb: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    nb.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, big_m))
+    let pb: FactoryBoundaryPort = factory_boundary_port(1u64, 0i32, 1i32, 64i32, 0i32, 4u8, PORT_DIR_BOTH, TYPED_DOMAIN_ENERGY, big_m)
+    pb.interval_ticks = 2u32
+    let vb_n: Vec<FactoryNode> = Vec.new<FactoryNode>()
+    vb_n.push(move nb)
+    let vb_p: Vec<FactoryBoundaryPort> = Vec.new<FactoryBoundaryPort>()
+    vb_p.push(move pb)
+    let (sb3, _, _): (u16, u16, u64) = sg3.upsert_subgraph(
+        FactorySubgraph.new(2u32, 2u64, 1u64, 1u64, 0u64, true, move vb_n, Vec.new<FactoryEdge>(), move vb_p),
+        0u64,
+    )
+    assert sb3 == STITCH_OK
+
+    // 17 ticks => 9 pulses (M out + M in each pulse => 9*M > i64::MAX each direction, net 0).
+    let oa3: FactorySettleOutcome = sg3.settle_subgraph(
+        1u32, 1u64, 1u64, 17u64,
+        SubgraphSettleOpts { max_offscreen_ticks: 0u64, max_events: 0u32, detach: false, expected_topology_rev: 0u64, claim_only: false },
+    )
+    let ob3: FactorySettleOutcome = sg3.settle_subgraph(
+        2u32, 2u64, 1u64, 17u64,
+        SubgraphSettleOpts { max_offscreen_ticks: 0u64, max_events: 0u32, detach: false, expected_topology_rev: 0u64, claim_only: false },
+    )
+    assert oa3.status == STITCH_OK && ob3.status == STITCH_OK
+    assert oa3.nodes[0u64].slots[0u64].amount == big_m && ob3.nodes[0u64].slots[0u64].amount == 0u64
+    assert oa3.port_deltas.is_empty() && ob3.port_deltas.is_empty()
+
+    // Regression 3a: > u64::MAX directional ping-pong (33 ticks => 17 pulses: 17*M - 1 out, 17*M in)
+    // must preserve exact net delta A: +1, B: -1 without upstream u64 saturation.
+    let sg3b: SharedFactoryGraph = SharedFactoryGraph.new()
+    let na3b: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    na3b.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, big_m - 1u64, big_m))
+    let pa3b: FactoryBoundaryPort = factory_boundary_port(1u64, 0i32, 0i32, 64i32, 0i32, 5u8, PORT_DIR_BOTH, TYPED_DOMAIN_ENERGY, big_m)
+    pa3b.interval_ticks = 2u32
+    let va3b_n: Vec<FactoryNode> = Vec.new<FactoryNode>()
+    va3b_n.push(move na3b)
+    let va3b_p: Vec<FactoryBoundaryPort> = Vec.new<FactoryBoundaryPort>()
+    va3b_p.push(move pa3b)
+    let (sa3b, _, _): (u16, u16, u64) = sg3b.upsert_subgraph(
+        FactorySubgraph.new(1u32, 1u64, 1u64, 1u64, 0u64, true, move va3b_n, Vec.new<FactoryEdge>(), move va3b_p),
+        0u64,
+    )
+    assert sa3b == STITCH_OK
+
+    let nb3b: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    nb3b.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 1u64, big_m))
+    let pb3b: FactoryBoundaryPort = factory_boundary_port(1u64, 0i32, 1i32, 64i32, 0i32, 4u8, PORT_DIR_BOTH, TYPED_DOMAIN_ENERGY, big_m)
+    pb3b.interval_ticks = 2u32
+    let vb3b_n: Vec<FactoryNode> = Vec.new<FactoryNode>()
+    vb3b_n.push(move nb3b)
+    let vb3b_p: Vec<FactoryBoundaryPort> = Vec.new<FactoryBoundaryPort>()
+    vb3b_p.push(move pb3b)
+    let (sb3b, _, _): (u16, u16, u64) = sg3b.upsert_subgraph(
+        FactorySubgraph.new(2u32, 2u64, 1u64, 1u64, 0u64, true, move vb3b_n, Vec.new<FactoryEdge>(), move vb3b_p),
+        0u64,
+    )
+    assert sb3b == STITCH_OK
+
+    let oa3b: FactorySettleOutcome = sg3b.settle_subgraph(
+        1u32, 1u64, 1u64, 33u64,
+        SubgraphSettleOpts { max_offscreen_ticks: 0u64, max_events: 0u32, detach: false, expected_topology_rev: 0u64, claim_only: false },
+    )
+    let ob3b: FactorySettleOutcome = sg3b.settle_subgraph(
+        2u32, 2u64, 1u64, 33u64,
+        SubgraphSettleOpts { max_offscreen_ticks: 0u64, max_events: 0u32, detach: false, expected_topology_rev: 0u64, claim_only: false },
+    )
+    assert oa3b.port_deltas.len() == 1u64 && oa3b.port_deltas[0u64].net_delta == 1i64
+    assert ob3b.port_deltas.len() == 1u64 && ob3b.port_deltas[0u64].net_delta == -1i64
+
+    // Regression 3b: unidirectional 9*M (> i64::MAX) transfer clamps symmetrically to (-i64::MAX, +i64::MAX) -> sum == 0.
+    let sg3c: SharedFactoryGraph = SharedFactoryGraph.new()
+    let na3c: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    let nb3c: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    for si in 0u64..9u64 {
+        na3c.slots.push(factory_slot(si.to_u16(), SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, big_m, big_m))
+        nb3c.slots.push(factory_slot(si.to_u16(), SLOT_ROLE_STORAGE, TYPED_DOMAIN_ENERGY, RES_KEY_ENERGY, 0u32, 0u64, big_m))
+    }
+    let pa3c: FactoryBoundaryPort = factory_boundary_port(1u64, 0i32, 0i32, 64i32, 0i32, 5u8, PORT_DIR_SEND, TYPED_DOMAIN_ENERGY, big_m)
+    let pb3c: FactoryBoundaryPort = factory_boundary_port(1u64, 0i32, 1i32, 64i32, 0i32, 4u8, PORT_DIR_RECEIVE, TYPED_DOMAIN_ENERGY, big_m)
+    let va3c_n: Vec<FactoryNode> = Vec.new<FactoryNode>()
+    va3c_n.push(move na3c)
+    let va3c_p: Vec<FactoryBoundaryPort> = Vec.new<FactoryBoundaryPort>()
+    va3c_p.push(move pa3c)
+    let vb3c_n: Vec<FactoryNode> = Vec.new<FactoryNode>()
+    vb3c_n.push(move nb3c)
+    let vb3c_p: Vec<FactoryBoundaryPort> = Vec.new<FactoryBoundaryPort>()
+    vb3c_p.push(move pb3c)
+    let (sa3c, _, _): (u16, u16, u64) = sg3c.upsert_subgraph(
+        FactorySubgraph.new(1u32, 1u64, 1u64, 1u64, 0u64, true, move va3c_n, Vec.new<FactoryEdge>(), move va3c_p),
+        0u64,
+    )
+    let (sb3c, _, _): (u16, u16, u64) = sg3c.upsert_subgraph(
+        FactorySubgraph.new(2u32, 2u64, 1u64, 1u64, 0u64, true, move vb3c_n, Vec.new<FactoryEdge>(), move vb3c_p),
+        0u64,
+    )
+    assert sa3c == STITCH_OK && sb3c == STITCH_OK
+    let oa3c: FactorySettleOutcome = sg3c.settle_subgraph(
+        1u32, 1u64, 1u64, 9u64,
+        SubgraphSettleOpts { max_offscreen_ticks: 0u64, max_events: 0u32, detach: false, expected_topology_rev: 0u64, claim_only: false },
+    )
+    let ob3c: FactorySettleOutcome = sg3c.settle_subgraph(
+        2u32, 2u64, 1u64, 9u64,
+        SubgraphSettleOpts { max_offscreen_ticks: 0u64, max_events: 0u32, detach: false, expected_topology_rev: 0u64, claim_only: false },
+    )
+    assert oa3c.port_deltas.len() == 1u64 && ob3c.port_deltas.len() == 1u64
+    assert oa3c.port_deltas[0u64].net_delta + ob3c.port_deltas[0u64].net_delta == 0i64
+
+    // Regression 4: round-robin sender with 200,000 units removed at tick 65,537 must fully settle both receivers.
+    let sg4: SharedFactoryGraph = SharedFactoryGraph.new()
+    let ns4: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED | FNODE_FLAG_ROUND_ROBIN_OUT)
+    ns4.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, item_k, 0u32, 200_000u64, 200_000u64))
+    let ps4: FactoryBoundaryPort = factory_boundary_port(1u64, 0i32, 77i32, 0i32, 0i32, PORT_FACE_CHANNEL, PORT_DIR_SEND, TYPED_DOMAIN_ITEM, 1u64)
+    let vs4_n: Vec<FactoryNode> = Vec.new<FactoryNode>()
+    vs4_n.push(move ns4)
+    let vs4_p: Vec<FactoryBoundaryPort> = Vec.new<FactoryBoundaryPort>()
+    vs4_p.push(move ps4)
+    let (s4a, _, _): (u16, u16, u64) = sg4.upsert_subgraph(
+        FactorySubgraph.new(1u32, 10u64, 1u64, 1u64, 0u64, true, move vs4_n, Vec.new<FactoryEdge>(), move vs4_p),
+        0u64,
+    )
+    assert s4a == STITCH_OK
+    for rx in 0u64..2u64 {
+        let nr4: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+        nr4.slots.push(factory_slot(0u16, SLOT_ROLE_STORAGE, TYPED_DOMAIN_ITEM, 0u64, 0u32, 0u64, 200_000u64))
+        let pr4: FactoryBoundaryPort = factory_boundary_port(1u64, 0i32, 77i32, 0i32, 0i32, PORT_FACE_CHANNEL, PORT_DIR_RECEIVE, TYPED_DOMAIN_ITEM, 1u64)
+        let vr4_n: Vec<FactoryNode> = Vec.new<FactoryNode>()
+        vr4_n.push(move nr4)
+        let vr4_p: Vec<FactoryBoundaryPort> = Vec.new<FactoryBoundaryPort>()
+        vr4_p.push(move pr4)
+        let (sr4, _, _): (u16, u16, u64) = sg4.upsert_subgraph(
+            FactorySubgraph.new(2u32 + rx.to_u32(), 20u64 + rx, 1u64, 1u64, 0u64, true, move vr4_n, Vec.new<FactoryEdge>(), move vr4_p),
+            0u64,
+        )
+        assert sr4 == STITCH_OK
+    }
+    assert sg4.remove_subgraph(1u32, 10u64, 1u64, 65_537u64, true)
+    let r4_0: FactorySettleOutcome = sg4.settle_subgraph(
+        2u32, 20u64, 1u64, 65_537u64,
+        SubgraphSettleOpts { max_offscreen_ticks: 0u64, max_events: 0u32, detach: true, expected_topology_rev: 0u64, claim_only: true },
+    )
+    let r4_1: FactorySettleOutcome = sg4.settle_subgraph(
+        3u32, 21u64, 1u64, 65_537u64,
+        SubgraphSettleOpts { max_offscreen_ticks: 0u64, max_events: 0u32, detach: true, expected_topology_rev: 0u64, claim_only: true },
+    )
+    // Both receivers receive 1 unit/tick (65,537 each) before detach!
+    assert r4_0.nodes[0u64].slots[0u64].amount == 65_537u64
+    assert r4_1.nodes[0u64].slots[0u64].amount == 65_537u64
+}

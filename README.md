@@ -4,8 +4,16 @@
 
 It lets tech, automation, logistics, vanilla storage/smelting, and vanilla + modded crops/animals/villagers/auto-farms keep progressing accurately while chunks are unloaded — **interoperably across independent mods**, **without chunk loaders**, **without forcing chunks**, and **without changing client modpacks** (`side: .Server`, `deps: []`, `required_pack_hash` invariant).
 
-## Highlights (`v0.3.3` — Frozen `v1` Spec & Canonical Marrow Alignment)
+## Highlights (`v0.3.4` — Multi-Player Scaling Polish & Conservation Hardening)
 
+- **Zero Wire/Contract Changes (`v1` Frozen Drop-In Upgrade):** Byte-for-byte identical `pulse.sim.v1` / `pulse.activity.v1` protocols, `pulse-client` Kit, `caps: [.WorldRead, .Save]` on core `pulse`, and `required_pack_hash == 0x0000000000000000`. All existing consumers (`powah`, `charginggadgets`, `ranged-pumps`, `animal-feeding-trough`, `farmersdelight`) work unchanged.
+- **Major Large-World, Wireless Mesh, and 27-Slot Factory Speedups (Measured on Marrow `0.3.31` / Blood `0.0.30 --release`):**
+  - **3,600-chunk 8-player rolling churn:** `47.7 ms → 1.48 ms` p50 (**`32.1×`**), `74.9 ms → 1.81 ms` p95 (**`41.3×`**), dropping ticks over 50 ms from `87/200` to `0/200`.
+  - **128-owner active wireless mesh (16,256 edges, 6,000 ticks):** `510.6 ms → 12.95 ms` (**`39.4×`**) via O(1)-amortized `record_edge_transfer`, 56-byte cache-line-packed `ResolvedFactoryEdge`, already-sorted edge prechecks, and zero-clone channel peer iteration.
+  - **256-chunk 4-channel boundary churn:** `38.35 ms → 3.70 ms` p95 (**`10.4×`**), plus **1.7×–2.0×** faster cold physical-bus churn via single-tick lightweight finalization, dense stitched topology, reusable BFS scratch, and O(1) slot/rule writeback.
+  - **200 four-chunk 27-slot 3-stage factories (24h catch-up):** `933.0 ms → 615.4 ms` (**`1.52×`**) via `std.u64.trailing_zeros` bitmask slot dispatch, `phase_ticks < h` horizon gating, and round-robin `compute_macro_period` folding.
+- **Adversarial Conservation & Durability Hardening:**
+  - Strict-interior `safe_factory_linear_steps` (`> margin_out`, `cap - v > margin_in`) closing mid-tick empty-slot selection flips; fresh quiescence resets across manual `step_one_tick()` / `advance_exact()`; 128-bit edge transfer totals + 192-bit (`U192`) opposing-flow cancellation before symmetric `[-i64::MAX, +i64::MAX]` `PortDelta` clamping; uncapped `remove_subgraph(..., settle_peers: true)` peer completion; same-tick failed-save retry throttling under `/save-off`; and per-tick `OP_WORLD_CLOCK` caching + deduplicated unload/reload tracking in `pulse-activity` and `pulse-vanilla`.
 - **Formally Frozen `v1` Specification ([docs/pulse-v1-spec.md](docs/pulse-v1-spec.md)):** Strictly-additive byte-for-byte wire contract for `pulse.sim.v1` and `pulse.activity.v1`, aligned with Marrow canonical units (`marrow.PORT_ENERGY_RESOURCE_HASH`, `marrow.PORT_HEAT_RESOURCE_HASH`, `81,000` droplets/bucket / `81` per mB; legacy `0`/`1`/`2` keys remain accepted and normalized), `WorldWrite.tick_hold` + `/tick freeze` zero advancement, mid-session quarantine/hot-reload auto-recovery, and non-atomic save-skew / crash-replay conservation guarantees.
 - **Core `pulse` Host (`side: .Server`, `deps: []`, `caps: [.WorldRead, .Save]`):** Minimal, strictly read-only simulation host with zero `.WorldWrite` privileges and zero client pack impact:
   - **Durable World Simulation Clock (`OP_WORLD_CLOCK`, op 6):** Persists `(world_epoch, world_sim_tick, settlement_seq)` across saves/restarts (`+0` offline or under `/tick freeze`).
@@ -24,10 +32,10 @@ It lets tech, automation, logistics, vanilla storage/smelting, and vanilla + mod
 ## Installing on a Server
 
 Download the `.marrow` server artifacts you want from [Releases](https://github.com/FloorIsGround/marrow-pulse/releases):
-- `pulse-0.3.3.marrow` — Core simulation host (factories, wireless channels, live taps, world clock)
-- `pulse-activity-0.3.3.marrow` — Optional unloaded world-tick catch-up (vanilla + registered modded crops/blocks/animals/villagers/farms)
-- `pulse-vanilla-0.3.3.marrow` — Optional vanilla chest/hopper/furnace factory bridge
-- `pulse-client-0.3.3.marrow` — Zero-dependency client Kit for mod developers
+- `pulse-0.3.4.marrow` — Core simulation host (factories, wireless channels, live taps, world clock)
+- `pulse-activity-0.3.4.marrow` — Optional unloaded world-tick catch-up (vanilla + registered modded crops/blocks/animals/villagers/farms)
+- `pulse-vanilla-0.3.4.marrow` — Optional vanilla chest/hopper/furnace factory bridge
+- `pulse-client-0.3.4.marrow` — Zero-dependency client Kit for mod developers
 
 Clients do **not** need to install any Pulse package (`required_pack_hash == 0x0000000000000000`).
 

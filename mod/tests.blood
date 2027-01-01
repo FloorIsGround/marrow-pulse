@@ -1772,3 +1772,90 @@ test "v1_conservation_tick_hold_freeze_save_skew_crash_replay_and_hot_reload" {
         on_shutdown()
     }
 }
+
+@derive(Copy)
+priv struct PulseTestSaveGate {
+    pub reject_save: bool = false
+    pub save_calls: u64 = 0u64
+}
+
+priv layer PulseTestGatedSave(
+    gate: std.sync.Shared<std.sync.Mutex<PulseTestSaveGate>>,
+): marrow.Save needs { marrow.Save } {
+    fn save_blob(key: u64, data: [u8]) -> bool {
+        let should_reject: bool = std.sync.Shared.with_mutex<PulseTestSaveGate, bool>(gate, |mut g: PulseTestSaveGate| -> bool {
+            g.save_calls += 1u64
+            g.reject_save
+        })
+        if should_reject {
+            return false
+        }
+        marrow.Save.save_blob(key, data)
+    }
+    ..
+}
+
+test "pulse_host_save_off_write_failure_sets_save_retry_and_flushes_next_tick" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let gate: std.sync.Shared<std.sync.Mutex<PulseTestSaveGate>> = std.sync.Shared.new_mutex<PulseTestSaveGate>(PulseTestSaveGate {
+        reject_save: false,
+        save_calls: 0u64,
+    })
+    defer std.sync.Shared.release_mutex(move gate)
+    provide { marrow.SimHost(s) } {
+        provide { PulseTestGatedSave(gate) } {
+            on_init()
+            on_world_load()
+
+            // Initial healthy run: advance 25 ticks so clock is persisted at tick 25.
+            for _ in 0u64..25u64 {
+                marrow.sim_advance_frame(s)
+                on_server_tick()
+            }
+            let clk_req: [u8; 4] = [1u8, 0u8, 0u8, 0u8]
+            let clk0: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_WORLD_CLOCK, clk_req)
+            assert wire.get_u16_le(clk0.view_of(), 2u64) == STATUS_OK
+            let ep0: u64 = wire.get_u64_le(clk0.view_of(), 8u64)
+            assert wire.get_u64_le(clk0.view_of(), 16u64) == 25u64
+
+            // Simulate `/save-off` or transient disk failure: `save_blob` returns `false`.
+            std.sync.Shared.with_mutex<PulseTestSaveGate, ()>(gate, |mut g: PulseTestSaveGate| {
+                g.reject_save = true
+            })
+            // Advance 5 ticks (< 20-tick periodic interval) and trigger dirty `OP_WORLD_CLOCK` flush.
+            for _ in 0u64..5u64 {
+                marrow.sim_advance_frame(s)
+                on_server_tick()
+            }
+            let clk1: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_WORLD_CLOCK, clk_req)
+            assert wire.get_u64_le(clk1.view_of(), 16u64) == 30u64
+            // Saved blob on disk is still at tick 25 because `save_blob` failed!
+            let blob_mid: [u8; 32] = [0u8; 32]
+            assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut blob_mid) == 32i64
+            if decode_world_clock(blob_mid) is .Some(c_mid) {
+                assert c_mid.world_epoch == ep0 && c_mid.world_sim_tick == 25u64
+            } else {
+                assert false
+            }
+
+            // Re-enable saves (`/save-on`): because `save_retry == true`, the VERY NEXT
+            // `on_server_tick()` (tick 31, well short of +20 ticks) must immediately flush!
+            std.sync.Shared.with_mutex<PulseTestSaveGate, ()>(gate, |mut g: PulseTestSaveGate| {
+                g.reject_save = false
+            })
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+
+            let blob_ok: [u8; 32] = [0u8; 32]
+            assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut blob_ok) == 32i64
+            if decode_world_clock(blob_ok) is .Some(c_ok) {
+                assert c_ok.world_epoch == ep0 && c_ok.world_sim_tick == 31u64
+            } else {
+                assert false
+            }
+
+            on_shutdown()
+        }
+    }
+}

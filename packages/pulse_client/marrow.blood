@@ -1,7 +1,7 @@
 Kit {
     id: "pulse-client"
     name: "Pulse Client Kit"
-    version: "0.3.3"
+    version: "0.3.4"
     description: "Zero-dependency Marrow client helper for Pulse: ergonomic builders, binary codecs, world-clock checks, two-step factory settlement, live boundary taps, and 1-line ActivityClient registration for pulse-activity."
     license: "MIT"
     authors: ["FloorIsGround"]

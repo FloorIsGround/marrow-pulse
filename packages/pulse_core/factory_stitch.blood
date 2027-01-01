@@ -10,7 +10,10 @@ namespace pulse_core
 //   - zero cross-mod compile/runtime dependencies,
 //   - exact 0-bit parity with tick-by-tick simulation,
 //   - zero retroactive cross-mod credit on staggered unloads,
-//   - exact per-`(domain, resource_key, meta_id)` zero-sum `PortDelta`s (`sum == 0`),
+//   - exact per-`(domain, resource_key, meta_id)` zero-sum `PortDelta`s (`sum == 0`
+//     whenever each owner's net delta fits in `[-i64::MAX, +i64::MAX]`, with symmetric
+//     `±i64::MAX` clamping beyond `9.22 × 10^18` units while underlying slot stocks
+//     always remain strictly conserved),
 //   - zero-duplication `CLAIM_ONLY` break guards and clean `DETACH` partial reloads.
 
 /// Sentinel `FactoryBoundaryPort.face` value indicating a wireless / cross-dimensional
@@ -236,6 +239,11 @@ pub struct SharedFactoryGraph {
     priv channel_idx: Map<SimPortKey, u64>
     priv channel_lists: Vec<Vec<FactoryPortOwner>>
     priv free_channel_lists: Vec<u64>
+    priv visit_gen: Vec<u64>
+    priv cur_visit_gen: u64
+    priv comp_pos_gen: Vec<u64>
+    priv comp_pos_val: Vec<u64>
+    priv cur_comp_gen: u64
 }
 
 pub fn SharedFactoryGraph.new() -> SharedFactoryGraph {
@@ -247,6 +255,11 @@ pub fn SharedFactoryGraph.new() -> SharedFactoryGraph {
         channel_idx: Map.new<SimPortKey, u64>(),
         channel_lists: Vec.new<Vec<FactoryPortOwner>>(),
         free_channel_lists: Vec.new<u64>(),
+        visit_gen: Vec.new<u64>(),
+        cur_visit_gen: 0u64,
+        comp_pos_gen: Vec.new<u64>(),
+        comp_pos_val: Vec.new<u64>(),
+        cur_comp_gen: 0u64,
     }
 }
 
@@ -258,6 +271,11 @@ pub fn SharedFactoryGraph.clear(mut g: SharedFactoryGraph) {
     g.channel_idx.clear()
     g.channel_lists.clear()
     g.free_channel_lists.clear()
+    g.visit_gen.clear()
+    g.cur_visit_gen = 0u64
+    g.comp_pos_gen.clear()
+    g.comp_pos_val.clear()
+    g.cur_comp_gen = 0u64
 }
 
 priv fn fgraph_find_subgraph(g: SharedFactoryGraph, caller_slot: u32, subgraph_id: u64) -> Option<u64> {
@@ -320,6 +338,11 @@ priv fn fgraph_compact_subgraphs_if_needed(mut g: SharedFactoryGraph) {
         }
     }
     g.subgraphs = move fresh
+    g.visit_gen.clear()
+    g.cur_visit_gen = 0u64
+    g.comp_pos_gen.clear()
+    g.comp_pos_val.clear()
+    g.cur_comp_gen = 0u64
 }
 
 pub fn SharedFactoryGraph.subgraph_count(g: SharedFactoryGraph) -> u64 {
@@ -337,27 +360,27 @@ priv fn fport_key_of(p: FactoryBoundaryPort) -> SimPortKey {
     }
 }
 
-priv fn fport_opposite_key(p: FactoryBoundaryPort) -> Option<SimPortKey> {
-    if p.face > 5u8 {
+priv fn fport_opposite_key_raw(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> Option<SimPortKey> {
+    if face > 5u8 {
         return .None
     }
-    let nx: i32 = p.x
-    let ny: i32 = p.y
-    let nz: i32 = p.z
-    let opp: u8 = p.face ^ 1u8
-    if p.face == 0u8 {
+    let nx: i32 = x
+    let ny: i32 = y
+    let nz: i32 = z
+    let opp: u8 = face ^ 1u8
+    if face == 0u8 {
         if ny == -2_147_483_648i32 { return .None }
         ny -= 1i32
-    } else if p.face == 1u8 {
+    } else if face == 1u8 {
         if ny == 2_147_483_647i32 { return .None }
         ny += 1i32
-    } else if p.face == 2u8 {
+    } else if face == 2u8 {
         if nz == -2_147_483_648i32 { return .None }
         nz -= 1i32
-    } else if p.face == 3u8 {
+    } else if face == 3u8 {
         if nz == 2_147_483_647i32 { return .None }
         nz += 1i32
-    } else if p.face == 4u8 {
+    } else if face == 4u8 {
         if nx == -2_147_483_648i32 { return .None }
         nx -= 1i32
     } else {
@@ -365,13 +388,17 @@ priv fn fport_opposite_key(p: FactoryBoundaryPort) -> Option<SimPortKey> {
         nx += 1i32
     }
     .Some(SimPortKey {
-        dim: p.dim,
+        dim,
         x: nx,
         y: ny,
         z: nz,
         face: opp,
-        domain: p.domain.to_u64(),
+        domain: domain.to_u64(),
     })
+}
+
+priv fn fport_opposite_key(p: FactoryBoundaryPort) -> Option<SimPortKey> {
+    fport_opposite_key_raw(p.dim, p.x, p.y, p.z, p.face, p.domain)
 }
 
 priv fn fnode_clone(n: FactoryNode) -> FactoryNode {
@@ -423,6 +450,40 @@ priv fn vec_contains_u64(v: Vec<u64>, x: u64) -> bool {
     false
 }
 
+/// Zero-allocation exact compatibility predicate matching `combine_port_filters(...) is .Some(_)`.
+priv fn port_filters_compatible(
+    a_mode: u8,
+    a_keys: Vec<u64>,
+    b_mode: u8,
+    b_keys: Vec<u64>,
+) -> bool {
+    if a_mode == FILTER_NONE {
+        return !(b_mode == FILTER_WHITELIST && b_keys.is_empty())
+    }
+    if b_mode == FILTER_NONE {
+        return !(a_mode == FILTER_WHITELIST && a_keys.is_empty())
+    }
+    if a_mode == FILTER_WHITELIST && b_mode == FILTER_WHITELIST {
+        for i in 0u64..a_keys.len() {
+            if vec_contains_u64(b_keys, a_keys[i]) { return true }
+        }
+        return false
+    }
+    if a_mode == FILTER_WHITELIST && b_mode == FILTER_BLACKLIST {
+        for i in 0u64..a_keys.len() {
+            if !vec_contains_u64(b_keys, a_keys[i]) { return true }
+        }
+        return false
+    }
+    if a_mode == FILTER_BLACKLIST && b_mode == FILTER_WHITELIST {
+        for i in 0u64..b_keys.len() {
+            if !vec_contains_u64(a_keys, b_keys[i]) { return true }
+        }
+        return false
+    }
+    true
+}
+
 /// Computes the exact intersection of sender (`a_mode`, `a_keys`) and receiver (`b_mode`, `b_keys`) filters.
 /// Returns `.None` when the intersection is unsatisfiable (no resource can pass both filters).
 priv fn combine_port_filters(
@@ -431,6 +492,9 @@ priv fn combine_port_filters(
     b_mode: u8,
     b_keys: Vec<u64>,
 ) -> Option<(u8, Vec<u64>)> {
+    if a_mode == FILTER_NONE && b_mode == FILTER_NONE {
+        return .Some((FILTER_NONE, Vec.new<u64>()))
+    }
     if a_mode == FILTER_NONE {
         if b_mode == FILTER_WHITELIST && b_keys.is_empty() { return .None }
         let out: Vec<u64> = Vec.with_capacity<u64>(b_keys.len())
@@ -589,20 +653,20 @@ priv fn fsubgraph_pair_stitches(
     let bp_dir: u8 = b_sg.ports[b_pi].dir_mask
     let a_to_b: bool = (ap_dir & PORT_DIR_SEND) != 0u8
         && (bp_dir & PORT_DIR_RECEIVE) != 0u8
-        && combine_port_filters(
+        && port_filters_compatible(
             a_sg.ports[a_pi].filter_mode,
             a_sg.ports[a_pi].filter_keys,
             b_sg.ports[b_pi].filter_mode,
             b_sg.ports[b_pi].filter_keys,
-        ) is .Some(_)
+        )
     let b_to_a: bool = (bp_dir & PORT_DIR_SEND) != 0u8
         && (ap_dir & PORT_DIR_RECEIVE) != 0u8
-        && combine_port_filters(
+        && port_filters_compatible(
             b_sg.ports[b_pi].filter_mode,
             b_sg.ports[b_pi].filter_keys,
             a_sg.ports[a_pi].filter_mode,
             a_sg.ports[a_pi].filter_keys,
-        ) is .Some(_)
+        )
     if a_to_b && b_to_a {
         // Passive Buffer/Container <-> Container bidirectional ping-pong suppression
         // (unless either side has recipe rules or periodic transfer pulling/pushing).
@@ -610,63 +674,244 @@ priv fn fsubgraph_pair_stitches(
             .Some(ni) => a_sg.nodes[ni].rules.is_empty() && a_sg.ports[a_pi].interval_ticks <= 1u32,
             .None => false,
         }
-        let b_passive: bool = match b_sg.node_idx_map.get_view(b_sg.ports[b_pi].node_id) {
-            .Some(ni) => b_sg.nodes[ni].rules.is_empty() && b_sg.ports[b_pi].interval_ticks <= 1u32,
-            .None => false,
-        }
-        if a_passive && b_passive {
-            return (false, false)
+        if a_passive {
+            let b_passive: bool = match b_sg.node_idx_map.get_view(b_sg.ports[b_pi].node_id) {
+                .Some(ni) => b_sg.nodes[ni].rules.is_empty() && b_sg.ports[b_pi].interval_ticks <= 1u32,
+                .None => false,
+            }
+            if b_passive {
+                return (false, false)
+            }
         }
     }
     (a_to_b, b_to_a)
 }
 
-priv fn fgraph_collect_peer_owners(g: SharedFactoryGraph, p: FactoryBoundaryPort) -> Vec<FactoryPortOwner> {
-    if p.face == PORT_FACE_CHANNEL {
-        let pk: SimPortKey = fport_key_of(p)
-        if g.channel_idx.get_view(pk) is .Some(ci) {
-            // `g.channel_lists[ci]` is maintained strictly sorted in-place on insert/remove!
-            let n: u64 = g.channel_lists[ci].len()
-            let out: Vec<FactoryPortOwner> = Vec.with_capacity<FactoryPortOwner>(n)
-            for i in 0u64..n {
-                out.push(g.channel_lists[ci][i])
+priv fn fgraph_has_stitched_peer(g: SharedFactoryGraph, idx: u64) -> bool {
+    let n_ports: u64 = g.subgraphs[idx].ports.len()
+    for pi in 0u64..n_ports {
+        if g.subgraphs[idx].ports[pi].face == PORT_FACE_CHANNEL {
+            let pk: SimPortKey = fport_key_of(g.subgraphs[idx].ports[pi])
+            if g.channel_idx.get_view(pk) is .Some(ci) {
+                let n_ch: u64 = g.channel_lists[ci].len()
+                for k in 0u64..n_ch {
+                    let po: FactoryPortOwner = g.channel_lists[ci][k]
+                    if fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) is .Some(peer_idx) {
+                        if peer_idx != idx {
+                            let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(
+                                g.subgraphs[idx],
+                                pi,
+                                g.subgraphs[peer_idx],
+                                po.port_idx,
+                            )
+                            if ab || ba {
+                                return true
+                            }
+                        }
+                    }
+                }
             }
-            return out
+        } else if fport_opposite_key(g.subgraphs[idx].ports[pi]) is .Some(opp) {
+            if fgraph_find_port(g, opp) is .Some(po) {
+                if fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) is .Some(peer_idx) {
+                    if peer_idx != idx {
+                        let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(
+                            g.subgraphs[idx],
+                            pi,
+                            g.subgraphs[peer_idx],
+                            po.port_idx,
+                        )
+                        if ab || ba {
+                            return true
+                        }
+                    }
+                }
+            }
         }
-        return Vec.new<FactoryPortOwner>()
     }
-    let out: Vec<FactoryPortOwner> = Vec.new<FactoryPortOwner>()
-    if fport_opposite_key(p) is .Some(opp) {
-        if fgraph_find_port(g, opp) is .Some(po) {
-            out.push(po)
-        }
-    }
-    out
+    false
 }
 
-priv fn fgraph_collect_component(g: SharedFactoryGraph, start_idx: u64) -> Vec<u64> {
-    let visited: Map<u64, bool> = Map.new<u64, bool>()
-    let queue: Vec<u64> = Vec.new<u64>()
-    let comp: Vec<u64> = Vec.new<u64>()
-    visited.insert(start_idx, true)
-    queue.push(start_idx)
+priv fn fcomp_gt(g: SharedFactoryGraph, a_idx: u64, b_idx: u64) -> bool {
+    let aslot: u32 = g.subgraphs[a_idx].caller_slot
+    let bslot: u32 = g.subgraphs[b_idx].caller_slot
+    aslot > bslot || (aslot == bslot && g.subgraphs[a_idx].subgraph_id > g.subgraphs[b_idx].subgraph_id)
+}
+
+priv fn fcomp_sift_down(g: SharedFactoryGraph, mut comp: Vec<u64>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_i: u64 = root
+        if fcomp_gt(g, comp[child], comp[swap_i]) {
+            swap_i = child
+        }
+        if child + 1u64 < end && fcomp_gt(g, comp[child + 1u64], comp[swap_i]) {
+            swap_i = child + 1u64
+        }
+        if swap_i == root {
+            return
+        }
+        let tmp: u64 = comp[root]
+        comp[root] = comp[swap_i]
+        comp[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+/// Deterministic `O(C log C)` heapsort of subgraph indices by `(caller_slot, subgraph_id)`.
+priv fn fgraph_sort_component(g: SharedFactoryGraph, mut comp: Vec<u64>) {
+    let n: u64 = comp.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        fcomp_sift_down(g, mut comp, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u64 = comp[end]
+        comp[end] = comp[0u64]
+        comp[0u64] = tmp
+        fcomp_sift_down(g, mut comp, 0u64, end)
+    }
+}
+
+priv fn fdelta_gt(a: PortDelta, b: PortDelta) -> bool {
+    a.res.domain > b.res.domain
+        || (a.res.domain == b.res.domain && a.res.resource_key > b.res.resource_key)
+        || (a.res.domain == b.res.domain && a.res.resource_key == b.res.resource_key && a.res.meta_id > b.res.meta_id)
+}
+
+priv fn fdelta_sift_down(mut deltas: Vec<PortDelta>, start: u64, end: u64) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let swap_i: u64 = root
+        if fdelta_gt(deltas[child], deltas[swap_i]) {
+            swap_i = child
+        }
+        if child + 1u64 < end && fdelta_gt(deltas[child + 1u64], deltas[swap_i]) {
+            swap_i = child + 1u64
+        }
+        if swap_i == root {
+            return
+        }
+        let tmp: PortDelta = deltas[root]
+        deltas[root] = deltas[swap_i]
+        deltas[swap_i] = tmp
+        root = swap_i
+    }
+}
+
+priv fn fgraph_sort_deltas(mut deltas: Vec<PortDelta>) {
+    let n: u64 = deltas.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        fdelta_sift_down(mut deltas, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: PortDelta = deltas[end]
+        deltas[end] = deltas[0u64]
+        deltas[0u64] = tmp
+        fdelta_sift_down(mut deltas, 0u64, end)
+    }
+}
+
+priv fn fgraph_next_visit_gen(mut g: SharedFactoryGraph) -> u64 {
+    let need: u64 = g.subgraphs.len()
+    if g.cur_visit_gen == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        for i in 0u64..g.visit_gen.len() {
+            g.visit_gen[i] = 0u64
+        }
+        g.cur_visit_gen = 1u64
+    } else {
+        g.cur_visit_gen += 1u64
+    }
+    if g.visit_gen.len() < need {
+        g.visit_gen.reserve(need - g.visit_gen.len())
+        while g.visit_gen.len() < need {
+            g.visit_gen.push(0u64)
+        }
+    }
+    g.cur_visit_gen
+}
+
+priv fn fgraph_next_comp_gen(mut g: SharedFactoryGraph) -> u64 {
+    let need: u64 = g.subgraphs.len()
+    if g.cur_comp_gen == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        for i in 0u64..g.comp_pos_gen.len() {
+            g.comp_pos_gen[i] = 0u64
+        }
+        g.cur_comp_gen = 1u64
+    } else {
+        g.cur_comp_gen += 1u64
+    }
+    if g.comp_pos_gen.len() < need {
+        let extra: u64 = need - g.comp_pos_gen.len()
+        g.comp_pos_gen.reserve(extra)
+        g.comp_pos_val.reserve(extra)
+        while g.comp_pos_gen.len() < need {
+            g.comp_pos_gen.push(0u64)
+            g.comp_pos_val.push(0u64)
+        }
+    }
+    g.cur_comp_gen
+}
+
+priv fn fgraph_collect_component(mut g: SharedFactoryGraph, start_idx: u64) -> Vec<u64> {
+    let vgen: u64 = fgraph_next_visit_gen(mut g)
+    let visited_ch_unfiltered: Map<(u64, u8), bool> = Map.new<(u64, u8), bool>()
+    let comp: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    g.visit_gen[start_idx] = vgen
+    comp.push(start_idx)
 
     let head: u64 = 0u64
-    while head < queue.len() {
-        let cur: u64 = queue[head]
+    while head < comp.len() {
+        let cur: u64 = comp[head]
         head += 1u64
-        comp.push(cur)
 
         let n_ports: u64 = g.subgraphs[cur].ports.len()
         for pi in 0u64..n_ports {
             if g.subgraphs[cur].ports[pi].face == PORT_FACE_CHANNEL {
                 let pk: SimPortKey = fport_key_of(g.subgraphs[cur].ports[pi])
                 if g.channel_idx.get_view(pk) is .Some(ci) {
+                    let is_unfiltered: bool = g.subgraphs[cur].ports[pi].filter_mode == FILTER_NONE
+                    let dir_bits: u8 = g.subgraphs[cur].ports[pi].dir_mask & (PORT_DIR_SEND | PORT_DIR_RECEIVE)
+                    let cur_passive_both: bool = if dir_bits == PORT_DIR_BOTH {
+                        match g.subgraphs[cur].node_idx_map.get_view(g.subgraphs[cur].ports[pi].node_id) {
+                            .Some(ni) => g.subgraphs[cur].nodes[ni].rules.is_empty() && g.subgraphs[cur].ports[pi].interval_ticks <= 1u32,
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    }
+                    // Only memoize unfiltered channel scans when `cur` cannot be suppressed by
+                    // passive bidirectional suppression (`a_passive && b_passive`), so an active
+                    // peer on the same channel is never skipped after a passive peer visits first.
+                    if is_unfiltered && !cur_passive_both {
+                        let send_need: bool = (dir_bits & PORT_DIR_SEND) != 0u8 && !visited_ch_unfiltered.contains((ci, PORT_DIR_SEND))
+                        let recv_need: bool = (dir_bits & PORT_DIR_RECEIVE) != 0u8 && !visited_ch_unfiltered.contains((ci, PORT_DIR_RECEIVE))
+                        if !send_need && !recv_need {
+                            continue
+                        }
+                        if send_need { visited_ch_unfiltered.insert((ci, PORT_DIR_SEND), true) }
+                        if recv_need { visited_ch_unfiltered.insert((ci, PORT_DIR_RECEIVE), true) }
+                    }
                     let n_ch: u64 = g.channel_lists[ci].len()
                     for k in 0u64..n_ch {
                         let po: FactoryPortOwner = g.channel_lists[ci][k]
                         if fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) is .Some(peer_idx) {
-                            if peer_idx != cur && !visited.contains(peer_idx) {
+                            if peer_idx != cur && g.visit_gen[peer_idx] != vgen {
                                 let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(
                                     g.subgraphs[cur],
                                     pi,
@@ -674,8 +919,8 @@ priv fn fgraph_collect_component(g: SharedFactoryGraph, start_idx: u64) -> Vec<u
                                     po.port_idx,
                                 )
                                 if ab || ba {
-                                    visited.insert(peer_idx, true)
-                                    queue.push(peer_idx)
+                                    g.visit_gen[peer_idx] = vgen
+                                    comp.push(peer_idx)
                                 }
                             }
                         }
@@ -684,7 +929,7 @@ priv fn fgraph_collect_component(g: SharedFactoryGraph, start_idx: u64) -> Vec<u
             } else if fport_opposite_key(g.subgraphs[cur].ports[pi]) is .Some(opp) {
                 if fgraph_find_port(g, opp) is .Some(po) {
                     if fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) is .Some(peer_idx) {
-                        if peer_idx != cur && !visited.contains(peer_idx) {
+                        if peer_idx != cur && g.visit_gen[peer_idx] != vgen {
                             let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(
                                 g.subgraphs[cur],
                                 pi,
@@ -692,8 +937,8 @@ priv fn fgraph_collect_component(g: SharedFactoryGraph, start_idx: u64) -> Vec<u
                                 po.port_idx,
                             )
                             if ab || ba {
-                                visited.insert(peer_idx, true)
-                                queue.push(peer_idx)
+                                g.visit_gen[peer_idx] = vgen
+                                comp.push(peer_idx)
                             }
                         }
                     }
@@ -702,29 +947,81 @@ priv fn fgraph_collect_component(g: SharedFactoryGraph, start_idx: u64) -> Vec<u
         }
     }
 
-    // Deterministic sort by `(caller_slot, subgraph_id)`.
-    let n: u64 = comp.len()
-    let i: u64 = 1u64
-    while i < n {
-        let key_idx: u64 = comp[i]
-        let ks: u32 = g.subgraphs[key_idx].caller_slot
-        let ki: u64 = g.subgraphs[key_idx].subgraph_id
-        let j: u64 = i
-        while j > 0u64 {
-            let prev_idx: u64 = comp[j - 1u64]
-            let ps: u32 = g.subgraphs[prev_idx].caller_slot
-            let pi: u64 = g.subgraphs[prev_idx].subgraph_id
-            if ps > ks || (ps == ks && pi > ki) {
-                comp[j] = prev_idx
-                j -= 1u64
-            } else {
-                break
-            }
-        }
-        comp[j] = key_idx
-        i += 1u64
-    }
+    // Deterministic `O(C log C)` sort by `(caller_slot, subgraph_id)`.
+    fgraph_sort_component(g, mut comp)
     comp
+}
+
+@derive(Copy, Eq)
+priv struct U192 {
+    priv w2: u64
+    priv w1: u64
+    priv w0: u64
+}
+
+@derive(Copy, Eq)
+priv struct FlowAccU192 {
+    priv in_sum: U192
+    priv out_sum: U192
+}
+
+priv fn u192_zero() -> U192 {
+    U192 { w2: 0u64, w1: 0u64, w0: 0u64 }
+}
+
+priv fn u192_add_u128(a: U192, hi: u64, lo: u64) -> U192 {
+    let mx: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let (c0, w0): (u64, u64) = if lo > mx - a.w0 {
+        (1u64, lo - (mx - a.w0) - 1u64)
+    } else {
+        (0u64, a.w0 + lo)
+    }
+    let (c1a, t1): (u64, u64) = if hi > mx - a.w1 {
+        (1u64, hi - (mx - a.w1) - 1u64)
+    } else {
+        (0u64, a.w1 + hi)
+    }
+    let (c1b, w1): (u64, u64) = if c0 > mx - t1 {
+        (1u64, c0 - (mx - t1) - 1u64)
+    } else {
+        (0u64, t1 + c0)
+    }
+    let c1: u64 = c1a + c1b
+    if c1 > mx - a.w2 {
+        U192 { w2: mx, w1: mx, w0: mx }
+    } else {
+        U192 { w2: a.w2 + c1, w1, w0 }
+    }
+}
+
+priv fn u192_gt(a: U192, b: U192) -> bool {
+    a.w2 > b.w2 || (a.w2 == b.w2 && (a.w1 > b.w1 || (a.w1 == b.w1 && a.w0 > b.w0)))
+}
+
+priv fn u192_sub_clamped_u64(a: U192, b: U192) -> u64 {
+    // Caller guarantees `a >= b`.
+    let mx: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let (b0, d0): (u64, u64) = if a.w0 >= b.w0 {
+        (0u64, a.w0 - b.w0)
+    } else {
+        (1u64, (mx - b.w0) + 1u64 + a.w0)
+    }
+    let (b1a, t1): (u64, u64) = if a.w1 >= b.w1 {
+        (0u64, a.w1 - b.w1)
+    } else {
+        (1u64, (mx - b.w1) + 1u64 + a.w1)
+    }
+    let (b1b, d1): (u64, u64) = if t1 >= b0 {
+        (0u64, t1 - b0)
+    } else {
+        (1u64, (mx - b0) + 1u64 + t1)
+    }
+    let d2: u64 = a.w2 - b.w2 - (b1a + b1b)
+    if d2 > 0u64 || d1 > 0u64 {
+        mx
+    } else {
+        d0
+    }
 }
 
 priv fn fgraph_add_pending_delta(mut sg: FactorySubgraph, res: ResourceTuple, add_in: u64, sub_out: u64) {
@@ -770,12 +1067,19 @@ priv fn fgraph_settle_component_to(
         false
     }
     if epoch_mismatch {
+        let all_elig_ep: bool = for ci in 0u64..comp.len() {
+            if !g.subgraphs[comp[ci]].offscreen_eligible {
+                break false
+            }
+        } else {
+            true
+        }
         let reset_tap: u64 = sat_add_u64_full(target_world_tick, 1u64)
         for ci in 0u64..comp.len() {
             let idx: u64 = comp[ci]
             g.subgraphs[idx].world_epoch = world_epoch
             g.subgraphs[idx].last_settled_world_tick = target_world_tick
-            g.subgraphs[idx].peers_synced = g.subgraphs[idx].offscreen_eligible
+            g.subgraphs[idx].peers_synced = all_elig_ep
             g.subgraphs[idx].pending_simulated_ticks = 0u64
             g.subgraphs[idx].pending_deltas.clear()
             g.subgraphs[idx].pending_peer_links = 0u16
@@ -799,6 +1103,9 @@ priv fn fgraph_settle_component_to(
     // peers can never be double-advanced even if a direct API caller bypasses uniform pre-settlement.
     let anchor: u64 = g.subgraphs[comp[0u64]].last_settled_world_tick
     let all_eligible: bool = true
+    let total_nodes: u64 = 0u64
+    let total_internal_edges: u64 = 0u64
+    let total_ports: u64 = 0u64
     for ci in 0u64..comp.len() {
         let idx: u64 = comp[ci]
         if g.subgraphs[idx].last_settled_world_tick > anchor {
@@ -807,6 +1114,9 @@ priv fn fgraph_settle_component_to(
         if !g.subgraphs[idx].offscreen_eligible {
             all_eligible = false
         }
+        total_nodes += g.subgraphs[idx].nodes.len()
+        total_internal_edges += g.subgraphs[idx].edges.len()
+        total_ports += g.subgraphs[idx].ports.len()
     }
 
     let raw_delta: u64 = if target_world_tick > anchor { target_world_tick - anchor } else { 0u64 }
@@ -849,23 +1159,24 @@ priv fn fgraph_settle_component_to(
         )
     }
 
-    // Build stitched temporary `FactoryGraph` with unique global node IDs `1..M`.
-    let fg: FactoryGraph = FactoryGraph.new()
-    let comp_pos_of_sg: Map<u64, u64> = Map.new<u64, u64>()
+    // Build stitched temporary `FactoryGraph` with dense global node IDs `1..=M`.
+    let fg: FactoryGraph = FactoryGraph.new_dense(total_nodes, total_internal_edges + total_ports)
+    let cgen: u64 = fgraph_next_comp_gen(mut g)
     let sg_node_base: Vec<u64> = Vec.with_capacity<u64>(comp.len())
     let sg_edge_base: Vec<u64> = Vec.with_capacity<u64>(comp.len())
-    let gid_owner_ci: Vec<u64> = Vec.new<u64>()
+    let gid_owner_ci: Vec<u64> = Vec.with_capacity<u64>(total_nodes)
     let next_gid: u64 = 1u64
 
     for ci in 0u64..comp.len() {
         let idx: u64 = comp[ci]
-        comp_pos_of_sg.insert(idx, ci)
+        g.comp_pos_gen[idx] = cgen
+        g.comp_pos_val[idx] = ci
         sg_node_base.push(next_gid)
         let nn: u64 = g.subgraphs[idx].nodes.len()
         for ni in 0u64..nn {
             let nd: FactoryNode = fnode_clone(g.subgraphs[idx].nodes[ni])
             nd.id = next_gid
-            fg.upsert_node(move nd)
+            fg.push_stitched_node(move nd)
             gid_owner_ci.push(ci)
             next_gid += 1u64
         }
@@ -887,7 +1198,7 @@ priv fn fgraph_settle_component_to(
         }
     }
 
-    // Add cross-subgraph stitched boundary port edges.
+    // Add cross-subgraph stitched boundary port edges without temporary peer Vec copies.
     let peer_links: u16 = 0u16
     let stitched_port_edges: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
     for ci in 0u64..comp.len() {
@@ -895,80 +1206,177 @@ priv fn fgraph_settle_component_to(
         let base_a: u64 = sg_node_base[ci]
         let n_ports: u64 = g.subgraphs[idx].ports.len()
         for pi in 0u64..n_ports {
-            let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, g.subgraphs[idx].ports[pi])
-            for pk_i in 0u64..peers.len() {
-                let po: FactoryPortOwner = peers[pk_i]
-                let .Some(peer_idx) = fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) else { continue }
-                if peer_idx == idx {
-                    continue
-                }
-                let .Some(peer_ci) = comp_pos_of_sg.get_view(peer_idx) else { continue }
-                let (a_to_b, _): (bool, bool) = fsubgraph_pair_stitches(
-                    g.subgraphs[idx],
-                    pi,
-                    g.subgraphs[peer_idx],
-                    po.port_idx,
-                )
-                if !a_to_b {
-                    continue
-                }
-                let .Some(local_fi) = g.subgraphs[idx].node_idx_map.get_view(g.subgraphs[idx].ports[pi].node_id) else { continue }
-                let .Some(local_ti) = g.subgraphs[peer_idx].node_idx_map.get_view(g.subgraphs[peer_idx].ports[po.port_idx].node_id) else { continue }
+            let ap_dir: u8 = g.subgraphs[idx].ports[pi].dir_mask
+            if (ap_dir & PORT_DIR_SEND) == 0u8 {
+                continue
+            }
+            let .Some(local_fi) = g.subgraphs[idx].node_idx_map.get_view(g.subgraphs[idx].ports[pi].node_id) else { continue }
+            let iv_a_raw: u32 = g.subgraphs[idx].ports[pi].interval_ticks
+            let iv_a: u32 = if iv_a_raw == 0u32 { 1u32 } else { iv_a_raw }
+            let a_can_recv: bool = (ap_dir & PORT_DIR_RECEIVE) != 0u8
+            let a_passive: bool = a_can_recv && g.subgraphs[idx].nodes[local_fi].rules.is_empty() && iv_a <= 1u32
+            let rate_a: u64 = g.subgraphs[idx].ports[pi].max_rate
+            let prio_a: i32 = g.subgraphs[idx].ports[pi].priority
+            let ph_a: u32 = g.subgraphs[idx].ports[pi].phase_ticks
+            let dom_a: u8 = g.subgraphs[idx].ports[pi].domain
+            let smask_a: u64 = g.subgraphs[idx].ports[pi].slot_mask
+            let fmode_a: u8 = g.subgraphs[idx].ports[pi].filter_mode
 
-                let .Some((f_mode, f_keys)) = combine_port_filters(
-                    g.subgraphs[idx].ports[pi].filter_mode,
-                    g.subgraphs[idx].ports[pi].filter_keys,
-                    g.subgraphs[peer_idx].ports[po.port_idx].filter_mode,
-                    g.subgraphs[peer_idx].ports[po.port_idx].filter_keys,
-                ) else { continue }
+            if g.subgraphs[idx].ports[pi].face == PORT_FACE_CHANNEL {
+                let pk: SimPortKey = fport_key_of(g.subgraphs[idx].ports[pi])
+                if g.channel_idx.get_view(pk) is .Some(ch_i) {
+                    let n_ch: u64 = g.channel_lists[ch_i].len()
+                    for pk_i in 0u64..n_ch {
+                        let po: FactoryPortOwner = g.channel_lists[ch_i][pk_i]
+                        let .Some(peer_idx) = fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) else { continue }
+                        if peer_idx == idx || g.comp_pos_gen[peer_idx] != cgen {
+                            continue
+                        }
+                        let peer_ci: u64 = g.comp_pos_val[peer_idx]
+                        let bp_dir: u8 = g.subgraphs[peer_idx].ports[po.port_idx].dir_mask
+                        if (bp_dir & PORT_DIR_RECEIVE) == 0u8 {
+                            continue
+                        }
+                        let .Some(local_ti) = g.subgraphs[peer_idx].node_idx_map.get_view(g.subgraphs[peer_idx].ports[po.port_idx].node_id) else { continue }
+                        let iv_b_raw: u32 = g.subgraphs[peer_idx].ports[po.port_idx].interval_ticks
+                        let iv_b: u32 = if iv_b_raw == 0u32 { 1u32 } else { iv_b_raw }
+                        if a_passive && (bp_dir & PORT_DIR_SEND) != 0u8 && iv_b <= 1u32 && g.subgraphs[peer_idx].nodes[local_ti].rules.is_empty() {
+                            if port_filters_compatible(
+                                g.subgraphs[peer_idx].ports[po.port_idx].filter_mode,
+                                g.subgraphs[peer_idx].ports[po.port_idx].filter_keys,
+                                fmode_a,
+                                g.subgraphs[idx].ports[pi].filter_keys,
+                            ) {
+                                continue
+                            }
+                        }
+                        let .Some((f_mode, f_keys)) = combine_port_filters(
+                            fmode_a,
+                            g.subgraphs[idx].ports[pi].filter_keys,
+                            g.subgraphs[peer_idx].ports[po.port_idx].filter_mode,
+                            g.subgraphs[peer_idx].ports[po.port_idx].filter_keys,
+                        ) else { continue }
 
-                let rate_a: u64 = g.subgraphs[idx].ports[pi].max_rate
-                let rate_b: u64 = g.subgraphs[peer_idx].ports[po.port_idx].max_rate
-                let eff_rate: u64 = if rate_a == 0u64 {
-                    rate_b
-                } else if rate_b == 0u64 {
-                    rate_a
-                } else {
-                    std.num.min(rate_a, rate_b)
-                }
-                let iv_a: u32 = if g.subgraphs[idx].ports[pi].interval_ticks == 0u32 { 1u32 } else { g.subgraphs[idx].ports[pi].interval_ticks }
-                let iv_b: u32 = if g.subgraphs[peer_idx].ports[po.port_idx].interval_ticks == 0u32 { 1u32 } else { g.subgraphs[peer_idx].ports[po.port_idx].interval_ticks }
-                let eff_iv: u32 = if iv_a >= iv_b { iv_a } else { iv_b }
-                let eff_ph: u32 = if iv_a >= iv_b { g.subgraphs[idx].ports[pi].phase_ticks % eff_iv } else { g.subgraphs[peer_idx].ports[po.port_idx].phase_ticks % eff_iv }
-                let eff_prio: i32 = if g.subgraphs[idx].ports[pi].priority >= g.subgraphs[peer_idx].ports[po.port_idx].priority {
-                    g.subgraphs[idx].ports[pi].priority
-                } else {
-                    g.subgraphs[peer_idx].ports[po.port_idx].priority
-                }
+                        let rate_b: u64 = g.subgraphs[peer_idx].ports[po.port_idx].max_rate
+                        let eff_rate: u64 = if rate_a == 0u64 {
+                            rate_b
+                        } else if rate_b == 0u64 {
+                            rate_a
+                        } else {
+                            std.num.min(rate_a, rate_b)
+                        }
+                        let eff_iv: u32 = if iv_a >= iv_b { iv_a } else { iv_b }
+                        let eff_ph: u32 = if iv_a >= iv_b { ph_a % eff_iv } else { g.subgraphs[peer_idx].ports[po.port_idx].phase_ticks % eff_iv }
+                        let prio_b: i32 = g.subgraphs[peer_idx].ports[po.port_idx].priority
+                        let eff_prio: i32 = if prio_a >= prio_b { prio_a } else { prio_b }
 
-                let fg_edge_idx: u64 = fg.edges.len()
-                fg.add_edge(FactoryEdge {
-                    from_id: base_a + local_fi,
-                    to_id: sg_node_base[peer_ci] + local_ti,
-                    domain: g.subgraphs[idx].ports[pi].domain,
-                    max_rate: eff_rate,
-                    interval_ticks: eff_iv,
-                    phase_ticks: eff_ph,
-                    priority: eff_prio,
-                    filter_mode: f_mode,
-                    filter_keys: move f_keys,
-                    src_slot_mask: g.subgraphs[idx].ports[pi].slot_mask,
-                    dst_slot_mask: g.subgraphs[peer_idx].ports[po.port_idx].slot_mask,
-                    flags: FEDGE_FLAG_ENABLED,
-                })
-                if iv_a >= iv_b {
-                    stitched_port_edges.push((idx, pi, fg_edge_idx))
-                } else {
-                    stitched_port_edges.push((peer_idx, po.port_idx, fg_edge_idx))
+                        let fg_edge_idx: u64 = fg.edges.len()
+                        fg.add_edge(FactoryEdge {
+                            from_id: base_a + local_fi,
+                            to_id: sg_node_base[peer_ci] + local_ti,
+                            domain: dom_a,
+                            max_rate: eff_rate,
+                            interval_ticks: eff_iv,
+                            phase_ticks: eff_ph,
+                            priority: eff_prio,
+                            filter_mode: f_mode,
+                            filter_keys: move f_keys,
+                            src_slot_mask: smask_a,
+                            dst_slot_mask: g.subgraphs[peer_idx].ports[po.port_idx].slot_mask,
+                            flags: FEDGE_FLAG_ENABLED,
+                        })
+                        if eff_iv > 1u32 {
+                            if iv_a >= iv_b {
+                                stitched_port_edges.push((idx, pi, fg_edge_idx))
+                            } else {
+                                stitched_port_edges.push((peer_idx, po.port_idx, fg_edge_idx))
+                            }
+                        }
+                        if peer_links < 0xFFFFu16 {
+                            peer_links += 1u16
+                        }
+                    }
                 }
-                if peer_links < 0xFFFFu16 {
-                    peer_links += 1u16
+            } else if fport_opposite_key(g.subgraphs[idx].ports[pi]) is .Some(opp) {
+                if fgraph_find_port(g, opp) is .Some(po) {
+                    if fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) is .Some(peer_idx) {
+                        if peer_idx != idx && g.comp_pos_gen[peer_idx] == cgen {
+                            let peer_ci: u64 = g.comp_pos_val[peer_idx]
+                            let bp_dir: u8 = g.subgraphs[peer_idx].ports[po.port_idx].dir_mask
+                            if (bp_dir & PORT_DIR_RECEIVE) != 0u8 {
+                                if g.subgraphs[peer_idx].node_idx_map.get_view(g.subgraphs[peer_idx].ports[po.port_idx].node_id) is .Some(local_ti) {
+                                    let iv_b_raw: u32 = g.subgraphs[peer_idx].ports[po.port_idx].interval_ticks
+                                    let iv_b: u32 = if iv_b_raw == 0u32 { 1u32 } else { iv_b_raw }
+                                    let suppressed: bool = a_passive
+                                        && (bp_dir & PORT_DIR_SEND) != 0u8
+                                        && iv_b <= 1u32
+                                        && g.subgraphs[peer_idx].nodes[local_ti].rules.is_empty()
+                                        && port_filters_compatible(
+                                            g.subgraphs[peer_idx].ports[po.port_idx].filter_mode,
+                                            g.subgraphs[peer_idx].ports[po.port_idx].filter_keys,
+                                            fmode_a,
+                                            g.subgraphs[idx].ports[pi].filter_keys,
+                                        )
+                                    if !suppressed {
+                                        if combine_port_filters(
+                                            fmode_a,
+                                            g.subgraphs[idx].ports[pi].filter_keys,
+                                            g.subgraphs[peer_idx].ports[po.port_idx].filter_mode,
+                                            g.subgraphs[peer_idx].ports[po.port_idx].filter_keys,
+                                        ) is .Some((f_mode, f_keys)) {
+                                            let rate_b: u64 = g.subgraphs[peer_idx].ports[po.port_idx].max_rate
+                                            let eff_rate: u64 = if rate_a == 0u64 {
+                                                rate_b
+                                            } else if rate_b == 0u64 {
+                                                rate_a
+                                            } else {
+                                                std.num.min(rate_a, rate_b)
+                                            }
+                                            let eff_iv: u32 = if iv_a >= iv_b { iv_a } else { iv_b }
+                                            let eff_ph: u32 = if iv_a >= iv_b { ph_a % eff_iv } else { g.subgraphs[peer_idx].ports[po.port_idx].phase_ticks % eff_iv }
+                                            let prio_b: i32 = g.subgraphs[peer_idx].ports[po.port_idx].priority
+                                            let eff_prio: i32 = if prio_a >= prio_b { prio_a } else { prio_b }
+
+                                            let fg_edge_idx: u64 = fg.edges.len()
+                                            fg.add_edge(FactoryEdge {
+                                                from_id: base_a + local_fi,
+                                                to_id: sg_node_base[peer_ci] + local_ti,
+                                                domain: dom_a,
+                                                max_rate: eff_rate,
+                                                interval_ticks: eff_iv,
+                                                phase_ticks: eff_ph,
+                                                priority: eff_prio,
+                                                filter_mode: f_mode,
+                                                filter_keys: move f_keys,
+                                                src_slot_mask: smask_a,
+                                                dst_slot_mask: g.subgraphs[peer_idx].ports[po.port_idx].slot_mask,
+                                                flags: FEDGE_FLAG_ENABLED,
+                                            })
+                                            if eff_iv > 1u32 {
+                                                if iv_a >= iv_b {
+                                                    stitched_port_edges.push((idx, pi, fg_edge_idx))
+                                                } else {
+                                                    stitched_port_edges.push((peer_idx, po.port_idx, fg_edge_idx))
+                                                }
+                                            }
+                                            if peer_links < 0xFFFFu16 {
+                                                peer_links += 1u16
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     let res: IslandSettleResult = fg.advance_exact(capped_delta, max_events)
+
+    // Export exact 128-bit per-edge transfers before moving slots/rules out of `fg`.
+    let xfers: Vec<(u64, u64, ResourceTuple, u64, u64)> = export_transfers_u128(fg)
 
     // Sync stitched periodic boundary port phases back to owning ports.
     for si in 0u64..stitched_port_edges.len() {
@@ -978,7 +1386,8 @@ priv fn fgraph_settle_component_to(
         }
     }
 
-    // Write back updated nodes & internal edge phases to every subgraph in the component.
+    // Move updated slot/rule buffers out of the disposable `fg` in O(1) per node
+    // (avoids deeply nested per-slot COW write chains while preserving local node IDs).
     let new_settled_tick: u64 = anchor + res.simulated_ticks + skipped_ticks
     for ci in 0u64..comp.len() {
         let idx: u64 = comp[ci]
@@ -986,10 +1395,13 @@ priv fn fgraph_settle_component_to(
         let nn: u64 = g.subgraphs[idx].nodes.len()
         for ni in 0u64..nn {
             let fg_ni: u64 = (base_gid - 1u64) + ni
-            let orig_id: u64 = g.subgraphs[idx].nodes[ni].id
-            let updated: FactoryNode = fnode_clone(fg.nodes[fg_ni])
-            updated.id = orig_id
-            g.subgraphs[idx].nodes[ni] = move updated
+            g.subgraphs[idx].nodes[ni].rr_offset = fg.nodes[fg_ni].rr_offset
+            let new_slots: Vec<FactorySlot> = std.mem.replace(mut fg.nodes[fg_ni].slots, Vec.new<FactorySlot>())
+            g.subgraphs[idx].nodes[ni].slots = move new_slots
+            if !g.subgraphs[idx].nodes[ni].rules.is_empty() {
+                let new_rules: Vec<RecipeRule> = std.mem.replace(mut fg.nodes[fg_ni].rules, Vec.new<RecipeRule>())
+                g.subgraphs[idx].nodes[ni].rules = move new_rules
+            }
         }
         let e_base: u64 = sg_edge_base[ci]
         let ne: u64 = g.subgraphs[idx].edges.len()
@@ -1009,18 +1421,52 @@ priv fn fgraph_settle_component_to(
         }
     }
 
-    // Accumulate exact per-`(domain, resource_key, meta_id)` cross-subgraph port deltas (strictly zero-sum!).
-    let xfers: Vec<EdgeTransferRecord> = fg.export_transfers()
+    // Accumulate exact per-`(owner_ci, domain, resource_key, meta_id)` cross-subgraph flows
+    // in 192-bit unsigned arithmetic and cancel opposing directions BEFORE narrowing to signed
+    // `i64` `PortDelta`s, so even `u64::MAX`-tick multi-port oscillations never overflow before
+    // cancellation.
+    let net_flows: Map<(u64, ResourceTuple), FlowAccU192> = Map.new<(u64, ResourceTuple), FlowAccU192>()
     for xi in 0u64..xfers.len() {
-        let tr: EdgeTransferRecord = xfers[xi]
-        if tr.amount == 0u64 || tr.from_id == 0u64 || tr.to_id == 0u64 {
+        let (from_id, to_id, res_t, amt_hi, amt_lo): (u64, u64, ResourceTuple, u64, u64) = xfers[xi]
+        if (amt_hi == 0u64 && amt_lo == 0u64) || from_id == 0u64 || to_id == 0u64 {
             continue
         }
-        let f_ci: u64 = gid_owner_ci[tr.from_id - 1u64]
-        let t_ci: u64 = gid_owner_ci[tr.to_id - 1u64]
+        let f_ci: u64 = gid_owner_ci[from_id - 1u64]
+        let t_ci: u64 = gid_owner_ci[to_id - 1u64]
         if f_ci != t_ci {
-            fgraph_add_pending_delta(mut g.subgraphs[comp[f_ci]], tr.res, 0u64, tr.amount)
-            fgraph_add_pending_delta(mut g.subgraphs[comp[t_ci]], tr.res, tr.amount, 0u64)
+            let fk: (u64, ResourceTuple) = (f_ci, res_t)
+            let fa: FlowAccU192 = match net_flows.get_view(fk) {
+                .Some(v) => FlowAccU192 {
+                    in_sum: U192 { w2: v.in_sum.w2, w1: v.in_sum.w1, w0: v.in_sum.w0 },
+                    out_sum: U192 { w2: v.out_sum.w2, w1: v.out_sum.w1, w0: v.out_sum.w0 },
+                },
+                .None => FlowAccU192 { in_sum: u192_zero(), out_sum: u192_zero() },
+            }
+            let no: U192 = u192_add_u128(fa.out_sum, amt_hi, amt_lo)
+            net_flows.insert(fk, FlowAccU192 { in_sum: fa.in_sum, out_sum: no })
+
+            let tk: (u64, ResourceTuple) = (t_ci, res_t)
+            let ta: FlowAccU192 = match net_flows.get_view(tk) {
+                .Some(v) => FlowAccU192 {
+                    in_sum: U192 { w2: v.in_sum.w2, w1: v.in_sum.w1, w0: v.in_sum.w0 },
+                    out_sum: U192 { w2: v.out_sum.w2, w1: v.out_sum.w1, w0: v.out_sum.w0 },
+                },
+                .None => FlowAccU192 { in_sum: u192_zero(), out_sum: u192_zero() },
+            }
+            let ni_u: U192 = u192_add_u128(ta.in_sum, amt_hi, amt_lo)
+            net_flows.insert(tk, FlowAccU192 { in_sum: ni_u, out_sum: ta.out_sum })
+        }
+    }
+    net_flows.for_each { key, acc =>
+        let (owner_ci, res_t): (u64, ResourceTuple) = key
+        let in_s: U192 = U192 { w2: acc.in_sum.w2, w1: acc.in_sum.w1, w0: acc.in_sum.w0 }
+        let out_s: U192 = U192 { w2: acc.out_sum.w2, w1: acc.out_sum.w1, w0: acc.out_sum.w0 }
+        if u192_gt(in_s, out_s) {
+            let net_in: u64 = u192_sub_clamped_u64(in_s, out_s)
+            fgraph_add_pending_delta(mut g.subgraphs[comp[owner_ci]], res_t, net_in, 0u64)
+        } else if u192_gt(out_s, in_s) {
+            let net_out: u64 = u192_sub_clamped_u64(out_s, in_s)
+            fgraph_add_pending_delta(mut g.subgraphs[comp[owner_ci]], res_t, 0u64, net_out)
         }
     }
 
@@ -1191,73 +1637,152 @@ pub fn SharedFactoryGraph.upsert_subgraph(
     let pre_settled_ticks: u64 = 0u64
     let peer_links: u16 = 0u16
     let pre_done: Map<u64, bool> = Map.new<u64, bool>()
+    let touched_peers: Vec<u64> = Vec.new<u64>()
     for pi in 0u64..sub.ports.len() {
-        let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, sub.ports[pi])
-        for pk_i in 0u64..peers.len() {
-            let po: FactoryPortOwner = peers[pk_i]
-            let .Some(peer_idx) = fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) else { continue }
-            let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(sub, pi, g.subgraphs[peer_idx], po.port_idx)
-            if !ab && !ba {
-                continue
-            }
-            if peer_links < 0xFFFFu16 { peer_links += 1u16 }
-            if sub_uniform_now
-                && g.subgraphs[peer_idx].peers_synced
-                && g.subgraphs[peer_idx].offscreen_eligible
-                && g.subgraphs[peer_idx].world_epoch == sub.world_epoch
-                && g.subgraphs[peer_idx].last_settled_world_tick == now_world_tick
-            {
-                continue
-            }
-            if !pre_done.contains(peer_idx) {
-                let comp: Vec<u64> = fgraph_collect_component(g, peer_idx)
-                for ci in 0u64..comp.len() { pre_done.insert(comp[ci], true) }
-                let done_pre: bool = false
-                let passes: u32 = 0u32
-                while !done_pre && passes < 4u32 {
-                    let (pr, _): (IslandSettleResult, u16) = fgraph_settle_component_to(
-                        mut g,
-                        comp,
-                        sub.world_epoch,
-                        now_world_tick,
-                        0u64,
-                        65_536u32,
-                    )
-                    pre_settled_ticks = sat_add_f(pre_settled_ticks, pr.simulated_ticks)
-                    done_pre = pr.completed
-                    passes += 1u32
-                }
-                if !done_pre {
-                    // Refuse to link onto an unsettled peer component so retroactive credit can never occur.
-                    return (STITCH_CONFLICT, 0u16, pre_settled_ticks)
-                }
-                let comp_synced_now: bool = sub_uniform_now
-                    && for ci in 0u64..comp.len() {
-                        let c_sg = g.subgraphs[comp[ci]]
-                        if !c_sg.offscreen_eligible
-                            || c_sg.world_epoch != sub.world_epoch
-                            || c_sg.last_settled_world_tick != now_world_tick
-                        {
-                            break false
+        if sub.ports[pi].face == PORT_FACE_CHANNEL {
+            let pk: SimPortKey = fport_key_of(sub.ports[pi])
+            if g.channel_idx.get_view(pk) is .Some(ch_i) {
+                let n_ch: u64 = g.channel_lists[ch_i].len()
+                for pk_i in 0u64..n_ch {
+                    let po: FactoryPortOwner = g.channel_lists[ch_i][pk_i]
+                    let .Some(peer_idx) = fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) else { continue }
+                    let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(sub, pi, g.subgraphs[peer_idx], po.port_idx)
+                    if !ab && !ba {
+                        continue
+                    }
+                    if peer_links < 0xFFFFu16 { peer_links += 1u16 }
+                    touched_peers.push(peer_idx)
+                    if sub_uniform_now
+                        && g.subgraphs[peer_idx].peers_synced
+                        && g.subgraphs[peer_idx].offscreen_eligible
+                        && g.subgraphs[peer_idx].world_epoch == sub.world_epoch
+                        && g.subgraphs[peer_idx].last_settled_world_tick == now_world_tick
+                    {
+                        continue
+                    }
+                    if !pre_done.contains(peer_idx) {
+                        let comp: Vec<u64> = fgraph_collect_component(mut g, peer_idx)
+                        for ci in 0u64..comp.len() { pre_done.insert(comp[ci], true) }
+                        let done_pre: bool = false
+                        let passes: u32 = 0u32
+                        while !done_pre && passes < 4u32 {
+                            let (pr, _): (IslandSettleResult, u16) = fgraph_settle_component_to(
+                                mut g,
+                                comp,
+                                sub.world_epoch,
+                                now_world_tick,
+                                0u64,
+                                65_536u32,
+                            )
+                            pre_settled_ticks = sat_add_f(pre_settled_ticks, pr.simulated_ticks)
+                            done_pre = pr.completed
+                            passes += 1u32
                         }
-                    } else {
-                        true
-                    }
-                if !comp_synced_now {
-                    sub.peers_synced = false
-                    for ci in 0u64..comp.len() {
-                        g.subgraphs[comp[ci]].peers_synced = false
+                        if !done_pre {
+                            return (STITCH_CONFLICT, 0u16, pre_settled_ticks)
+                        }
+                        let comp_synced_now: bool = sub_uniform_now
+                            && for ci in 0u64..comp.len() {
+                                let c_sg = g.subgraphs[comp[ci]]
+                                if !c_sg.offscreen_eligible
+                                    || c_sg.world_epoch != sub.world_epoch
+                                    || c_sg.last_settled_world_tick != now_world_tick
+                                {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                        if !comp_synced_now {
+                            sub.peers_synced = false
+                            for ci in 0u64..comp.len() {
+                                g.subgraphs[comp[ci]].peers_synced = false
+                            }
+                        }
+                    } else if !g.subgraphs[peer_idx].peers_synced
+                        || !g.subgraphs[peer_idx].offscreen_eligible
+                        || g.subgraphs[peer_idx].world_epoch != sub.world_epoch
+                        || g.subgraphs[peer_idx].last_settled_world_tick != now_world_tick
+                    {
+                        sub.peers_synced = false
                     }
                 }
-            } else {
-                // Already pre-settled via an earlier port; ensure `sub.peers_synced` stays false
-                // if this peer isn't uniform at `(sub.world_epoch, now_world_tick)`.
-                if !g.subgraphs[peer_idx].peers_synced
-                    || !g.subgraphs[peer_idx].offscreen_eligible
-                    || g.subgraphs[peer_idx].world_epoch != sub.world_epoch
-                    || g.subgraphs[peer_idx].last_settled_world_tick != now_world_tick
-                {
-                    sub.peers_synced = false
+            }
+        } else if fport_opposite_key(sub.ports[pi]) is .Some(opp) {
+            if fgraph_find_port(g, opp) is .Some(po) {
+                if fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) is .Some(peer_idx) {
+                    let (ab, ba): (bool, bool) = fsubgraph_pair_stitches(sub, pi, g.subgraphs[peer_idx], po.port_idx)
+                    if ab || ba {
+                        if peer_links < 0xFFFFu16 { peer_links += 1u16 }
+                        touched_peers.push(peer_idx)
+                        if !(sub_uniform_now
+                            && g.subgraphs[peer_idx].peers_synced
+                            && g.subgraphs[peer_idx].offscreen_eligible
+                            && g.subgraphs[peer_idx].world_epoch == sub.world_epoch
+                            && g.subgraphs[peer_idx].last_settled_world_tick == now_world_tick)
+                        {
+                            if !pre_done.contains(peer_idx) {
+                                let comp: Vec<u64> = fgraph_collect_component(mut g, peer_idx)
+                                for ci in 0u64..comp.len() { pre_done.insert(comp[ci], true) }
+                                let done_pre: bool = false
+                                let passes: u32 = 0u32
+                                while !done_pre && passes < 4u32 {
+                                    let (pr, _): (IslandSettleResult, u16) = fgraph_settle_component_to(
+                                        mut g,
+                                        comp,
+                                        sub.world_epoch,
+                                        now_world_tick,
+                                        0u64,
+                                        65_536u32,
+                                    )
+                                    pre_settled_ticks = sat_add_f(pre_settled_ticks, pr.simulated_ticks)
+                                    done_pre = pr.completed
+                                    passes += 1u32
+                                }
+                                if !done_pre {
+                                    return (STITCH_CONFLICT, 0u16, pre_settled_ticks)
+                                }
+                                let comp_synced_now: bool = sub_uniform_now
+                                    && for ci in 0u64..comp.len() {
+                                        let c_sg = g.subgraphs[comp[ci]]
+                                        if !c_sg.offscreen_eligible
+                                            || c_sg.world_epoch != sub.world_epoch
+                                            || c_sg.last_settled_world_tick != now_world_tick
+                                        {
+                                            break false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                if !comp_synced_now {
+                                    sub.peers_synced = false
+                                    for ci in 0u64..comp.len() {
+                                        g.subgraphs[comp[ci]].peers_synced = false
+                                    }
+                                }
+                            } else if !g.subgraphs[peer_idx].peers_synced
+                                || !g.subgraphs[peer_idx].offscreen_eligible
+                                || g.subgraphs[peer_idx].world_epoch != sub.world_epoch
+                                || g.subgraphs[peer_idx].last_settled_world_tick != now_world_tick
+                            {
+                                sub.peers_synced = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // If `sub` bridged ANY synced peer component (fast-path or slow-path pre-settled) onto
+    // an unsynced/ineligible peer, invalidate `peers_synced` across all touched components.
+    if !sub.peers_synced && !touched_peers.is_empty() {
+        for fi in 0u64..touched_peers.len() {
+            let p_idx: u64 = touched_peers[fi]
+            if g.subgraphs[p_idx].peers_synced {
+                let fcomp: Vec<u64> = fgraph_collect_component(mut g, p_idx)
+                for ci in 0u64..fcomp.len() {
+                    g.subgraphs[fcomp[ci]].peers_synced = false
                 }
             }
         }
@@ -1292,8 +1817,11 @@ pub fn SharedFactoryGraph.settle_subgraph(
         return fstitch_error(STITCH_CONFLICT)
     }
 
-    let comp: Vec<u64> = fgraph_collect_component(g, idx)
-    let cross_mod: bool = comp.len() > 1u64
+    let already_synced: bool = g.subgraphs[idx].peers_synced
+        && g.subgraphs[idx].offscreen_eligible
+        && g.subgraphs[idx].world_epoch == world_epoch
+        && g.subgraphs[idx].last_settled_world_tick >= target_world_tick
+    let cross_mod: bool = false
     let res: IslandSettleResult = IslandSettleResult {
         simulated_ticks: 0u64,
         events_executed: 0u32,
@@ -1301,7 +1829,12 @@ pub fn SharedFactoryGraph.settle_subgraph(
         stalled: false,
     }
     let live_links: u16 = 0u16
-    if !opts.claim_only {
+    if opts.claim_only || already_synced {
+        // O(ports_of_idx) fast path: zero component BFS, zero sort, zero graph clone!
+        cross_mod = fgraph_has_stitched_peer(g, idx)
+    } else {
+        let comp: Vec<u64> = fgraph_collect_component(mut g, idx)
+        cross_mod = comp.len() > 1u64
         let (r, pl): (IslandSettleResult, u16) = fgraph_settle_component_to(
             mut g,
             comp,
@@ -1323,42 +1856,29 @@ pub fn SharedFactoryGraph.settle_subgraph(
     }
     let was_cross: bool = cross_mod || eff_links > 0u16
 
-    // Export deterministic sorted `PortDelta`s and clear claimed pending counters.
+    // Export deterministic `O(D log D)` sorted `PortDelta`s and clear claimed pending counters.
     let deltas: Vec<PortDelta> = Vec.new<PortDelta>()
     g.subgraphs[idx].pending_deltas.for_each { rk, rv =>
         if rv != 0i64 {
             deltas.push(PortDelta { res: rk, net_delta: rv })
         }
     }
-    // Sort `deltas` deterministically by `(domain, resource_key, meta_id)`.
-    let dn: u64 = deltas.len()
-    let di: u64 = 1u64
-    while di < dn {
-        let cur: PortDelta = deltas[di]
-        let dj: u64 = di
-        while dj > 0u64 {
-            let prev: PortDelta = deltas[dj - 1u64]
-            let gt: bool = prev.res.domain > cur.res.domain
-                || (prev.res.domain == cur.res.domain && prev.res.resource_key > cur.res.resource_key)
-                || (prev.res.domain == cur.res.domain && prev.res.resource_key == cur.res.resource_key && prev.res.meta_id > cur.res.meta_id)
-            if gt {
-                deltas[dj] = prev
-                dj -= 1u64
-            } else {
-                break
-            }
-        }
-        deltas[dj] = cur
-        di += 1u64
-    }
+    fgraph_sort_deltas(mut deltas)
 
-    let out_nodes: Vec<FactoryNode> = Vec.with_capacity<FactoryNode>(g.subgraphs[idx].nodes.len())
-    for ni in 0u64..g.subgraphs[idx].nodes.len() {
-        out_nodes.push(fnode_clone(g.subgraphs[idx].nodes[ni]))
-    }
     let out_phases: Vec<u32> = Vec.with_capacity<u32>(g.subgraphs[idx].edges.len())
     for ei in 0u64..g.subgraphs[idx].edges.len() {
         out_phases.push(g.subgraphs[idx].edges[ei].phase_ticks)
+    }
+
+    let out_nodes: Vec<FactoryNode> = if opts.detach {
+        // Zero-copy move out when detaching immediately!
+        std.mem.replace(mut g.subgraphs[idx].nodes, Vec.new<FactoryNode>())
+    } else {
+        let tmp_nodes: Vec<FactoryNode> = Vec.with_capacity<FactoryNode>(g.subgraphs[idx].nodes.len())
+        for ni in 0u64..g.subgraphs[idx].nodes.len() {
+            tmp_nodes.push(fnode_clone(g.subgraphs[idx].nodes[ni]))
+        }
+        tmp_nodes
     }
 
     g.subgraphs[idx].pending_simulated_ticks = 0u64
@@ -1399,16 +1919,24 @@ pub fn SharedFactoryGraph.remove_subgraph(
         return false
     }
     if settle_peers {
-        let comp: Vec<u64> = fgraph_collect_component(g, idx)
-        if comp.len() > 1u64 {
-            let _: (IslandSettleResult, u16) = fgraph_settle_component_to(
-                mut g,
-                comp,
-                world_epoch,
-                now_world_tick,
-                0u64,
-                65_536u32,
-            )
+        let already_synced: bool = g.subgraphs[idx].peers_synced
+            && g.subgraphs[idx].offscreen_eligible
+            && g.subgraphs[idx].world_epoch == world_epoch
+            && g.subgraphs[idx].last_settled_world_tick >= now_world_tick
+        if !already_synced && fgraph_has_stitched_peer(g, idx) {
+            let comp: Vec<u64> = fgraph_collect_component(mut g, idx)
+            if comp.len() > 1u64 {
+                // Settle peers to completion (`max_events = 0` uncapped) before detaching so
+                // peer flow up to `now_world_tick` is never truncated silently.
+                let _: (IslandSettleResult, u16) = fgraph_settle_component_to(
+                    mut g,
+                    comp,
+                    world_epoch,
+                    now_world_tick,
+                    0u64,
+                    0u32,
+                )
+            }
         }
     }
     fgraph_remove_at(mut g, idx)
@@ -1474,45 +2002,51 @@ pub fn SharedFactoryGraph.live_tap(
         return live_tap_error(STITCH_BAD_DATA, now_world_tick)
     }
 
-    let probe_port: FactoryBoundaryPort = FactoryBoundaryPort {
-        node_id: 0u64,
-        dim: req.dim,
-        x: req.x,
-        y: req.y,
-        z: req.z,
-        face: req.face,
-        dir_mask: if req.tap_mode == TAP_MODE_EXTRACT { PORT_DIR_RECEIVE } else { PORT_DIR_SEND },
-        domain: req.domain,
-        max_rate: req.want_amount,
-        interval_ticks: 1u32,
-        phase_ticks: 0u32,
-        priority: 0i32,
-        slot_mask: 0u64,
-        filter_mode: FILTER_NONE,
-        filter_keys: Vec.new<u64>(),
-    }
-    let peers: Vec<FactoryPortOwner> = fgraph_collect_peer_owners(g, probe_port)
-    if peers.is_empty() {
-        return live_tap_error(STITCH_OK, now_world_tick)
-    }
-
-    // Pre-capture eligible peers and their pre-settle anchors BEFORE settling any component
-    // so multi-peer components never suffer anchor skew on `!has_prev_tap` peers.
+    // Fast-path physical vs channel peer lookup without allocating temporary single-element Vecs.
     let eligible_peers: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
-    for pi in 0u64..peers.len() {
-        let po: FactoryPortOwner = peers[pi]
-        let .Some(peer_idx) = fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) else { continue }
-        if po.port_idx >= g.subgraphs[peer_idx].ports.len() { continue }
-        let p_dir: u8 = g.subgraphs[peer_idx].ports[po.port_idx].dir_mask
-        let dir_ok: bool = if req.tap_mode == TAP_MODE_EXTRACT {
-            (p_dir & PORT_DIR_SEND) != 0u8
-        } else {
-            (p_dir & PORT_DIR_RECEIVE) != 0u8
+    if req.face == PORT_FACE_CHANNEL {
+        let pk: SimPortKey = SimPortKey {
+            dim: req.dim,
+            x: req.x,
+            y: req.y,
+            z: req.z,
+            face: PORT_FACE_CHANNEL,
+            domain: req.domain.to_u64(),
         }
-        if !dir_ok || !g.subgraphs[peer_idx].offscreen_eligible || g.subgraphs[peer_idx].world_epoch != world_epoch {
-            continue
+        if g.channel_idx.get_view(pk) is .Some(ci) {
+            let n_ch: u64 = g.channel_lists[ci].len()
+            for k in 0u64..n_ch {
+                let po: FactoryPortOwner = g.channel_lists[ci][k]
+                let .Some(peer_idx) = fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) else { continue }
+                if po.port_idx >= g.subgraphs[peer_idx].ports.len() { continue }
+                let p_dir: u8 = g.subgraphs[peer_idx].ports[po.port_idx].dir_mask
+                let dir_ok: bool = if req.tap_mode == TAP_MODE_EXTRACT {
+                    (p_dir & PORT_DIR_SEND) != 0u8
+                } else {
+                    (p_dir & PORT_DIR_RECEIVE) != 0u8
+                }
+                if !dir_ok || !g.subgraphs[peer_idx].offscreen_eligible || g.subgraphs[peer_idx].world_epoch != world_epoch {
+                    continue
+                }
+                eligible_peers.push((peer_idx, po.port_idx, g.subgraphs[peer_idx].last_settled_world_tick))
+            }
         }
-        eligible_peers.push((peer_idx, po.port_idx, g.subgraphs[peer_idx].last_settled_world_tick))
+    } else if fport_opposite_key_raw(req.dim, req.x, req.y, req.z, req.face, req.domain) is .Some(opp) {
+        if fgraph_find_port(g, opp) is .Some(po) {
+            if fgraph_find_subgraph(g, po.caller_slot, po.subgraph_id) is .Some(peer_idx) {
+                if po.port_idx < g.subgraphs[peer_idx].ports.len() {
+                    let p_dir: u8 = g.subgraphs[peer_idx].ports[po.port_idx].dir_mask
+                    let dir_ok: bool = if req.tap_mode == TAP_MODE_EXTRACT {
+                        (p_dir & PORT_DIR_SEND) != 0u8
+                    } else {
+                        (p_dir & PORT_DIR_RECEIVE) != 0u8
+                    }
+                    if dir_ok && g.subgraphs[peer_idx].offscreen_eligible && g.subgraphs[peer_idx].world_epoch == world_epoch {
+                        eligible_peers.push((peer_idx, po.port_idx, g.subgraphs[peer_idx].last_settled_world_tick))
+                    }
+                }
+            }
+        }
     }
     if eligible_peers.is_empty() {
         return live_tap_error(STITCH_OK, now_world_tick)
@@ -1530,8 +2064,12 @@ pub fn SharedFactoryGraph.live_tap(
 
     for ei in 0u64..eligible_peers.len() {
         let (peer_idx, p_idx, prev_anchor): (u64, u64, u64) = eligible_peers[ei]
-        if !settled_done.contains(peer_idx) {
-            let comp: Vec<u64> = fgraph_collect_component(g, peer_idx)
+        let peer_already_synced: bool = g.subgraphs[peer_idx].peers_synced
+            && g.subgraphs[peer_idx].offscreen_eligible
+            && g.subgraphs[peer_idx].world_epoch == world_epoch
+            && g.subgraphs[peer_idx].last_settled_world_tick >= now_world_tick
+        if !peer_already_synced && !settled_done.contains(peer_idx) {
+            let comp: Vec<u64> = fgraph_collect_component(mut g, peer_idx)
             for ci in 0u64..comp.len() { settled_done.insert(comp[ci], true) }
             let (sr, _): (IslandSettleResult, u16) = fgraph_settle_component_to(
                 mut g,

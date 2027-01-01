@@ -27,6 +27,9 @@ priv struct HostRuntimeState {
     priv attach_failed_once: bool
     priv last_attach_try_tick: u64
     priv save_retry: bool
+    priv last_save_attempt_host_tick: u64
+    priv has_save_attempt: bool
+    priv last_saved_seq: u64
 }
 
 priv fn make_boxed_state() -> std.Box<HostRuntimeState> {
@@ -36,6 +39,9 @@ priv fn make_boxed_state() -> std.Box<HostRuntimeState> {
         attach_failed_once: false,
         last_attach_try_tick: 0u64,
         save_retry: false,
+        last_save_attempt_host_tick: 0u64,
+        has_save_attempt: false,
+        last_saved_seq: 0u64,
     })
 }
 
@@ -50,15 +56,19 @@ priv fn ensure_epoch_seeded(mut rt: HostRuntimeState) needs { marrow.Core } {
     }
 }
 
-priv fn persist_world_clock(mut rt: HostRuntimeState) needs { marrow.Save } {
+priv fn persist_world_clock(mut rt: HostRuntimeState) needs { marrow.Core, marrow.Save } {
     if !rt.engine.world_clock_loaded {
         return
     }
+    let now_host: u64 = marrow.Core.tick()
+    rt.last_save_attempt_host_tick = now_host
+    rt.has_save_attempt = true
     let buf: [u8; 32] = [0u8; 32]
     if encode_world_clock(mut buf, rt.engine.world_clock) {
         if marrow.Save.save_blob(WORLD_CLOCK_BLOB_KEY, buf) {
             rt.engine.clock_dirty = false
             rt.engine.last_saved_world_tick = rt.engine.world_clock.world_sim_tick
+            rt.last_saved_seq = rt.engine.world_clock.settlement_seq
             rt.save_retry = false
         } else {
             rt.save_retry = true
@@ -94,8 +104,11 @@ priv fn read_or_create_world_clock(rt: HostRuntimeState) -> Option<(WorldSimCloc
 
 priv fn load_or_init_world_clock(mut rt: HostRuntimeState) needs { marrow.Core, marrow.Save } {
     rt.attach_failed_once = false
+    rt.has_save_attempt = false
+    rt.save_retry = false
     if read_or_create_world_clock(rt) is .Some((clk, is_new)) {
         rt.engine.load_world_clock(clk)
+        rt.last_saved_seq = clk.settlement_seq
         if is_new {
             persist_world_clock(mut rt)
         }
@@ -103,6 +116,7 @@ priv fn load_or_init_world_clock(mut rt: HostRuntimeState) needs { marrow.Core, 
         // Save files not mounted, transient read failure, or corrupt blob: wipe all prior
         // world partitions so World A state can never leak into World B, and mark unloaded.
         rt.engine.reset_world_ephemeral()
+        rt.last_saved_seq = 0u64
         rt.attach_failed_once = true
         rt.last_attach_try_tick = marrow.Core.tick()
     }
@@ -190,10 +204,16 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     // `OP_ISLAND_SETTLE` (op8), and `on_shutdown()` flush immediately when dirty so
     // `/save-all` and `/stop` remain exact to the single tick without 20 Hz save churn.
     if sl[0u64].engine.clock_dirty {
-        let cur: u64 = sl[0u64].engine.world_clock.world_sim_tick
-        let saved: u64 = sl[0u64].engine.last_saved_world_tick
-        if sl[0u64].save_retry || cur < saved || cur - saved >= CLOCK_SAVE_INTERVAL_TICKS {
-            persist_world_clock(mut sl[0u64])
+        let failed_this_tick: bool = sl[0u64].save_retry
+            && sl[0u64].has_save_attempt
+            && sl[0u64].last_save_attempt_host_tick == sample.host_tick
+        if !failed_this_tick {
+            let cur: u64 = sl[0u64].engine.world_clock.world_sim_tick
+            let saved: u64 = sl[0u64].engine.last_saved_world_tick
+            let seq_dirty: bool = sl[0u64].engine.world_clock.settlement_seq != sl[0u64].last_saved_seq
+            if sl[0u64].save_retry || seq_dirty || cur < saved || cur - saved >= CLOCK_SAVE_INTERVAL_TICKS {
+                persist_world_clock(mut sl[0u64])
+            }
         }
     }
 }
@@ -218,13 +238,22 @@ pub fn on_service_call(
     }
     sl[0u64].engine.sync_clock(sample, .ServiceCall)
     let resp: Vec<u8> = sl[0u64].engine.handle_call(caller_slot, op, req)
-    if (op == OP_ISLAND_UPSERT || op == OP_ISLAND_SETTLE || op == OP_WORLD_CLOCK
-        || op == OP_PORT_SUBGRAPH_UPSERT || op == OP_PORT_SUBGRAPH_SETTLE || op == OP_PORT_SUBGRAPH_REMOVE
-        || op == OP_FACTORY_SUBGRAPH_UPSERT || op == OP_FACTORY_SUBGRAPH_SETTLE
-        || op == OP_FACTORY_SUBGRAPH_REMOVE || op == OP_FACTORY_LIVE_TAP)
-        && sl[0u64].engine.clock_dirty
-    {
-        persist_world_clock(mut sl[0u64])
+    if sl[0u64].engine.clock_dirty {
+        let is_clock_op: bool = op == OP_WORLD_CLOCK
+        let is_sim_op: bool = op == OP_ISLAND_UPSERT || op == OP_ISLAND_SETTLE
+            || op == OP_PORT_SUBGRAPH_UPSERT || op == OP_PORT_SUBGRAPH_SETTLE || op == OP_PORT_SUBGRAPH_REMOVE
+            || op == OP_FACTORY_SUBGRAPH_UPSERT || op == OP_FACTORY_SUBGRAPH_SETTLE
+            || op == OP_FACTORY_SUBGRAPH_REMOVE || op == OP_FACTORY_LIVE_TAP
+        if is_clock_op || is_sim_op {
+            // Preserve exact per-settlement `settlement_seq` durability on healthy saves while
+            // throttling repeated failed save retries (e.g. under `/save-off`) to once per host tick.
+            let failed_this_tick: bool = sl[0u64].save_retry
+                && sl[0u64].has_save_attempt
+                && sl[0u64].last_save_attempt_host_tick == sample.host_tick
+            if !failed_this_tick {
+                persist_world_clock(mut sl[0u64])
+            }
+        }
     }
     resp
 }

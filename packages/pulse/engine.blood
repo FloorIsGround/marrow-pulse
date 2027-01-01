@@ -1090,14 +1090,14 @@ priv fn handle_factory_upsert(mut e: SimHostEngine, caller_slot: u32, req: [u8])
         move sg,
         e.world_clock.world_sim_tick,
     )
-    if st != pulse_core.STITCH_OK {
-        return ack_vec(st)
-    }
-    let _ = ensure_caller_idx(mut e, caller_slot)
     if pre_ticks > 0u64 {
         e.clock_dirty = true
         let _ = e.world_clock.next_settlement_seq()
     }
+    if st != pulse_core.STITCH_OK {
+        return ack_vec(st)
+    }
+    let _ = ensure_caller_idx(mut e, caller_slot)
     let out: Vec<u8> = Vec.with_capacity<u8>(SUBGRAPH_UPSERT_RESP_BYTES)
     for _ in 0u64..SUBGRAPH_UPSERT_RESP_BYTES { out.push(0u8) }
     wire.put_u16_le(mut out.view_of_mut(), 0u64, SIM_HOST_PROTO_VERSION)

@@ -216,36 +216,32 @@ priv fn sat_add_i64_u64(base: i64, add: u64) -> i64 {
 }
 
 priv fn sat_sub_i64_u64(base: i64, sub: u64) -> i64 {
-    let min_i64: i64 = -9_223_372_036_854_775_807i64 - 1i64
-    let max_i64: u64 = 9_223_372_036_854_775_807u64
+    if sub == 0u64 {
+        return base
+    }
+    // Clamp symmetrically to `[-i64::MAX, +i64::MAX]` so opposing saturated port deltas
+    // (`-i64::MAX` vs `+i64::MAX`) always sum to exact zero.
+    let min_sym: i64 = -9_223_372_036_854_775_807i64
+    let max_mag: u64 = 9_223_372_036_854_775_807u64
+    if base <= min_sym {
+        return min_sym
+    }
     let room: u64 = if base >= 0i64 {
-        base.to_u64() + max_i64 + 1u64
+        base.to_u64() + max_mag
     } else {
-        let mag: u64 = (-(base + 1i64)).to_u64() + 1u64
-        (max_i64 + 1u64) - mag
+        max_mag - (-base).to_u64()
     }
     if sub >= room {
-        min_i64
+        min_sym
     } else if base >= 0i64 {
         let bu: u64 = base.to_u64()
         if bu >= sub {
             (bu - sub).to_i64()
         } else {
-            let neg: u64 = sub - bu
-            if neg == max_i64 + 1u64 {
-                min_i64
-            } else {
-                -(neg.to_i64())
-            }
+            -((sub - bu).to_i64())
         }
     } else {
-        let mag: u64 = (-(base + 1i64)).to_u64() + 1u64
-        let next_mag: u64 = mag + sub
-        if next_mag == max_i64 + 1u64 {
-            min_i64
-        } else {
-            -(next_mag.to_i64())
-        }
+        -(((-base).to_u64() + sub).to_i64())
     }
 }
 
