@@ -134,7 +134,8 @@ priv fn ensure_world_clock_attached(mut rt: HostRuntimeState) needs { marrow.Cor
 priv fn sample_host_clock(prev_tick_flags: u8) -> HostClockSample needs { marrow.Core, marrow.WorldRead } {
     let host_tick: u64 = marrow.Core.tick()
     if marrow.WorldRead.server_tick_state() is .Some(ts) {
-        let frozen_flag: bool = ts.frozen && !ts.stepping && !ts.runs_normally
+        // Covers both `/tick freeze` (`ts.frozen`) and `WorldWrite.tick_hold` (`!ts.runs_normally`).
+        let frozen_flag: bool = (ts.frozen || !ts.runs_normally) && !ts.stepping
         return HostClockSample {
             host_tick,
             runs_normally: ts.runs_normally,

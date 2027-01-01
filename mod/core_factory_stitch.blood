@@ -1176,6 +1176,11 @@ pub fn SharedFactoryGraph.upsert_subgraph(
     for pi in 0u64..sub.ports.len() {
         if sub.ports[pi].interval_ticks == 0u32 { sub.ports[pi].interval_ticks = 1u32 }
         sub.ports[pi].phase_ticks = sub.ports[pi].phase_ticks % sub.ports[pi].interval_ticks
+        let pdom: u8 = sub.ports[pi].domain
+        for fki in 0u64..sub.ports[pi].filter_keys.len() {
+            let (nk, _): (u64, u32) = normalize_resource_key(pdom, sub.ports[pi].filter_keys[fki], 0u32)
+            sub.ports[pi].filter_keys[fki] = nk
+        }
         sub.port_last_tap_tick.push(init_tap)
         sub.port_tapped_at_tick.push(sub.ports[pi].max_rate)
     }

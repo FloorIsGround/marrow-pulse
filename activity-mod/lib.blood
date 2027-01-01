@@ -1184,6 +1184,13 @@ pub fn handle_activity_service_call(
         return err
     }
     if op == ACT_SVC_OP_PING {
+        if req.len() != 4u64 || wire.get_u16_le(req, 2u64) != 0u16 {
+            let err: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+            let s: [u8] = err.view_of_mut()
+            wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+            wire.put_u16_le(mut s, 2u64, ACT_SVC_STATUS_BAD_LENGTH)
+            return err
+        }
         let out: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
         let s: [u8] = out.view_of_mut()
         wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
@@ -1196,8 +1203,8 @@ pub fn handle_activity_service_call(
     }
     if op == ACT_SVC_OP_REGISTER_CROP {
         // 24 bytes: [0..2] ver, [2..4] flags (bit 0 = needs_farmland), [4..12] block_hash,
-        //           [12..14] max_age, [14..16] min_light (u8) + pad, [16..20] p_num, [20..24] p_den
-        if req.len() != 24u64 {
+        //           [12..14] max_age, [14] min_light, [15] reserved (0), [16..20] p_num, [20..24] p_den
+        if req.len() != 24u64 || req[15u64] != 0u8 {
             let err: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
             let s: [u8] = err.view_of_mut()
             wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
@@ -1205,6 +1212,13 @@ pub fn handle_activity_service_call(
             return err
         }
         let rflags: u16 = wire.get_u16_le(req, 2u64)
+        if (rflags & 1u16) != rflags {
+            let err: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+            let s: [u8] = err.view_of_mut()
+            wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
+            wire.put_u16_le(mut s, 2u64, ACT_SVC_STATUS_BAD_LENGTH)
+            return err
+        }
         let bh: u64 = wire.get_u64_le(req, 4u64)
         let max_age: u32 = wire.get_u16_le(req, 12u64).to_u32()
         let min_light: u8 = req[14u64]
@@ -1225,8 +1239,8 @@ pub fn handle_activity_service_call(
         return out
     }
     if op == ACT_SVC_OP_REGISTER_RT_BLOCK {
-        // 16 bytes: [0..2] ver, [2..4] max_ticks_per_reload, [4..12] block_hash, [12..16] reserved
-        if req.len() != 16u64 {
+        // 16 bytes: [0..2] ver, [2..4] max_ticks_per_reload, [4..12] block_hash, [12..16] reserved (0)
+        if req.len() != 16u64 || wire.get_u32_le(req, 12u64) != 0u32 {
             let err: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
             let s: [u8] = err.view_of_mut()
             wire.put_u16_le(mut s, 0u64, ACT_SVC_PROTO_VERSION)
@@ -1348,10 +1362,11 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
 }
 
 pub fn on_world_save() needs { marrow.Core, marrow.Save } {
-    let .Some(lease) = claim_state() else { return }
-    defer marrow.state_release<std.Box<ActivityState>>(move lease)
-    let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
-    save_state(mut sl[0u64])
+    if try_claim_state() is .Ready { lease } {
+        let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
+        save_state(mut sl[0u64])
+        marrow.state_release<std.Box<ActivityState>>(move lease)
+    }
 }
 
 pub fn on_shutdown() needs { marrow.Core, marrow.Save } {
@@ -1523,9 +1538,11 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     defer marrow.state_release<std.Box<ActivityState>>(move lease)
     let sl: [ActivityState] = std.Box.view_of_mut<ActivityState>(mut lease.value)
 
+    // Fail closed on `.None` (matching `pulse` and `docs/pulse-v1-spec.md`): never invent a
+    // running tick on terminal shutdown ticks, `/tick freeze`, or `WorldWrite.tick_hold`.
     let runs_normally: bool = match marrow.WorldRead.server_tick_state() {
         .Some(ts) => ts.runs_normally,
-        .None => true,
+        .None => false,
     }
     sl[0u64].last_frozen = !runs_normally
     if !runs_normally {

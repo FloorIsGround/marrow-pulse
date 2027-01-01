@@ -404,28 +404,41 @@ priv fn settle_chunk_if_parked(
     if rec_opt is .Some(rec) {
         if rec.status == pulse_client.STATUS_OK {
             if rec.nodes.is_empty() && detach && !claim_only {
-                // Server is frozen (`/tick freeze`): fall back to `CLAIM_ONLY | DETACH`
+                // Server is frozen (`/tick freeze` or `tick_hold`): fall back to `CLAIM_ONLY | DETACH`
                 // so any already-committed peer debits apply cleanly and the subgraph never orphans!
                 let claim_opt: Option<pulse_client.PulseFactoryReceipt> = st.client.claim_on_break(sid, st.chunks[ci].topology_rev)
                 if claim_opt is .Some(crec) {
                     if crec.status == pulse_client.STATUS_OK && !crec.nodes.is_empty() {
                         let ops: Vec<SlotTransferOp> = plan_vanilla_slot_diffs(st.chunks[ci].parked_snaps, crec)
                         apply_slot_ops(ops)
-                        st.chunks[ci].parked = false
-                        st.chunks[ci].parked_snaps.clear()
                     }
+                } else {
+                    st.client.reset_probe()
                 }
+                st.chunks[ci].parked = false
+                st.chunks[ci].parked_snaps.clear()
                 return
             }
             if !rec.nodes.is_empty() {
                 let ops: Vec<SlotTransferOp> = plan_vanilla_slot_diffs(st.chunks[ci].parked_snaps, rec)
                 apply_slot_ops(ops)
-                if detach {
-                    st.chunks[ci].parked = false
-                    st.chunks[ci].parked_snaps.clear()
-                }
             }
+            if detach {
+                st.chunks[ci].parked = false
+                st.chunks[ci].parked_snaps.clear()
+            }
+        } else if detach {
+            // Provider returned non-OK (e.g. `STATUS_NOT_FOUND` after Pulse hot-reload):
+            // chunk's live vanilla blocks remain authoritative; clear stale local parked flag.
+            st.chunks[ci].parked = false
+            st.chunks[ci].parked_snaps.clear()
         }
+    } else if detach {
+        // Provider absent, quarantined, or removed mid-session: fail closed without trapping,
+        // keep live vanilla blocks as source of truth, and reset probe for future re-attach.
+        st.chunks[ci].parked = false
+        st.chunks[ci].parked_snaps.clear()
+        st.client.reset_probe()
     }
 }
 

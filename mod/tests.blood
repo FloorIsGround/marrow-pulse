@@ -1447,3 +1447,328 @@ test "factory_op16_live_tap_wire_and_freeze" {
     assert wire.get_u64_le(tresp.view_of(), 32u64) == 2_100u64
     assert wire.get_u64_le(tresp.view_of(), 40u64) == 7_900u64
 }
+
+test "v1_conservation_canonical_units_extreme_deltas_and_remainders" {
+    // Verify canonical Marrow PortBus hashes & fluid droplet unit constants.
+    assert RES_KEY_ENERGY == marrow.PORT_ENERGY_RESOURCE_HASH
+    assert RES_KEY_HEAT == marrow.PORT_HEAT_RESOURCE_HASH
+    assert FLUID_UNITS_PER_BUCKET == 81_000u64
+    assert FLUID_UNITS_PER_MB == 81u64
+
+    // Verify legacy `0` / `1` / `2` normalization for both ENERGY and HEAT.
+    assert normalize_resource_key(TYPED_DOMAIN_ENERGY, 0u64, 7u32) == (marrow.PORT_ENERGY_RESOURCE_HASH, 0u32)
+    assert normalize_resource_key(TYPED_DOMAIN_ENERGY, 1u64, 0u32) == (marrow.PORT_ENERGY_RESOURCE_HASH, 0u32)
+    assert normalize_resource_key(TYPED_DOMAIN_HEAT, 0u64, 3u32) == (marrow.PORT_HEAT_RESOURCE_HASH, 0u32)
+    assert normalize_resource_key(TYPED_DOMAIN_HEAT, 2u64, 0u32) == (marrow.PORT_HEAT_RESOURCE_HASH, 0u32)
+
+    let eng: SimHostEngine = SimHostEngine.new(101u32)
+    eng.load_world_clock(WorldSimClock.new(0xC0A5_E001u64))
+    eng.sync_clock(HostClockSample {
+        host_tick: 1u64, runs_normally: true, frozen_flag: false, sprinting_flag: false,
+    }, .ServerTickHook)
+
+    // Caller 10 parks legacy-key energy (`1u64`) + legacy-key heat (`2u64`) + 2-bucket (`162,000` droplet)
+    // water tank (`81,000` droplets/bucket). Caller 20 parks canonical Marrow hashes + partial-capacity tanks.
+    let water_key: u64 = 0x7761_7465_7200_0001u64
+    let n_src: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n_src.slots.push(factory_slot(
+        0u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ENERGY, 1u64, 0u32, 50_000u64, 50_000u64,
+    ))
+    n_src.slots.push(factory_slot(
+        1u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_FLUID, water_key, 0u32,
+        2u64 * FLUID_UNITS_PER_BUCKET, 4u64 * FLUID_UNITS_PER_BUCKET,
+    ))
+    n_src.slots.push(factory_slot(
+        2u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_HEAT, 2u64, 0u32, 10_000u64, 10_000u64,
+    ))
+    let p_e_send: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 15i32, 64i32, 0i32, 5u8, PORT_DIR_SEND, TYPED_DOMAIN_ENERGY, 250u64,
+    )
+    let p_f_send: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 15i32, 65i32, 0i32, 5u8, PORT_DIR_SEND, TYPED_DOMAIN_FLUID,
+        10u64 * FLUID_UNITS_PER_MB, // 810 droplets/tick
+    )
+    let p_h_send: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 15i32, 66i32, 0i32, 5u8, PORT_DIR_SEND, TYPED_DOMAIN_HEAT, 100u64,
+    )
+    let u1: Vec<u8> = encode_factory_upsert_req(
+        10u64, 1u64, ISLAND_FLAG_OFFSCREEN_ELIGIBLE, [move n_src], [], [move p_e_send, move p_f_send, move p_h_send],
+    )
+    assert wire.get_u16_le(eng.handle_call(10u32, OP_FACTORY_SUBGRAPH_UPSERT, u1.view_of()).view_of(), 2u64) == STATUS_OK
+
+    let n_dst: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+    n_dst.slots.push(factory_slot(
+        0u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_ENERGY, marrow.PORT_ENERGY_RESOURCE_HASH, 0u32, 0u64, 30_000u64,
+    ))
+    n_dst.slots.push(factory_slot(
+        1u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_FLUID, water_key, 0u32, 0u64, 100_000u64,
+    ))
+    n_dst.slots.push(factory_slot(
+        2u16, SLOT_ROLE_INPUT, TYPED_DOMAIN_HEAT, marrow.PORT_HEAT_RESOURCE_HASH, 0u32, 0u64, 4_000u64,
+    ))
+    let p_e_recv: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 16i32, 64i32, 0i32, 4u8, PORT_DIR_RECEIVE, TYPED_DOMAIN_ENERGY, 250u64,
+    )
+    let p_f_recv: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 16i32, 65i32, 0i32, 4u8, PORT_DIR_RECEIVE, TYPED_DOMAIN_FLUID,
+        10u64 * FLUID_UNITS_PER_MB,
+    )
+    let p_h_recv: FactoryBoundaryPort = factory_boundary_port(
+        1u64, 0i32, 16i32, 66i32, 0i32, 4u8, PORT_DIR_RECEIVE, TYPED_DOMAIN_HEAT, 100u64,
+    )
+    let u2: Vec<u8> = encode_factory_upsert_req(
+        20u64, 1u64, ISLAND_FLAG_OFFSCREEN_ELIGIBLE, [move n_dst], [], [move p_e_recv, move p_f_recv, move p_h_recv],
+    )
+    let u2r: Vec<u8> = eng.handle_call(20u32, OP_FACTORY_SUBGRAPH_UPSERT, u2.view_of())
+    assert wire.get_u16_le(u2r.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(u2r.view_of(), 16u64) == 3u16 // all 3 ports stitched!
+
+    // Advance an EXTREME offline delta (`u64::MAX / 2` ticks!) cleanly with zero overflow!
+    eng.world_clock.world_sim_tick += 0x3FFF_FFFF_FFFF_FFFFu64
+    let sreq_dst: [u8; 32] = [0u8; 32]
+    wire.put_u16_le(mut sreq_dst, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut sreq_dst, 2u64, SETTLE_FLAG_RESPECT_FREEZE | SETTLE_FLAG_DETACH)
+    wire.put_u64_le(mut sreq_dst, 4u64, 20u64)
+    wire.put_u64_le(mut sreq_dst, 12u64, 0u64) // uncapped!
+    wire.put_u32_le(mut sreq_dst, 20u64, 65_536u32)
+    wire.put_u64_le(mut sreq_dst, 24u64, 1u64)
+    let r_dst: Vec<u8> = eng.handle_call(20u32, OP_FACTORY_SUBGRAPH_SETTLE, sreq_dst)
+    assert wire.get_u16_le(r_dst.view_of(), 2u64) == STATUS_OK
+    assert (r_dst[10u64] & SETTLE_RESP_FLAG_COMPLETED) != 0u8
+    let delta_cnt_dst: u16 = wire.get_u16_le(r_dst.view_of(), 6u64)
+    assert delta_cnt_dst == 3u16
+
+    // Verify canonical Marrow energy/heat hashes + exact fluid transfer on wire deltas!
+    let e_dst: i64 = 0i64
+    let f_dst: i64 = 0i64
+    let h_dst: i64 = 0i64
+    for di in 0u64..3u64 {
+        let off: u64 = 48u64 + di * 24u64
+        let dom: u8 = r_dst[off]
+        let rk: u64 = wire.get_u64_le(r_dst.view_of(), off + 8u64)
+        let dv: i64 = wire.get_u64_le(r_dst.view_of(), off + 16u64).to_i64()
+        if dom == TYPED_DOMAIN_ENERGY {
+            assert rk == marrow.PORT_ENERGY_RESOURCE_HASH
+            e_dst = dv
+        } else if dom == TYPED_DOMAIN_FLUID {
+            assert rk == water_key
+            f_dst = dv
+        } else if dom == TYPED_DOMAIN_HEAT {
+            assert rk == marrow.PORT_HEAT_RESOURCE_HASH
+            h_dst = dv
+        }
+    }
+    assert e_dst == 30_000i64
+    assert f_dst == 100_000i64
+    assert h_dst == 4_000i64
+
+    // Claim source with `CLAIM_ONLY | DETACH`: exact zero-sum deltas AND exact remainders in settled slots!
+    let sreq_src: [u8; 32] = [0u8; 32]
+    wire.put_u16_le(mut sreq_src, 0u64, SIM_HOST_PROTO_VERSION)
+    wire.put_u16_le(mut sreq_src, 2u64, SETTLE_FLAG_CLAIM_ONLY | SETTLE_FLAG_DETACH)
+    wire.put_u64_le(mut sreq_src, 4u64, 10u64)
+    wire.put_u64_le(mut sreq_src, 24u64, 1u64)
+    let r_src: Vec<u8> = eng.handle_call(10u32, OP_FACTORY_SUBGRAPH_SETTLE, sreq_src)
+    assert wire.get_u16_le(r_src.view_of(), 2u64) == STATUS_OK
+    assert wire.get_u16_le(r_src.view_of(), 4u64) == 1u16 // 1 node
+    assert wire.get_u16_le(r_src.view_of(), 6u64) == 3u16 // 3 deltas
+    let e_src: i64 = 0i64
+    let f_src: i64 = 0i64
+    let h_src: i64 = 0i64
+    for di in 0u64..3u64 {
+        let off: u64 = 48u64 + di * 24u64
+        let dom: u8 = r_src[off]
+        let rk: u64 = wire.get_u64_le(r_src.view_of(), off + 8u64)
+        let dv: i64 = wire.get_u64_le(r_src.view_of(), off + 16u64).to_i64()
+        if dom == TYPED_DOMAIN_ENERGY {
+            assert rk == marrow.PORT_ENERGY_RESOURCE_HASH
+            e_src = dv
+        } else if dom == TYPED_DOMAIN_FLUID {
+            assert rk == water_key
+            f_src = dv
+        } else if dom == TYPED_DOMAIN_HEAT {
+            assert rk == marrow.PORT_HEAT_RESOURCE_HASH
+            h_src = dv
+        }
+    }
+    assert e_dst + e_src == 0i64
+    assert f_dst + f_src == 0i64
+    assert h_dst + h_src == 0i64
+
+    // Decode settled source node slots (`48 + 3*24 + 0*4 + 16 = 136`) and assert exact partial remainders!
+    let slot_base: u64 = 48u64 + 3u64 * 24u64 + 16u64
+    assert wire.get_u64_le(r_src.view_of(), slot_base + 8u64) == marrow.PORT_ENERGY_RESOURCE_HASH
+    assert wire.get_u64_le(r_src.view_of(), slot_base + 16u64) == 20_000u64 // 50,000 - 30,000
+    assert wire.get_u64_le(r_src.view_of(), slot_base + 24u64 + 8u64) == water_key
+    assert wire.get_u64_le(r_src.view_of(), slot_base + 24u64 + 16u64) == 62_000u64 // 162,000 - 100,000
+    assert wire.get_u64_le(r_src.view_of(), slot_base + 48u64 + 8u64) == marrow.PORT_HEAT_RESOURCE_HASH
+    assert wire.get_u64_le(r_src.view_of(), slot_base + 48u64 + 16u64) == 6_000u64 // 10,000 - 4,000
+}
+
+test "v1_conservation_tick_hold_freeze_save_skew_crash_replay_and_hot_reload" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+        on_world_load()
+
+        let ping_req: [u8; 4] = [0u8; 4]
+        wire.put_u16_le(mut ping_req, 0u64, SIM_HOST_PROTO_VERSION)
+        let ping0: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_PING_STATUS, ping_req)
+        let inst_ep0: u32 = wire.get_u32_le(ping0.view_of(), 12u64)
+        assert inst_ep0 != 0u32
+
+        // 1. Run 10 normal ticks -> world_sim_tick == 10.
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: true, frozen: false, stepping: false, sprinting: false, tick_rate: 20.0f32,
+        }))
+        for _ in 0u64..10u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+
+        // 2. Simulate `WorldWrite.tick_hold` (`#4159`: `runs_normally == false`, `frozen == false`, `stepping == false`).
+        // Must advance `0` ticks AND advertise `GOV_FLAG_FROZEN` + `!CLOCK_FLAG_RUNS_NORMALLY`.
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: false, frozen: false, stepping: false, sprinting: false, tick_rate: 20.0f32,
+        }))
+        for _ in 0u64..20u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        let clk_req: [u8; 4] = [0u8; 4]
+        wire.put_u16_le(mut clk_req, 0u64, SIM_HOST_PROTO_VERSION)
+        let clk_hold: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_WORLD_CLOCK, clk_req)
+        assert clk_hold.len() == WORLD_CLOCK_RESP_BYTES
+        assert (clk_hold[4u64] & GOV_FLAG_FROZEN) != 0u8
+        assert (clk_hold[5u64] & CLOCK_FLAG_RUNS_NORMALLY) == 0u8
+        assert (clk_hold[5u64] & CLOCK_FLAG_PERSISTED_LOADED) != 0u8
+        let ep0: u64 = wire.get_u64_le(clk_hold.view_of(), 8u64)
+        assert wire.get_u64_le(clk_hold.view_of(), 16u64) == 10u64
+
+        // 3. Explicit `/tick freeze` (`frozen == true, runs_normally == false`) -> also +0 ticks.
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: false, frozen: true, stepping: false, sprinting: false, tick_rate: 20.0f32,
+        }))
+        for _ in 0u64..10u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        let clk_frz: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_WORLD_CLOCK, clk_req)
+        assert wire.get_u64_le(clk_frz.view_of(), 16u64) == 10u64
+
+        // 4. Resume normal ticks and park a producer factory; test crash-before-REMOVE replay idempotence!
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: true, frozen: false, stepping: false, sprinting: false, tick_rate: 20.0f32,
+        }))
+        let n_gen: FactoryNode = FactoryNode.new(1u64, FNODE_FLAG_ENABLED)
+        n_gen.slots.push(factory_slot(
+            0u16, SLOT_ROLE_OUTPUT, TYPED_DOMAIN_ENERGY, marrow.PORT_ENERGY_RESOURCE_HASH, 0u32, 0u64, 50_000u64,
+        ))
+        let r_gen: RecipeRule = RecipeRule.new(1u32, 0u32, RULE_FLAG_ENABLED)
+        r_gen.tick_outputs.push(RecipeTerm {
+            slot_idx: 0u16, resource_key: marrow.PORT_ENERGY_RESOURCE_HASH, meta_id: 0u32, amount: 100u64,
+        })
+        n_gen.rules.push(move r_gen)
+        let ureq: Vec<u8> = encode_factory_upsert_req(
+            99u64, 1u64, ISLAND_FLAG_OFFSCREEN_ELIGIBLE, [move n_gen], [], [],
+        )
+        assert wire.get_u16_le(
+            on_service_call(7u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_FACTORY_SUBGRAPH_UPSERT, ureq.view_of()).view_of(),
+            2u64,
+        ) == STATUS_OK
+
+        for _ in 0u64..50u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+
+        // Step A: Two-step settle WITHOUT DETACH (simulate consumer crash before OP_FACTORY_SUBGRAPH_REMOVE).
+        let sreq: [u8; 32] = [0u8; 32]
+        wire.put_u16_le(mut sreq, 0u64, SIM_HOST_PROTO_VERSION)
+        wire.put_u16_le(mut sreq, 2u64, SETTLE_FLAG_RESPECT_FREEZE) // NO DETACH
+        wire.put_u64_le(mut sreq, 4u64, 99u64)
+        wire.put_u32_le(mut sreq, 20u64, 65_536u32)
+        wire.put_u64_le(mut sreq, 24u64, 1u64)
+        let sr1: Vec<u8> = on_service_call(7u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_FACTORY_SUBGRAPH_SETTLE, sreq)
+        assert wire.get_u16_le(sr1.view_of(), 2u64) == STATUS_OK
+        // Resuming `runs_normally = true` on the same host tick advanced `10 -> 11` at UPSERT,
+        // then +50 running ticks brought `world_sim_tick` to `61` (`simulated_ticks == 50`).
+        assert wire.get_u64_le(sr1.view_of(), 12u64) == 61u64
+        assert wire.get_u64_le(sr1.view_of(), 20u64) == 50u64 // simulated_ticks == 50
+        let seq1: u64 = wire.get_u64_le(sr1.view_of(), 28u64)
+        // Settled slot 0 amount at offset `48 + 0*24 + 0*4 + 16 + 16 = 80` == 5,000 FE!
+        assert wire.get_u64_le(sr1.view_of(), 80u64) == 5_000u64
+
+        // Replay settle at the same tick before REMOVE -> idempotent (0 simulated_ticks, identical 5,000 FE!).
+        let sr2: Vec<u8> = on_service_call(7u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_FACTORY_SUBGRAPH_SETTLE, sreq)
+        assert wire.get_u16_le(sr2.view_of(), 2u64) == STATUS_OK
+        assert wire.get_u64_le(sr2.view_of(), 20u64) == 0u64
+        assert wire.get_u64_le(sr2.view_of(), 28u64) >= seq1
+        assert wire.get_u64_le(sr2.view_of(), 80u64) == 5_000u64
+
+        // 5. Flush clock via `OP_WORLD_CLOCK`, snapshot older Pulse blob (tick 61), then advance +20 ticks to 81.
+        let _: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_WORLD_CLOCK, clk_req)
+        let saved_older_blob: [u8; 32] = [0u8; 32]
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut saved_older_blob) == 32i64
+        for _ in 0u64..20u64 {
+            marrow.sim_advance_frame(s)
+            on_server_tick()
+        }
+        let clk_newer: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_WORLD_CLOCK, clk_req)
+        let saved_newer_blob: [u8; 32] = [0u8; 32]
+        assert marrow.Save.load_blob(WORLD_CLOCK_BLOB_KEY, mut saved_newer_blob) == 32i64
+        let mod_saved_tick: u64 = wire.get_u64_le(clk_newer.view_of(), 16u64)
+        assert mod_saved_tick == 81u64
+
+        // 6. Skew A (Mod save at tick 81 NEWER than Pulse save at tick 61, e.g. `/save-off` or crash before Pulse save):
+        on_shutdown()
+        assert marrow.Save.save_blob(WORLD_CLOCK_BLOB_KEY, saved_older_blob)
+        marrow.sim_advance_frame(s)
+        on_init()
+        on_world_load()
+        let clk_a: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_WORLD_CLOCK, clk_req)
+        let reloaded_clk_a: WorldSimClock = WorldSimClock {
+            world_epoch: wire.get_u64_le(clk_a.view_of(), 8u64),
+            world_sim_tick: wire.get_u64_le(clk_a.view_of(), 16u64),
+            settlement_seq: wire.get_u64_le(clk_a.view_of(), 24u64),
+        }
+        // Reloaded blob had tick 61; first running `ServiceCall` at `host_tick > 0` lazily
+        // advances `+1` for the current host tick -> `62` (still `< mod_saved_tick == 81`).
+        assert reloaded_clk_a.world_epoch == ep0 && reloaded_clk_a.world_sim_tick == 62u64
+        // Mod saved at 81 >= Pulse reloaded 62 -> bounded delta MUST be 0 (zero dupe on mod-newer skew!).
+        assert compute_bounded_offscreen_delta(reloaded_clk_a, ep0, mod_saved_tick, true, 0u64) == 0u64
+
+        // Stale parked subgraph `99` after hot-reload/restart returns `STATUS_NOT_FOUND` cleanly (never traps!).
+        let sr_stale: Vec<u8> = on_service_call(7u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_FACTORY_SUBGRAPH_SETTLE, sreq)
+        assert wire.get_u16_le(sr_stale.view_of(), 2u64) == STATUS_NOT_FOUND
+
+        // 7. Skew B (Pulse save at tick 81 NEWER than Mod save at tick 61):
+        // Pulse reloads at 81 with empty ephemeral graph; Mod reloads authoritative pre-claim state at 61:
+        // settle returns `STATUS_NOT_FOUND` (no dupe, no trap, pre-unload state intact), and clock delta is exact 21.
+        on_shutdown()
+        assert marrow.Save.save_blob(WORLD_CLOCK_BLOB_KEY, saved_newer_blob)
+        on_init()
+        on_world_load()
+        let clk_b: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_WORLD_CLOCK, clk_req)
+        let reloaded_clk_b: WorldSimClock = WorldSimClock {
+            world_epoch: wire.get_u64_le(clk_b.view_of(), 8u64),
+            world_sim_tick: wire.get_u64_le(clk_b.view_of(), 16u64),
+            settlement_seq: wire.get_u64_le(clk_b.view_of(), 24u64),
+        }
+        // Reloaded blob had tick 81; first running `ServiceCall` advances `+1` -> `82` (`82 - 61 == 21`).
+        assert reloaded_clk_b.world_epoch == ep0 && reloaded_clk_b.world_sim_tick == 82u64
+        assert compute_bounded_offscreen_delta(reloaded_clk_b, ep0, 61u64, true, 0u64) == 21u64
+        assert wire.get_u16_le(
+            on_service_call(7u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_FACTORY_SUBGRAPH_SETTLE, sreq).view_of(),
+            2u64,
+        ) == STATUS_NOT_FOUND
+
+        // Verify hot-reload / restart derives a non-zero instance epoch cleanly.
+        let ping1: Vec<u8> = on_service_call(1u32, 0u64, marrow.service_hash(PULSE_SERVICE_V1), OP_PING_STATUS, ping_req)
+        assert wire.get_u32_le(ping1.view_of(), 12u64) != 0u32
+
+        on_shutdown()
+    }
+}

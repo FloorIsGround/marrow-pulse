@@ -155,16 +155,43 @@ test "pulse_activity_simhost_unload_reload_animal_aging_and_freeze" {
 
         // Ticket-level unload WITHOUT `on_chunk_unload` (mirror loses column via `is_loaded = false`),
         // followed by reload WITHOUT `on_chunk_load` (`is_loaded = true`): observer sweep catches it!
-        // Sync SimHost's separate `entity_age_ticks` store to match `EntityDetails.age` (-14,000).
+        // Also verify `WorldWrite.tick_hold` (`runs_normally = false, frozen = false`) and `.None` fail-closed
+        // add ZERO catch-up ticks!
         marrow.sim_set_entity_age_ticks(s, baby_id, -14_000i32)
         marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, false)
         for _ in 0u64..4_000u64 {
             on_server_tick()
         }
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: false,
+            frozen: false,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
+        for _ in 0u64..2_000u64 {
+            on_server_tick()
+        }
+        marrow.sim_set_server_tick_state(s, .None)
+        for _ in 0u64..1_000u64 {
+            on_server_tick()
+        }
+        marrow.sim_set_server_tick_state(s, .Some(marrow.ServerTickState {
+            runs_normally: true,
+            frozen: false,
+            stepping: false,
+            sprinting: false,
+            tick_rate: 20.0f32,
+        }))
         marrow.sim_set_chunk_loaded(s, 0i32, 0i32, 0i32, true)
         on_server_tick()
         on_server_tick()
         assert marrow.WorldRead.entity_details(baby_id).get()?.age == -10_000i32
+
+        // Reserved-byte rejection on `pulse.activity.v1` (`docs/pulse-v1-spec.md`):
+        let bad_ping: [u8; 4] = [1u8, 0u8, 1u8, 0u8]
+        let bad_r: Vec<u8> = on_service_call(0u32, 0u64, marrow.service_hash("pulse.activity.v1"), ACT_SVC_OP_PING, bad_ping)
+        assert wire.get_u16_le(bad_r.view_of(), 2u64) == ACT_SVC_STATUS_BAD_LENGTH
 
         on_world_save()
         on_shutdown()

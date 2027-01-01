@@ -26,10 +26,13 @@ pub const TYPED_DOMAIN_INTERNAL: u8 = 255u8
 
 /// Wildcard / empty dynamic slot resource key.
 pub const RES_KEY_ANY: u64 = 0u64
-/// Canonical normalized resource key for fungible `TYPED_DOMAIN_ENERGY` (FE/RF).
-pub const RES_KEY_ENERGY: u64 = 1u64
-/// Canonical normalized resource key for fungible `TYPED_DOMAIN_HEAT`.
-pub const RES_KEY_HEAT: u64 = 2u64
+/// Canonical Marrow `PortBus` resource hash for fungible `TYPED_DOMAIN_ENERGY` (`marrow.PORT_ENERGY_RESOURCE_HASH`).
+pub const RES_KEY_ENERGY: u64 = 0x376D_2AEA_B919_2D8Du64
+/// Canonical Marrow `PortBus` resource hash for fungible `TYPED_DOMAIN_HEAT` (`marrow.PORT_HEAT_RESOURCE_HASH`).
+pub const RES_KEY_HEAT: u64 = 0x1A88_A0D3_40A9_6253u64
+/// Canonical Marrow fluid/chemical unit constants (`81,000` droplets per bucket, `81` per mB).
+pub const FLUID_UNITS_PER_BUCKET: u64 = 81_000u64
+pub const FLUID_UNITS_PER_MB: u64 = 81u64
 
 /// Slot roles controlling default extract/insert eligibility when edge slot masks are `0`.
 pub const SLOT_ROLE_STORAGE: u8 = 0u8
@@ -592,7 +595,8 @@ pub fn FactoryGraph.finalize_topology(mut g: FactoryGraph) {
         }
         let fk: Vec<u64> = Vec.with_capacity<u64>(g.edges[ei].filter_keys.len())
         for ki in 0u64..g.edges[ei].filter_keys.len() {
-            fk.push(g.edges[ei].filter_keys[ki])
+            let (nk, _): (u64, u32) = normalize_resource_key(g.edges[ei].domain, g.edges[ei].filter_keys[ki], 0u32)
+            fk.push(nk)
         }
         let iv: u32 = if g.edges[ei].interval_ticks == 0u32 { 1u32 } else { g.edges[ei].interval_ticks }
         let ph: u32 = g.edges[ei].phase_ticks % iv

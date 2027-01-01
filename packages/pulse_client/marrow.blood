@@ -1,7 +1,7 @@
 Kit {
     id: "pulse-client"
     name: "Pulse Client Kit"
-    version: "0.3.0"
+    version: "0.3.3"
     description: "Zero-dependency Marrow client helper for Pulse: ergonomic builders, binary codecs, world-clock checks, two-step factory settlement, live boundary taps, and 1-line ActivityClient registration for pulse-activity."
     license: "MIT"
     authors: ["FloorIsGround"]
@@ -28,6 +28,9 @@ Kit {
         "pulse_client.DOMAIN_INTERNAL",
         "pulse_client.RES_ENERGY",
         "pulse_client.RES_HEAT",
+        "pulse_client.FLUID_UNITS_PER_BUCKET",
+        "pulse_client.FLUID_UNITS_PER_MB",
+        "pulse_client.compute_skew_safe_delta",
         "pulse_client.SLOT_STORAGE",
         "pulse_client.SLOT_INPUT",
         "pulse_client.SLOT_OUTPUT",

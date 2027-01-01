@@ -1,7 +1,7 @@
 Library {
     id: "pulse-core"
     name: "Pulse Core"
-    version: "0.3.2"
+    version: "0.3.3"
     description: "Pure-Blood demand-driven automation simulation for Pulse: durable world clock, exact event-horizon multi-domain factory graphs, wireless & half-loaded live streaming, automation islands, sleep/wake min-heap, and governor IPC codecs."
     license: "MIT"
     authors: ["FloorIsGround"]
@@ -128,6 +128,8 @@ Library {
         "pulse_core.RES_KEY_ANY",
         "pulse_core.RES_KEY_ENERGY",
         "pulse_core.RES_KEY_HEAT",
+        "pulse_core.FLUID_UNITS_PER_BUCKET",
+        "pulse_core.FLUID_UNITS_PER_MB",
         "pulse_core.SLOT_ROLE_STORAGE",
         "pulse_core.SLOT_ROLE_INPUT",
         "pulse_core.SLOT_ROLE_OUTPUT",

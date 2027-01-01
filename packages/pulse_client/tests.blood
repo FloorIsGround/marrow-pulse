@@ -40,3 +40,76 @@ test "factory_builder_encodes_and_decodes_cleanly" {
     assert wire.get_u16_le(r_req, 2u64) == 16u16
     assert wire.get_u64_le(r_req, 4u64) == 0xBEEF_5678u64
 }
+
+test "pulse_client_canonical_units_save_skew_and_provider_absence_safety" {
+    assert RES_ENERGY == marrow.PORT_ENERGY_RESOURCE_HASH
+    assert RES_HEAT == marrow.PORT_HEAT_RESOURCE_HASH
+    assert FLUID_UNITS_PER_BUCKET == 81_000u64
+    assert FLUID_UNITS_PER_MB == 81u64
+
+    // Non-atomic save-skew guard checks:
+    let clk_ok: PulseClock = PulseClock {
+        world_epoch: 0xAA11u64,
+        world_sim_tick: 1_000u64,
+        settlement_seq: 5u64,
+        clock_flags: CLOCK_FLAG_PERSISTED_LOADED | CLOCK_FLAG_RUNS_NORMALLY,
+        tick_flags: 0u8,
+    }
+    assert clk_ok.persisted_loaded() && clk_ok.runs_normally()
+    // Normal delta + cap
+    assert compute_skew_safe_delta(0xAA11u64, 400u64, clk_ok, 0u64) == 600u64
+    assert compute_skew_safe_delta(0xAA11u64, 400u64, clk_ok, 250u64) == 250u64
+    // Mod-newer save skew (`saved_tick > world_sim_tick`) -> 0 (zero dupe!)
+    assert compute_skew_safe_delta(0xAA11u64, 1_500u64, clk_ok, 0u64) == 0u64
+    assert compute_skew_safe_delta(0xAA11u64, 1_000u64, clk_ok, 0u64) == 0u64
+    // World epoch mismatch -> 0 (zero retroactive credit!)
+    assert compute_skew_safe_delta(0xBB22u64, 400u64, clk_ok, 0u64) == 0u64
+    assert compute_skew_safe_delta(0u64, 400u64, clk_ok, 0u64) == 0u64
+    // Unloaded / frozen / tick_hold clock checks
+    let clk_unloaded: PulseClock = PulseClock {
+        world_epoch: 0xAA11u64,
+        world_sim_tick: 1_000u64,
+        settlement_seq: 5u64,
+        clock_flags: CLOCK_FLAG_RUNS_NORMALLY, // PERSISTED_LOADED missing!
+        tick_flags: 0u8,
+    }
+    assert compute_skew_safe_delta(0xAA11u64, 400u64, clk_unloaded, 0u64) == 0u64
+    let clk_held: PulseClock = PulseClock {
+        world_epoch: 0xAA11u64,
+        world_sim_tick: 1_000u64,
+        settlement_seq: 5u64,
+        clock_flags: CLOCK_FLAG_PERSISTED_LOADED, // RUNS_NORMALLY == 0 (tick_hold / freeze)
+        tick_flags: TICK_FLAG_FROZEN,
+    }
+    assert clk_held.persisted_loaded() && !clk_held.runs_normally()
+
+    // Provider absence / removal / quarantine safety on SimHost: zero traps, clean `.None` fallback!
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        let cli: PulseClient = PulseClient.new()
+        assert !cli.probe_factory_host()
+        assert cli.probed && !cli.available
+        assert cli.query_world_clock() is .None
+        let b: FactoryBuilder = FactoryBuilder.new(1u64, 1u64)
+        let _ = b.add_node(1u64, NODE_ENABLED)
+        assert cli.park_factory(b) is .None
+        assert cli.settle_and_detach(1u64, 1u64, 1_000u64) is .None
+        assert cli.claim_on_break(1u64, 1u64) is .None
+        assert !cli.remove_factory(1u64, false)
+        assert cli.live_tap_extract(0i32, 0i32, 64i32, 0i32, 5u8, DOMAIN_ENERGY, RES_ENERGY, 0u32, 100u64, 0u64) is .None
+
+        let act: ActivityClient = ActivityClient.new()
+        assert !act.probe_activity_host()
+        assert !act.register_crop_hash(0x1234u64, CropRegSpec.vanilla_crop(7u16))
+        assert !act.register_rt_block_hash(0x5678u64, 8u16)
+
+        // Simulate mid-session provider quarantine/disappearance after previously cached `available = true`:
+        // negative `service_call` return MUST auto-reset cached probe (`available = false`) without trapping!
+        cli.probed = true
+        cli.available = true
+        cli.features = FEAT_PERSISTED_WORLD_CLOCK | FEAT_TYPED_FACTORY_ISLANDS | FEAT_LIVE_BOUNDARY_TAP
+        assert cli.query_world_clock() is .None
+        assert !cli.probed && !cli.available
+    }
+}
